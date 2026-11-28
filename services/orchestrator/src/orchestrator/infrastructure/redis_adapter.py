@@ -807,15 +807,17 @@ if has_grant then
        grant_tbl['target_capability'] ~= 'analysis' then
         return {'INVALID_GRANT_BOUNDS'}
     end
-    if g_ver == 1 then
-        if auth_ver ~= 1 or g_children ~= 1 then
-            return {'INVALID_GRANT_BOUNDS'}
-        end
-    elseif g_ver == 2 then
-        if auth_ver ~= 2 or g_children < 2 or g_children > auth_children or g_children > 4 then
-            return {'INVALID_GRANT_BOUNDS'}
-        end
-    else
+    -- Claim-time authority/grant compatibility must remain aligned with
+    -- ACCEPT_DELEGATION_LUA: a legacy v1 single-child grant stays valid
+    -- under v1 or v2 root authority. All binding, epoch, capability, edge,
+    -- and grant persistence/replay controls are unchanged.
+    local valid_grant_bounds = false
+    if (g_ver == 1 or g_ver == nil) and (g_children == 1) then
+        valid_grant_bounds = true
+    elseif auth_ver == 2 and g_ver == 2 and (g_children >= 2 and g_children <= auth_children) then
+        valid_grant_bounds = true
+    end
+    if not valid_grant_bounds then
         return {'INVALID_GRANT_BOUNDS'}
     end
 

@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 import pytest
 from agent_contracts import (
+    DelegationGrantV2,
     RequiredCapabilityRecord,
     TaskContinuation,
     TaskInput,
@@ -164,9 +165,11 @@ async def test_research_initial_root_claim_receives_grant_and_detached_proof(
         grant = await store.get_authority_grant(root.task_id, grant_id)
         assert grant is not None
         assert grant.grant_id == grant_id
+        assert isinstance(grant, DelegationGrantV2)
+        assert grant.version == 2
         assert grant.source_capability == "research"
         assert grant.target_capability == "analysis"
-        assert grant.max_children == 1
+        assert grant.max_children == 4
         assert grant.fencing_epoch == 1
         assert grant.turn_id == assignment["turn_id"]
 

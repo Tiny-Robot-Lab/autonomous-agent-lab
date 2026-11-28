@@ -718,14 +718,22 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
                 or grant.target_capability != "analysis"
             ):
                 raise DelegationConflictError("Invalid delegation grant bounds")
-            if grant.version == 1:
-                if root_auth.version != 1 or grant.max_children != 1:
-                    raise DelegationConflictError("v1 grant requires v1 root authority and max_children=1")
-            elif grant.version == 2:
-                if root_auth.version != 2 or not (2 <= grant.max_children <= root_auth.max_children_per_wave <= 4):
-                    raise DelegationConflictError("v2 grant requires v2 root authority within bounds")
-            else:
-                raise DelegationConflictError(f"Unsupported grant version: {grant.version}")
+            # Claim-time compatibility must mirror CLAIM_TASK_LUA, which stays
+            # aligned with ACCEPT_DELEGATION_LUA: a legacy v1 single-child
+            # grant is valid under v1 or v2 root authority.
+            valid_grant_bounds = (
+                (grant.version == 1 or grant.version is None)
+                and (type(grant.max_children) is int and grant.max_children == 1)
+            ) or (
+                root_auth.version == 2
+                and grant.version == 2
+                and (
+                    type(grant.max_children) is int
+                    and 2 <= grant.max_children <= root_auth.max_children_per_wave
+                )
+            )
+            if not valid_grant_bounds:
+                raise DelegationConflictError("Invalid delegation grant bounds for root authority")
 
             key = (grant.root_task_id, grant.grant_id)
             if key in self.authority_grants and self.authority_grants[key] != grant:
@@ -5361,3 +5369,130 @@ async def test_redis_gateway_resolve_expired_claim_branches() -> None:
     replayed_rec, is_idempotent2 = await gateway.resolve_expired_claim(cmd, "p-operator", now_iso)
     assert replayed_rec.recovery_decision_id == "rec-1"
     assert is_idempotent2
+
+
+@pytest.mark.anyio
+async def test_atomic_claim_grant_authority_compatibility_matrix() -> None:
+    """Claim-time authority/grant matrix must mirror CLAIM_TASK_LUA.
+
+    Aligned with ACCEPT_DELEGATION_LUA: a correctly bound legacy v1
+    single-child grant is accepted under v1 or v2 root authority, while
+    v2 grants require v2 authority within bounds. Unconstructible inputs
+    (v1 grant with max_children != 1, fractional versions) are rejected
+    by the contracts themselves.
+    """
+    now = "2026-11-28T12:00:00+00:00"
+
+    async def fresh_root(tag: str) -> tuple[InMemoryAuthoritativeTaskStore, TaskRequested]:
+        store = InMemoryAuthoritativeTaskStore()
+        root = TaskRequested.create(f"Root task {tag}")
+        await store.register_root_task(root, required_capability="research")
+        await store.update_status(root.task_id, "pending")
+        return store, root
+
+    def claim_for(root: TaskRequested, grant_id: str, tag: str) -> ActiveClaim:
+        return ActiveClaim(
+            task_id=root.task_id,
+            assignment_id=f"assign-{tag}",
+            claim_id=f"claim-{tag}",
+            root_task_id=root.task_id,
+            turn_id=f"turn-{tag}",
+            runtime_principal_id="principal-research-1",
+            bound_agent_id="research-agent-1",
+            assigned_capability="research",
+            execution_kind="initial",
+            fencing_epoch=1,
+            proof_digest="d" * 64,
+            request_id=f"req-{tag}",
+            claimed_at=now,
+            delivery_expires_at="2999-01-01T00:00:00+00:00",
+            delegation_grant_id=grant_id,
+        )
+
+    def v1_grant(root: TaskRequested, tag: str) -> DelegationGrant:
+        return DelegationGrant(
+            grant_id=f"grant-{tag}",
+            root_task_id=root.task_id,
+            issued_to_assignment_id=f"assign-{tag}",
+            issued_to_principal_id="principal-research-1",
+            fencing_epoch=1,
+            turn_id=f"turn-{tag}",
+            issued_at=now,
+        )
+
+    def v2_grant(root: TaskRequested, tag: str, max_children: int) -> DelegationGrantV2:
+        return DelegationGrantV2(
+            grant_id=f"grant-{tag}",
+            root_task_id=root.task_id,
+            issued_to_assignment_id=f"assign-{tag}",
+            issued_to_principal_id="principal-research-1",
+            fencing_epoch=1,
+            turn_id=f"turn-{tag}",
+            issued_at=now,
+            max_children=max_children,
+        )
+
+    # 1. v1 authority + v1 one-child grant: accepted.
+    store, root = await fresh_root("m1")
+    store.authorities[root.task_id] = RootAuthorityRecord.create_default(
+        root.task_id, created_at=now
+    )
+    grant_m1 = v1_grant(root, "m1")
+    claimed_m1, _ = await store.atomic_claim_task(
+        root.task_id, claim_for(root, grant_m1.grant_id, "m1"), grant=grant_m1, now=now
+    )
+    assert claimed_m1.fencing_epoch == 1
+
+    # 2. v2 authority + v1 one-child grant: accepted (Fix A+ compatibility).
+    store, root = await fresh_root("m2")
+    auth_m2 = await store.get_root_authority(root.task_id)
+    assert auth_m2 is not None and auth_m2.version == 2
+    grant_m2 = v1_grant(root, "m2")
+    claimed_m2, _ = await store.atomic_claim_task(
+        root.task_id, claim_for(root, grant_m2.grant_id, "m2"), grant=grant_m2, now=now
+    )
+    assert claimed_m2.fencing_epoch == 1
+
+    # 3. v2 authority + v2 bounded grant: accepted.
+    store, root = await fresh_root("m3")
+    grant_m3 = v2_grant(root, "m3", 3)
+    claimed_m3, _ = await store.atomic_claim_task(
+        root.task_id, claim_for(root, grant_m3.grant_id, "m3"), grant=grant_m3, now=now
+    )
+    assert claimed_m3.fencing_epoch == 1
+
+    # 4. v1 authority + v2 grant: rejected.
+    store, root = await fresh_root("m4")
+    store.authorities[root.task_id] = RootAuthorityRecord.create_default(
+        root.task_id, created_at=now
+    )
+    grant_m4 = v2_grant(root, "m4", 2)
+    with pytest.raises(DelegationConflictError, match="Invalid delegation grant bounds"):
+        await store.atomic_claim_task(
+            root.task_id,
+            claim_for(root, grant_m4.grant_id, "m4"),
+            grant=grant_m4,
+            now=now,
+        )
+
+    # 5. v2 authority (max 3) + v2 grant exceeding authority (max 4): rejected.
+    store, root = await fresh_root("m5")
+    store.authorities[root.task_id] = RootAuthorityRecord.create_wave_baseline(
+        root.task_id, max_children_per_wave=3, created_at=now
+    )
+    grant_m5 = v2_grant(root, "m5", 4)
+    with pytest.raises(DelegationConflictError, match="Invalid delegation grant bounds"):
+        await store.atomic_claim_task(
+            root.task_id,
+            claim_for(root, grant_m5.grant_id, "m5"),
+            grant=grant_m5,
+            now=now,
+        )
+
+    # 6. v2 authority + v2 grant at the upper bound (4 of 4): accepted.
+    store, root = await fresh_root("m6")
+    grant_m6 = v2_grant(root, "m6", 4)
+    claimed_m6, _ = await store.atomic_claim_task(
+        root.task_id, claim_for(root, grant_m6.grant_id, "m6"), grant=grant_m6, now=now
+    )
+    assert claimed_m6.fencing_epoch == 1
