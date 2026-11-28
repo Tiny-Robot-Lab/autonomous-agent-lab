@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -307,3 +311,76 @@ def test_live_acl_harness_is_isolated_and_uses_real_template_without_ports_or_ho
     assert "--internal" in harness
     assert "cluster.cleanup()" in harness
     assert "cluster.cleanup()" in live_suite
+
+
+def test_compose_research_delegation_mode_passthrough_and_default() -> None:
+    compose = COMPOSE_FILE.read_text()
+    for service in ("research-agent", "research-agent-2"):
+        block = _service_block(compose, service)
+        assert _environment_value(block, "RESEARCH_DELEGATION_MODE") == (
+            "${RESEARCH_DELEGATION_MODE:-complete_locally}"
+        )
+    for service in ("orchestrator", "worker", "analysis-agent", "redis"):
+        block = _service_block(compose, service)
+        assert "RESEARCH_DELEGATION_MODE" not in block
+
+    compose_bin = shutil.which("docker")
+    if compose_bin:
+        res_unset = subprocess.run(
+            [
+                "docker",
+                "compose",
+                "-f",
+                str(COMPOSE_FILE),
+                "--env-file",
+                "/dev/null",
+                "config",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res_unset.returncode == 0:
+            data_unset = json.loads(res_unset.stdout)
+            for service in ("research-agent", "research-agent-2"):
+                assert (
+                    data_unset["services"][service]["environment"][
+                        "RESEARCH_DELEGATION_MODE"
+                    ]
+                    == "complete_locally"
+                )
+            for service in ("orchestrator", "worker", "analysis-agent", "redis"):
+                assert (
+                    "RESEARCH_DELEGATION_MODE"
+                    not in data_unset["services"][service].get("environment", {})
+                )
+
+        custom_env = dict(os.environ, RESEARCH_DELEGATION_MODE="delegate_analysis_wave")
+        res_set = subprocess.run(
+            [
+                "docker",
+                "compose",
+                "-f",
+                str(COMPOSE_FILE),
+                "--env-file",
+                "/dev/null",
+                "config",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            env=custom_env,
+            check=False,
+        )
+        if res_set.returncode == 0:
+            data_set = json.loads(res_set.stdout)
+            for service in ("research-agent", "research-agent-2"):
+                assert (
+                    data_set["services"][service]["environment"][
+                        "RESEARCH_DELEGATION_MODE"
+                    ]
+                    == "delegate_analysis_wave"
+                )
