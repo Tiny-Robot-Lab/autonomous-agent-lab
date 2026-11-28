@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from agent_contracts import (
     CONTINUATION_V2_STATE_CLOSED,
+    MAX_WAVE_CHILDREN,
     RESOLVED_DELEGATION_WAVE_V2_CONTRACT_VERSION,
     AcceptedDelegationWave,
     ActiveClaim,
@@ -181,8 +182,9 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
                 metadata={},
                 version=1,
             )
-            self.authorities[task.task_id] = RootAuthorityRecord.create_default(
+            self.authorities[task.task_id] = RootAuthorityRecord.create_wave_baseline(
                 root_task_id=task.task_id,
+                max_children_per_wave=MAX_WAVE_CHILDREN,
                 created_at=task.created_at,
             )
             self.required_capabilities[task.task_id] = required_cap_record
@@ -879,11 +881,17 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
         d = getattr(root_auth, "max_delegation_depth", None)
         w = getattr(root_auth, "max_delegation_waves", None)
         c = getattr(root_auth, "max_children_per_wave", None)
+        av = getattr(root_auth, "version", 1)
         if (
             type(d) is not int or d != 1
             or type(w) is not int or w != 1
-            or type(c) is not int or c != 1
         ):
+            raise WaveBudgetExceededError("Root authority policy bounds violation")
+        valid_auth = (
+            ((av == 1 or av is None) and (type(c) is int and c == 1))
+            or (av == 2 and (type(c) is int and 2 <= c <= 4))
+        )
+        if not valid_auth:
             raise WaveBudgetExceededError("Root authority policy bounds violation")
         if ("research", "analysis") not in root_auth.allowed_delegation_edges:
             raise DelegationConflictError("Delegation edge research->analysis not permitted by root authority")
@@ -909,11 +917,17 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
         gd = getattr(grant_rec, "max_depth", None)
         gw = getattr(grant_rec, "max_waves", None)
         gc = getattr(grant_rec, "max_children", None)
+        gv = getattr(grant_rec, "version", 1)
         if (
             type(gd) is not int or gd != 1
             or type(gw) is not int or gw != 1
-            or type(gc) is not int or gc != 1
         ):
+            raise WaveBudgetExceededError("Delegation grant bounds violation")
+        valid_grant = (
+            ((gv == 1 or gv is None) and (type(gc) is int and gc == 1))
+            or (av == 2 and gv == 2 and (type(gc) is int and 2 <= gc <= c))
+        )
+        if not valid_grant:
             raise WaveBudgetExceededError("Delegation grant bounds violation")
 
         # Verify sealed artifact exists
@@ -3766,12 +3780,14 @@ async def test_submit_task_root_ingestion_persists_durable_input_and_authority()
     assert input_record.prompt == "Analyze system resilience under node failure"
     assert input_record.input_version == 1
 
-    # 3. Default RootAuthorityRecord exists
+    # 3. RootAuthorityRecord v2 wave baseline exists
     authority = await store.get_root_authority(task_id)
     assert authority is not None
     assert authority.root_task_id == task_id
     assert authority.max_delegation_depth == 1
     assert authority.max_delegation_waves == 1
+    assert authority.max_children_per_wave == 4
+    assert authority.version == 2
 
 
 @pytest.mark.anyio
@@ -4141,6 +4157,7 @@ async def test_in_memory_atomic_claim_and_acknowledgement_lifecycle() -> None:
 
     root = TaskRequested.create("Root task")
     await store.register_root_task(root, required_capability="research")
+    store.authorities[root.task_id] = RootAuthorityRecord.create_default(root.task_id, created_at=root.created_at)
     await store.update_status(root.task_id, "pending")
 
     grant = DelegationGrant(
@@ -4263,6 +4280,7 @@ async def test_in_memory_delivery_lease_expiry_restores_claimability() -> None:
 
     root = TaskRequested.create("Root task")
     await store.register_root_task(root, required_capability="research")
+    store.authorities[root.task_id] = RootAuthorityRecord.create_default(root.task_id, created_at=root.created_at)
     await store.update_status(root.task_id, "pending")
 
     claim = ActiveClaim(
@@ -4506,6 +4524,7 @@ async def test_in_memory_atomic_claim_zero_mutation_invariants() -> None:
 
     root = TaskRequested.create("Root task for invariant tests")
     await store.register_root_task(root, required_capability="research")
+    store.authorities[root.task_id] = RootAuthorityRecord.create_default(root.task_id, created_at=root.created_at)
     await store.update_status(root.task_id, "pending")
 
     grant_1 = DelegationGrant(
@@ -4904,6 +4923,7 @@ async def test_in_memory_accept_delegation_proposal_and_replay():
         version=2,
     )
     await store.register_root_task(root_task, initial_status="pending", required_capability="research")
+    store.authorities[root_task.task_id] = RootAuthorityRecord.create_default(root_task.task_id, created_at=now)
 
     # Claim parent task as Research
     claim = ActiveClaim(

@@ -1150,9 +1150,18 @@ end
 local d = auth['max_delegation_depth']
 local w = auth['max_delegation_waves']
 local c = auth['max_children_per_wave']
+local av = auth['version']
 if type(d) ~= 'number' or d ~= 1 or math.floor(d) ~= d or
-   type(w) ~= 'number' or w ~= 1 or math.floor(w) ~= w or
-   type(c) ~= 'number' or c ~= 1 or math.floor(c) ~= c then
+   type(w) ~= 'number' or w ~= 1 or math.floor(w) ~= w then
+    return {'POLICY_BOUNDS_VIOLATION'}
+end
+local valid_auth = false
+if (av == 1 or av == nil) and (type(c) == 'number' and c == 1 and math.floor(c) == c) then
+    valid_auth = true
+elseif av == 2 and (type(c) == 'number' and math.floor(c) == c and c >= 2 and c <= 4) then
+    valid_auth = true
+end
+if not valid_auth then
     return {'POLICY_BOUNDS_VIOLATION'}
 end
 local edges = auth['allowed_delegation_edges']
@@ -1201,12 +1210,25 @@ local g_epoch = tonumber(grant['fencing_epoch'])
 if not g_epoch or g_epoch ~= expected_epoch then
     return {'GRANT_EPOCH_MISMATCH'}
 end
+local gv = grant['version']
 local gd = grant['max_depth']
 local gw = grant['max_waves']
 local gc = grant['max_children']
 if type(gd) ~= 'number' or gd ~= 1 or math.floor(gd) ~= gd or
-   type(gw) ~= 'number' or gw ~= 1 or math.floor(gw) ~= gw or
-   type(gc) ~= 'number' or gc ~= 1 or math.floor(gc) ~= gc then
+   type(gw) ~= 'number' or gw ~= 1 or math.floor(gw) ~= gw then
+    return {'GRANT_BOUNDS_VIOLATION'}
+end
+local valid_grant = false
+-- Deliberate cross-mode/backward compatibility:
+-- Production authenticated claims on v2 roots normally issue DelegationGrantV2,
+-- but single-child acceptance tolerates a legacy v1 grant (exactly 1 child) on v2 roots.
+-- All normal binding and one-wave controls remain authoritative.
+if (gv == 1 or gv == nil) and (type(gc) == 'number' and gc == 1 and math.floor(gc) == gc) then
+    valid_grant = true
+elseif av == 2 and gv == 2 and (type(gc) == 'number' and math.floor(gc) == gc and gc >= 2 and gc <= c) then
+    valid_grant = true
+end
+if not valid_grant then
     return {'GRANT_BOUNDS_VIOLATION'}
 end
 
@@ -6253,8 +6275,9 @@ class RedisGateway:
             metadata={},
             version=1,
         )
-        root_authority = RootAuthorityRecord.create_default(
+        root_authority = RootAuthorityRecord.create_wave_baseline(
             root_task_id=task.task_id,
+            max_children_per_wave=MAX_WAVE_CHILDREN,
             created_at=task.created_at,
         )
         required_cap_record = RequiredCapabilityRecord(

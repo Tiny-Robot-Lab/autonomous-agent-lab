@@ -33,16 +33,11 @@ Validates Increment 1 of the Collaboration Demo before Issue #35:
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import patch
 
 import httpx
 import pytest
-from agent_contracts import (
-    RootAuthorityRecord,
-    normalize_canonical_utc_timestamp,
-)
 from agent_infrastructure import OrchestratorClient
 from analysis_agent.main import run_analysis_agent
 from orchestrator.config import Settings
@@ -139,7 +134,6 @@ async def test_e2e_production_loop_full_delegation_wave_demo(monkeypatch: pytest
     app, _ = _build_test_app(store)
     transport = httpx.ASGITransport(app=app)
 
-    now_iso = normalize_canonical_utc_timestamp(datetime.now(UTC))
     demo_prompt = "Propose a practical deployment plan for a small self-hosted learning service."
 
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
@@ -166,13 +160,6 @@ async def test_e2e_production_loop_full_delegation_wave_demo(monkeypatch: pytest
             "wave_resolution": None,
             "children": [],
         }
-
-        # Grant RootAuthorityRecord supporting wave baseline
-        store.authorities[parent_id] = RootAuthorityRecord.create_wave_baseline(
-            root_task_id=parent_id,
-            max_children_per_wave=4,
-            created_at=now_iso,
-        )
 
         # 2. Production initial Research loop on research-agent-1
         # Consumes initial hint from store, claims parent, runs ResearchProcessor with delegate_analysis_wave

@@ -3,6 +3,7 @@ from typing import Any
 
 import pytest
 from agent_contracts import (
+    MAX_WAVE_CHILDREN,
     ActiveClaim,
     DelegationGrant,
     RequiredCapabilityRecord,
@@ -79,8 +80,9 @@ class FakeTaskQueue(AuthoritativeTaskStore):
             metadata={},
             version=1,
         )
-        self.authorities[task.task_id] = RootAuthorityRecord.create_default(
+        self.authorities[task.task_id] = RootAuthorityRecord.create_wave_baseline(
             root_task_id=task.task_id,
+            max_children_per_wave=MAX_WAVE_CHILDREN,
             created_at=task.created_at,
         )
         self.required_capabilities[task.task_id] = required_cap_record

@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -14,9 +15,11 @@ from agent_contracts import (
     MIN_WAVE_CHILDREN,
     AcceptedDelegationWave,
     ArtifactReference,
+    AssignmentYieldRecord,
     CompletionCommand,
     DelegationGrant,
     DelegationGrantV2,
+    DelegationProposalRecord,
     DelegationWaveProposalItem,
     DelegationWaveProposalRecord,
     DelegationWaveProposalRequest,
@@ -42,7 +45,10 @@ from orchestrator.application.ports import (
     ClaimNotFoundError,
     ClaimTimeoutConflictError,
     DelegationConflictError,
+    DelegationReplayAuthorizationError,
+    TaskAlreadyClaimedError,
     TaskNotClaimableError,
+    WaveBudgetExceededError,
 )
 from orchestrator.application.use_cases import (
     AcceptDelegationProposal,
@@ -50,12 +56,12 @@ from orchestrator.application.use_cases import (
     AcknowledgeAssignment,
     ClaimTask,
     CompleteTurn,
-    DelegationReplayAuthorizationError,
 )
 from orchestrator.domain.principal import RuntimePrincipal
 from orchestrator.domain.task import (
     ConflictingChildTaskRegistrationError,
     CorruptAuthoritativeRecordError,
+    ParentTaskNotFoundError,
 )
 
 from tests.test_authoritative_task_store import InMemoryAuthoritativeTaskStore
@@ -93,10 +99,10 @@ async def _setup_acknowledged_wave_parent(
         created_at=now_iso,
     )
     await store.register_root_task(req, initial_status="pending", required_capability="research")
-    # Override baseline v1 authority with explicit v2 wave authority for Increment 2 tests
-    store.authorities[parent_id] = RootAuthorityRecord.create_wave_baseline(
-        parent_id, max_children_per_wave=max_children, created_at=now_iso
-    )
+    if max_children != MAX_WAVE_CHILDREN:
+        store.authorities[parent_id] = RootAuthorityRecord.create_wave_baseline(
+            parent_id, max_children_per_wave=max_children, created_at=now_iso
+        )
 
     principal = _principal()
     claim_uc = ClaimTask(
@@ -714,6 +720,8 @@ async def test_v1_single_child_path_remains_unchanged_when_opt_in_false() -> Non
         initial_status="pending",
         required_capability="research",
     )
+    # Explicitly seed v1 root authority for legacy compatibility test
+    store.authorities[parent_id] = RootAuthorityRecord.create_default(parent_id, created_at=now_iso)
     principal = _principal()
     claim_uc = ClaimTask(store, PEPPER, clock=lambda: dt)  # default allow_wave_delegation_grant=False
     claim_resp = await claim_uc.execute(principal, parent_id, "req-v1", "research", "initial")
@@ -883,6 +891,7 @@ async def test_standalone_save_continuation_rejects_v2_and_claim_validates_grant
         initial_status="pending",
         required_capability="research",
     )
+    store.authorities["r-v1"] = RootAuthorityRecord.create_default("r-v1", created_at=ts)
     principal = _principal()
     claim_uc = ClaimTask(store, PEPPER, clock=lambda: datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC))
     resp = await claim_uc.execute(principal, "r-v1", "req-1", "research", "initial")
@@ -1072,6 +1081,10 @@ async def test_live_redis_gateway_wave_acceptance_claim_replay_and_fail_closed()
             initial_status="pending",
             required_capability="research",
         )
+        await admin.set(
+            f"task.authority:{v1_root}",
+            RootAuthorityRecord.create_default(v1_root, created_at=now_iso).to_json(),
+        )
         v1_claim_uc = ClaimTask(gw, PEPPER, clock=lambda: dt)
         v1_claim = await v1_claim_uc.execute(principal, v1_root, "req-v1", "research", "initial")
         assert v1_claim.assignment.delegation_grant_id is not None
@@ -1085,10 +1098,7 @@ async def test_live_redis_gateway_wave_acceptance_claim_replay_and_fail_closed()
                 initial_status="pending",
                 required_capability="research",
             )
-            await admin.set(
-                f"task.authority:{parent_id}",
-                RootAuthorityRecord.create_wave_baseline(parent_id, max_children_per_wave=4, created_at=now_iso).to_json(),
-            )
+            # Root ingestion creates v2 wave baseline directly; no out-of-band store manipulation needed
             v2_claim_uc = ClaimTask(gw, PEPPER, clock=lambda: dt, allow_wave_delegation_grant=True)
             v2_claim = await v2_claim_uc.execute(principal, parent_id, f"req-v2-{child_count}", "research", "initial")
             assert v2_claim.assignment.delegation_grant_id is not None
@@ -1181,3 +1191,698 @@ async def test_live_redis_gateway_wave_acceptance_claim_replay_and_fail_closed()
         await admin.aclose()
         await gw.aclose()
         cluster.cleanup()
+
+
+@pytest.mark.anyio
+async def test_normal_root_ingestion_persists_v2_authority_and_yields_grant_v2() -> None:
+    store = InMemoryAuthoritativeTaskStore()
+    dt = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+    now_iso = normalize_canonical_utc_timestamp(dt)
+    root_id = "root-ingest-v2"
+
+    # 1. Normal task ingestion registers root task with v2 wave authority
+    task_req = TaskRequested(
+        task_id=root_id,
+        root_task_id=root_id,
+        parent_task_id=None,
+        prompt="Analyze deployment architecture",
+        created_at=now_iso,
+    )
+    await store.register_root_task(task_req, initial_status="pending", required_capability="research")
+
+    root_auth = await store.get_root_authority(root_id)
+    assert root_auth is not None
+    assert root_auth.version == 2
+    assert root_auth.max_children_per_wave == 4
+    assert root_auth.max_delegation_depth == 1
+    assert root_auth.max_delegation_waves == 1
+    assert ("research", "analysis") in root_auth.allowed_delegation_edges
+
+    # 2. Initial Research claim with allow_wave_delegation_grant=True receives DelegationGrantV2
+    principal = _principal()
+    claim_uc = ClaimTask(store, PEPPER, clock=lambda: dt, allow_wave_delegation_grant=True)
+    claim_resp = await claim_uc.execute(principal, root_id, "req-v2-claim", "research", "initial")
+    assert claim_resp.assignment.delegation_grant_id is not None
+    grant = await store.get_authority_grant(root_id, claim_resp.assignment.delegation_grant_id)
+    assert isinstance(grant, DelegationGrantV2)
+    assert grant.version == 2
+    assert grant.max_children == 4
+
+
+@pytest.mark.anyio
+async def test_single_child_delegation_succeeds_under_v2_root_and_consumes_one_wave_budget() -> None:
+    from orchestrator.application.ports import WaveBudgetExceededError
+
+    store = InMemoryAuthoritativeTaskStore()
+    dt = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+    now_iso = normalize_canonical_utc_timestamp(dt)
+    parent_id = "parent-sc-v2"
+
+    req = TaskRequested(
+        task_id=parent_id,
+        root_task_id=parent_id,
+        parent_task_id=None,
+        prompt="Research security architecture",
+        created_at=now_iso,
+    )
+    # Normal root registration creates v2 authority baseline
+    await store.register_root_task(req, initial_status="pending", required_capability="research")
+
+    principal = _principal()
+    claim_uc = ClaimTask(store, PEPPER, clock=lambda: dt, allow_wave_delegation_grant=True)
+    claim_resp = await claim_uc.execute(principal, parent_id, "req-sc", "research", "initial")
+    assert claim_resp.assignment.delegation_grant_id is not None
+    grant = await store.get_authority_grant(parent_id, claim_resp.assignment.delegation_grant_id)
+    assert isinstance(grant, DelegationGrantV2)
+
+    await AcknowledgeAssignment(store, PEPPER, clock=lambda: dt + timedelta(seconds=1)).execute(
+        principal, parent_id, claim_resp.assignment.assignment_id, claim_resp.assignment_proof
+    )
+    active_claim = await store.get_active_claim(parent_id)
+    assert active_claim is not None
+
+    artifact = StageArtifact(
+        producing_task_id=parent_id,
+        artifact_id="art-sc-1",
+        artifact_version=1,
+        artifact_type="research_material",
+        producing_turn_id=active_claim.turn_id,
+        created_at=now_iso,
+        payload_schema_version=1,
+        content={"material": "single-child evidence"},
+        sealed=True,
+    )
+    await store.save_stage_artifact(
+        artifact, active_claim.assignment_id, principal.principal_id, active_claim.fencing_epoch
+    )
+
+    # Single-child delegation succeeds under v2 authority and v2 grant
+    prop_uc = AcceptDelegationProposal(store, PEPPER, clock=lambda: dt + timedelta(seconds=2))
+    sc_resp = await prop_uc.execute(
+        principal=principal,
+        parent_task_id=parent_id,
+        proposal_id="prop-sc-1",
+        assignment_id=claim_resp.assignment.assignment_id,
+        assignment_proof=claim_resp.assignment_proof,
+        child_intent="Security single-child analysis",
+        artifact_reference=ArtifactReference(parent_id, "art-sc-1", 1),
+    )
+    assert sc_resp.continuation_version == 1
+    assert sc_resp.status == "accepted"
+    assert isinstance(await store.get_continuation(parent_id, 1), TaskContinuation)
+    assert await store.get_status(parent_id) == "waiting_for_children"
+    assert "1" in store.consumed_waves[parent_id]
+
+    # Subsequent multi-child wave proposal cannot exceed wave budget
+    # 1. At use-case boundary, claim has been retired
+    wave_uc = AcceptDelegationWave(store, PEPPER, clock=lambda: dt + timedelta(seconds=3))
+    wave_req = DelegationWaveProposalRequest(
+        proposal_id="prop-wave-after-sc",
+        items=_wave_items(parent_id, count=2),
+        barrier_policy="WAIT_ALL",
+        parent_input_version=1,
+    )
+    with pytest.raises(DelegationReplayAuthorizationError):
+        await wave_uc.execute(
+            principal=principal,
+            parent_task_id=parent_id,
+            assignment_id=claim_resp.assignment.assignment_id,
+            assignment_proof=claim_resp.assignment_proof,
+            request=wave_req,
+        )
+
+    # 2. At authoritative store boundary, wave budget check rejects subsequent wave
+    store.statuses[parent_id] = "working"
+    fake_wave_record = DelegationWaveProposalRecord(
+        parent_task_id=parent_id,
+        proposal_id="prop-wave-after-sc",
+        wave_id="w-after-sc",
+        delegation_decision_id="dec-x",
+        assignment_id=claim_resp.assignment.assignment_id,
+        runtime_principal_id=principal.principal_id,
+        bound_agent_id=principal.bound_agent_id,
+        fencing_epoch=1,
+        proof_digest="digest-fake",
+        proposal_fingerprint="fp-fake",
+        delegation_grant_id="grant-x",
+        required_child_task_ids=("child-w1", "child-w2"),
+        barrier_policy="WAIT_ALL",
+        accepted_at=now_iso,
+        wave_deadline=now_iso,
+        child_claim_deadline=now_iso,
+        continuation_version=2,
+    )
+    with pytest.raises(WaveBudgetExceededError, match="Wave budget exceeded"):
+        await store.accept_delegation_wave(
+            parent_task_id=parent_id,
+            proposal=fake_wave_record,
+            accepted_wave=None,  # type: ignore[arg-type]
+            child_task_inputs=(),
+            parent_continuation=TaskContinuationV2.create(
+                parent_task_id=parent_id,
+                wave_id="w-after-sc",
+                required_child_task_ids=("child-w1", "child-w2"),
+                continuation_version=2,
+            ),
+            yield_record=WaveYieldRecord(
+                assignment_id=claim_resp.assignment.assignment_id,
+                parent_task_id=parent_id,
+                principal_id=principal.principal_id,
+                proposal_id="prop-wave-after-sc",
+                wave_id="w-after-sc",
+                required_child_task_ids=("child-w1", "child-w2"),
+                delegation_decision_id="dec-x",
+                yielded_at=now_iso,
+            ),
+            wake_up_hints=(),
+            expected_fencing_epoch=1,
+            now=now_iso,
+        )
+
+
+@pytest.mark.anyio
+async def test_multi_child_wave_prevents_subsequent_single_child_delegation() -> None:
+    from orchestrator.application.ports import WaveBudgetExceededError
+
+    store = InMemoryAuthoritativeTaskStore()
+    dt = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+    now_iso = normalize_canonical_utc_timestamp(dt)
+    principal, parent_id, assign_id, proof, _ = await _setup_acknowledged_wave_parent(
+        store, parent_id="root-wave-then-sc", now_dt=dt
+    )
+
+    # 1. Propose multi-child wave
+    wave_uc = AcceptDelegationWave(store, PEPPER, clock=lambda: dt + timedelta(seconds=2))
+    wave_req = DelegationWaveProposalRequest(
+        proposal_id="prop-wave-first",
+        items=_wave_items(parent_id, count=3),
+        barrier_policy="WAIT_ALL",
+        parent_input_version=1,
+    )
+    resp = await wave_uc.execute(principal, parent_id, assign_id, proof, wave_req)
+    assert resp.continuation_version == 2
+    assert await store.get_status(parent_id) == "waiting_for_children"
+    assert "1" in store.consumed_waves[parent_id]
+
+    # 2. Subsequent single-child proposal on the store is rejected because wave 1 is consumed
+    store.statuses[parent_id] = "working"
+    store.fences[parent_id] = 1
+    with pytest.raises(WaveBudgetExceededError, match="Wave budget exceeded"):
+        await store.accept_delegation_proposal(
+            parent_task_id=parent_id,
+            proposal=DelegationProposalRecord(
+                parent_task_id=parent_id,
+                proposal_id="prop-sc-after-wave",
+                child_task_id="child-sc",
+                delegation_decision_id="dec-2",
+                assignment_id=assign_id,
+                runtime_principal_id=principal.principal_id,
+                bound_agent_id=principal.bound_agent_id,
+                proof_digest=proof,
+                proposal_fingerprint="fp-2",
+                delegation_grant_id=resp.wave_id,
+                child_claim_deadline="2026-11-28T12:05:00Z",
+                accepted_at=now_iso,
+                target_capability="analysis",
+                continuation_version=1,
+            ),
+            child_task_input=TaskInput(task_id="child-sc", prompt="child", created_at=now_iso),
+            parent_continuation=TaskContinuation(parent_id, "child-sc", now_iso, now_iso),
+            yield_record=AssignmentYieldRecord(
+                assignment_id=assign_id,
+                parent_task_id=parent_id,
+                principal_id=principal.principal_id,
+                proposal_id="prop-sc-after-wave",
+                child_task_id="child-sc",
+                delegation_decision_id="dec-2",
+                continuation_version=1,
+                yielded_at=now_iso,
+            ),
+            wake_up_hint=WakeUpHint(
+                hint_id="hint-2",
+                capability="analysis",
+                created_at=now_iso,
+                execution_kind="delegated_child",
+                task_id="child-sc",
+            ),
+            expected_fencing_epoch=1,
+            now=now_iso,
+        )
+
+
+@pytest.mark.anyio
+async def test_persisted_legacy_v1_root_authority_preserves_single_child_delegation() -> None:
+    from orchestrator.application.ports import WaveBudgetExceededError
+
+    store = InMemoryAuthoritativeTaskStore()
+    dt = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+    now_iso = normalize_canonical_utc_timestamp(dt)
+    parent_id = "root-legacy-v1"
+
+    req = TaskRequested(
+        task_id=parent_id,
+        root_task_id=parent_id,
+        parent_task_id=None,
+        prompt="Legacy root task",
+        created_at=now_iso,
+    )
+    await store.register_root_task(req, initial_status="pending", required_capability="research")
+    # Explicitly seed legacy v1 root authority record
+    store.authorities[parent_id] = RootAuthorityRecord.create_default(parent_id, created_at=now_iso)
+
+    principal = _principal()
+    # Claim with allow_wave_delegation_grant=False yields legacy DelegationGrant (v1)
+    claim_uc = ClaimTask(store, PEPPER, clock=lambda: dt, allow_wave_delegation_grant=False)
+    claim_resp = await claim_uc.execute(principal, parent_id, "req-v1", "research", "initial")
+    assert claim_resp.assignment.delegation_grant_id is not None
+    grant = await store.get_authority_grant(parent_id, claim_resp.assignment.delegation_grant_id)
+    assert isinstance(grant, DelegationGrant)
+    assert grant.version == 1
+    assert grant.max_children == 1
+
+    await AcknowledgeAssignment(store, PEPPER, clock=lambda: dt + timedelta(seconds=1)).execute(
+        principal, parent_id, claim_resp.assignment.assignment_id, claim_resp.assignment_proof
+    )
+    active_claim = await store.get_active_claim(parent_id)
+    assert active_claim is not None
+
+    artifact = StageArtifact(
+        producing_task_id=parent_id,
+        artifact_id="art-legacy-1",
+        artifact_version=1,
+        artifact_type="research_material",
+        producing_turn_id=active_claim.turn_id,
+        created_at=now_iso,
+        payload_schema_version=1,
+        content={"material": "legacy"},
+        sealed=True,
+    )
+    await store.save_stage_artifact(
+        artifact, active_claim.assignment_id, principal.principal_id, active_claim.fencing_epoch
+    )
+
+    # Legacy v1 authority with legacy v1 grant succeeds on single-child delegation
+    prop_uc = AcceptDelegationProposal(store, PEPPER, clock=lambda: dt + timedelta(seconds=2))
+    sc_resp = await prop_uc.execute(
+        principal=principal,
+        parent_task_id=parent_id,
+        proposal_id="prop-legacy-sc",
+        assignment_id=claim_resp.assignment.assignment_id,
+        assignment_proof=claim_resp.assignment_proof,
+        child_intent="Legacy single child",
+        artifact_reference=ArtifactReference(parent_id, "art-legacy-1", 1),
+    )
+    assert sc_resp.continuation_version == 1
+    assert isinstance(await store.get_continuation(parent_id, 1), TaskContinuation)
+
+    # Mismatched grant pairing (v1 authority with v2 grant) raises WaveBudgetExceededError
+    mismatched_parent = "root-mismatched-grant"
+    req_m = TaskRequested(
+        task_id=mismatched_parent,
+        root_task_id=mismatched_parent,
+        parent_task_id=None,
+        prompt="Mismatched task",
+        created_at=now_iso,
+    )
+    await store.register_root_task(req_m, initial_status="pending", required_capability="research")
+    store.statuses[mismatched_parent] = "working"
+    store.fences[mismatched_parent] = 1
+    store.authorities[mismatched_parent] = RootAuthorityRecord.create_default(mismatched_parent, created_at=now_iso)
+    store.claims[mismatched_parent] = active_claim
+    store.authority_grants[(mismatched_parent, "grant-bad-v2")] = DelegationGrantV2(
+        grant_id="grant-bad-v2",
+        root_task_id=mismatched_parent,
+        issued_to_assignment_id=active_claim.assignment_id,
+        issued_to_principal_id=principal.principal_id,
+        fencing_epoch=1,
+        turn_id=active_claim.turn_id,
+        issued_at=now_iso,
+        max_children=3,
+    )
+    with pytest.raises(WaveBudgetExceededError, match="Delegation grant bounds violation"):
+        await store.accept_delegation_proposal(
+            parent_task_id=mismatched_parent,
+            proposal=DelegationProposalRecord(
+                parent_task_id=mismatched_parent,
+                proposal_id="prop-bad-v2",
+                child_task_id="child-bad",
+                delegation_decision_id="dec-1",
+                assignment_id=active_claim.assignment_id,
+                runtime_principal_id=principal.principal_id,
+                bound_agent_id=principal.bound_agent_id,
+                proof_digest=active_claim.proof_digest,
+                proposal_fingerprint="fp-1",
+                delegation_grant_id="grant-bad-v2",
+                child_claim_deadline="2026-11-28T12:02:00Z",
+                accepted_at=now_iso,
+                target_capability="analysis",
+                continuation_version=1,
+            ),
+            child_task_input=TaskInput(task_id="child-bad", prompt="bad", created_at=now_iso),
+            parent_continuation=TaskContinuation(mismatched_parent, "child-bad", now_iso, now_iso),
+            yield_record=AssignmentYieldRecord(
+                assignment_id=active_claim.assignment_id,
+                parent_task_id=mismatched_parent,
+                principal_id=principal.principal_id,
+                proposal_id="prop-bad-v2",
+                child_task_id="child-bad",
+                delegation_decision_id="dec-1",
+                continuation_version=1,
+                yielded_at=now_iso,
+            ),
+            wake_up_hint=WakeUpHint(
+                hint_id="hint-1",
+                capability="analysis",
+                created_at=now_iso,
+                execution_kind="delegated_child",
+                task_id="child-bad",
+            ),
+            expected_fencing_epoch=1,
+            now=now_iso,
+        )
+
+
+@pytest.mark.anyio
+async def test_non_wave_and_unauthorized_claims_under_v2_root_baseline() -> None:
+    store = InMemoryAuthoritativeTaskStore()
+    dt = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+    now_iso = normalize_canonical_utc_timestamp(dt)
+
+    # 1. General tasks do not gain delegation grant
+    gen_id = "root-gen-task"
+    await store.register_root_task(
+        TaskRequested(task_id=gen_id, prompt="General prompt", created_at=now_iso, root_task_id=gen_id, parent_task_id=None),
+        initial_status="pending",
+        required_capability="general",
+    )
+    gen_prin = _principal("prin-gen", "agent-worker", ("general",))
+    claim_gen = await ClaimTask(store, PEPPER, clock=lambda: dt, allow_wave_delegation_grant=True).execute(
+        gen_prin, gen_id, "req-gen", "general", "initial"
+    )
+    assert claim_gen.assignment.delegation_grant_id is None
+
+    # 2. Analysis capability claims do not gain delegation grant
+    ana_id = "root-ana-task"
+    await store.register_root_task(
+        TaskRequested(task_id=ana_id, prompt="Analysis prompt", created_at=now_iso, root_task_id=ana_id, parent_task_id=None),
+        initial_status="pending",
+        required_capability="analysis",
+    )
+    ana_prin = _principal("prin-ana", "agent-analysis", ("analysis",))
+    claim_ana = await ClaimTask(store, PEPPER, clock=lambda: dt, allow_wave_delegation_grant=True).execute(
+        ana_prin, ana_id, "req-ana", "analysis", "initial"
+    )
+    assert claim_ana.assignment.delegation_grant_id is None
+
+    # 3. Resumed Research execution kind does not gain a second delegation grant
+    res_id = "root-res-task"
+    await store.register_root_task(
+        TaskRequested(task_id=res_id, prompt="Research prompt", created_at=now_iso, root_task_id=res_id, parent_task_id=None),
+        initial_status="resumable",
+        required_capability="research",
+    )
+    await store.save_continuation(
+        TaskContinuation(
+            parent_task_id=res_id,
+            child_task_id="child-1",
+            created_at=now_iso,
+            updated_at=now_iso,
+            continuation_version=1,
+            continuation_capability="research",
+        )
+    )
+    res_prin = _principal()
+    claim_res = await ClaimTask(store, PEPPER, clock=lambda: dt, allow_wave_delegation_grant=True).execute(
+        res_prin, res_id, "req-res", "research", "resumed_continuation", expected_continuation_version=1
+    )
+    assert claim_res.assignment.delegation_grant_id is None
+
+
+@pytest.mark.anyio
+async def test_v2_root_authority_tolerates_legacy_v1_grant_and_enforces_fail_closed_invariants() -> None:
+    """Deliberate cross-mode backward compatibility test for v2 root with legacy v1 grant.
+
+    Proves:
+    1. v2 root authority with max_children_per_wave=4 accepts a correctly bound legacy v1 grant
+       for exactly one child.
+    2. Single-child delegation creates continuation version 1 and consumes the shared one-wave budget.
+    3. The same grant fails closed if any relevant binding is changed:
+       - wrong root task;
+       - wrong assignment;
+       - wrong delegation grant ID;
+       - wrong capability edge;
+       - stale fence.
+    4. A legacy v1 grant cannot authorize a multi-child proposal.
+    5. No second delegation endpoint can consume another wave afterward.
+    """
+    store = InMemoryAuthoritativeTaskStore()
+    dt = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+    now_iso = normalize_canonical_utc_timestamp(dt)
+    parent_id = "root-v2-legacy-grant"
+
+    # Set up root task with default v2 authority baseline (max_children_per_wave=4)
+    # and acknowledged research claim via standard setup helper
+    principal, parent_id, assign_id, proof, artifact = await _setup_acknowledged_wave_parent(
+        store, parent_id=parent_id, now_dt=dt
+    )
+    auth = await store.get_root_authority(parent_id)
+    assert auth is not None and auth.version == 2 and auth.max_children_per_wave == 4
+
+    active_claim = await store.get_active_claim(parent_id)
+    assert active_claim is not None
+
+    # Replace grant with a legacy v1 DelegationGrant (version=1, max_children=1)
+    v1_grant = DelegationGrant(
+        grant_id="grant-v1-compat",
+        root_task_id=parent_id,
+        issued_to_assignment_id=assign_id,
+        issued_to_principal_id=principal.principal_id,
+        fencing_epoch=active_claim.fencing_epoch,
+        turn_id=active_claim.turn_id,
+        issued_at=now_iso,
+    )
+    store.authority_grants[(parent_id, v1_grant.grant_id)] = v1_grant
+    active_claim = dataclasses.replace(active_claim, delegation_grant_id=v1_grant.grant_id)
+    store.claims[parent_id] = active_claim
+
+    # 4. A legacy v1 grant cannot authorize a multi-child proposal
+    wave_uc = AcceptDelegationWave(store, PEPPER, clock=lambda: dt + timedelta(seconds=2))
+    multi_wave_req = DelegationWaveProposalRequest(
+        proposal_id="prop-multi-with-v1-grant",
+        items=_wave_items(parent_id, count=2, artifact_id=artifact.artifact_id),
+        barrier_policy="WAIT_ALL",
+        parent_input_version=1,
+    )
+    with pytest.raises(WaveBudgetExceededError, match="Delegation grant v2 bounds violation"):
+        await wave_uc.execute(principal, parent_id, assign_id, proof, multi_wave_req)
+
+    # 3. Fail-closed binding validation before acceptance
+    prop_uc = AcceptDelegationProposal(store, PEPPER, clock=lambda: dt + timedelta(seconds=2))
+
+    # 3a. Wrong root task
+    with pytest.raises(DelegationReplayAuthorizationError):
+        await prop_uc.execute(
+            principal=principal,
+            parent_task_id="wrong-root-task-id",
+            proposal_id="prop-wrong-root",
+            assignment_id=assign_id,
+            assignment_proof=proof,
+            child_intent="Analyze intent",
+            artifact_reference=ArtifactReference(parent_id, artifact.artifact_id, 1),
+        )
+
+    # 3b. Wrong assignment ID
+    with pytest.raises(ClaimNotFoundError):
+        await prop_uc.execute(
+            principal=principal,
+            parent_task_id=parent_id,
+            proposal_id="prop-wrong-assign",
+            assignment_id="wrong-assignment-id",
+            assignment_proof=proof,
+            child_intent="Analyze intent",
+            artifact_reference=ArtifactReference(parent_id, artifact.artifact_id, 1),
+        )
+
+    # 3c. Wrong delegation grant ID
+    with pytest.raises(ParentTaskNotFoundError, match="Delegation grant 'wrong-grant-id' not found"):
+        await store.accept_delegation_proposal(
+            parent_task_id=parent_id,
+            proposal=DelegationProposalRecord(
+                parent_task_id=parent_id,
+                proposal_id="prop-wrong-grant-id",
+                child_task_id="child-test",
+                delegation_decision_id="dec-1",
+                assignment_id=active_claim.assignment_id,
+                runtime_principal_id=principal.principal_id,
+                bound_agent_id=principal.bound_agent_id,
+                proof_digest=active_claim.proof_digest,
+                proposal_fingerprint="fp-test",
+                delegation_grant_id="wrong-grant-id",
+                child_claim_deadline="2026-11-28T12:05:00Z",
+                accepted_at=now_iso,
+                target_capability="analysis",
+                continuation_version=1,
+            ),
+            child_task_input=TaskInput(task_id="child-test", prompt="test", created_at=now_iso),
+            parent_continuation=TaskContinuation(parent_id, "child-test", now_iso, now_iso),
+            yield_record=AssignmentYieldRecord(
+                assignment_id=active_claim.assignment_id,
+                parent_task_id=parent_id,
+                principal_id=principal.principal_id,
+                proposal_id="prop-wrong-grant-id",
+                child_task_id="child-test",
+                delegation_decision_id="dec-1",
+                continuation_version=1,
+                yielded_at=now_iso,
+            ),
+            wake_up_hint=WakeUpHint(
+                hint_id="hint-1",
+                capability="analysis",
+                created_at=now_iso,
+                execution_kind="delegated_child",
+                task_id="child-test",
+            ),
+            expected_fencing_epoch=active_claim.fencing_epoch,
+            now=now_iso,
+        )
+
+    # 3d. Wrong capability edge
+    with pytest.raises(ValueError, match="Unsupported target_capability 'code_generation'"):
+        await prop_uc.execute(
+            principal=principal,
+            parent_task_id=parent_id,
+            proposal_id="prop-wrong-cap",
+            assignment_id=assign_id,
+            assignment_proof=proof,
+            child_intent="Analyze intent",
+            artifact_reference=ArtifactReference(parent_id, artifact.artifact_id, 1),
+            target_capability="code_generation",
+        )
+
+    # 3e. Stale fence
+    store.fences[parent_id] = active_claim.fencing_epoch + 1
+    with pytest.raises(TaskAlreadyClaimedError, match="Fencing epoch mismatch"):
+        await prop_uc.execute(
+            principal=principal,
+            parent_task_id=parent_id,
+            proposal_id="prop-stale-fence",
+            assignment_id=assign_id,
+            assignment_proof=proof,
+            child_intent="Analyze intent",
+            artifact_reference=ArtifactReference(parent_id, artifact.artifact_id, 1),
+        )
+    # Restore valid fence
+    store.fences[parent_id] = active_claim.fencing_epoch
+
+    # 1. v2 root authority accepts correctly bound legacy v1 grant for exactly 1 child
+    sc_resp = await prop_uc.execute(
+        principal=principal,
+        parent_task_id=parent_id,
+        proposal_id="prop-valid-sc-compat",
+        assignment_id=assign_id,
+        assignment_proof=proof,
+        child_intent="Valid single child analysis intent",
+        artifact_reference=ArtifactReference(parent_id, artifact.artifact_id, 1),
+    )
+    assert sc_resp.status == "accepted"
+
+    # 2. Creates continuation version 1 and consumes the shared one-wave budget
+    assert sc_resp.continuation_version == 1
+    assert isinstance(await store.get_continuation(parent_id, 1), TaskContinuation)
+    assert await store.get_status(parent_id) == "waiting_for_children"
+    assert "1" in store.consumed_waves[parent_id]
+
+    # 5. No second delegation endpoint can consume another wave afterward
+    # 5a. At use-case boundary, claim has been retired
+    with pytest.raises(DelegationReplayAuthorizationError):
+        await wave_uc.execute(principal, parent_id, assign_id, proof, multi_wave_req)
+
+    # 5b. At store boundary, wave budget check rejects subsequent wave
+    store.statuses[parent_id] = "working"
+    with pytest.raises(WaveBudgetExceededError, match="Wave budget exceeded"):
+        await store.accept_delegation_wave(
+            parent_task_id=parent_id,
+            proposal=DelegationWaveProposalRecord(
+                parent_task_id=parent_id,
+                proposal_id="prop-second-wave",
+                wave_id="w-second",
+                delegation_decision_id="dec-2",
+                assignment_id=assign_id,
+                runtime_principal_id=principal.principal_id,
+                bound_agent_id=principal.bound_agent_id,
+                fencing_epoch=1,
+                proof_digest="digest-2",
+                proposal_fingerprint="fp-2",
+                delegation_grant_id="grant-compat",
+                required_child_task_ids=("c-1", "c-2"),
+                barrier_policy="WAIT_ALL",
+                accepted_at=now_iso,
+                wave_deadline=now_iso,
+                child_claim_deadline=now_iso,
+                continuation_version=2,
+            ),
+            accepted_wave=None,  # type: ignore[arg-type]
+            child_task_inputs=(),
+            parent_continuation=TaskContinuationV2.create(
+                parent_task_id=parent_id,
+                wave_id="w-second",
+                required_child_task_ids=("c-1", "c-2"),
+                continuation_version=2,
+            ),
+            yield_record=WaveYieldRecord(
+                assignment_id=assign_id,
+                parent_task_id=parent_id,
+                principal_id=principal.principal_id,
+                proposal_id="prop-second-wave",
+                wave_id="w-second",
+                required_child_task_ids=("c-1", "c-2"),
+                delegation_decision_id="dec-2",
+                yielded_at=now_iso,
+            ),
+            wake_up_hints=(),
+            expected_fencing_epoch=1,
+            now=now_iso,
+        )
+
+    # 5c. At store boundary, wave budget check rejects subsequent single-child proposal
+    with pytest.raises(WaveBudgetExceededError, match="Wave budget exceeded"):
+        await store.accept_delegation_proposal(
+            parent_task_id=parent_id,
+            proposal=DelegationProposalRecord(
+                parent_task_id=parent_id,
+                proposal_id="prop-second-sc",
+                child_task_id="child-sc-2",
+                delegation_decision_id="dec-3",
+                assignment_id=assign_id,
+                runtime_principal_id=principal.principal_id,
+                bound_agent_id=principal.bound_agent_id,
+                proof_digest=active_claim.proof_digest,
+                proposal_fingerprint="fp-3",
+                delegation_grant_id="grant-v1-compat",
+                child_claim_deadline="2026-11-28T12:05:00Z",
+                accepted_at=now_iso,
+                target_capability="analysis",
+                continuation_version=1,
+            ),
+            child_task_input=TaskInput(task_id="child-sc-2", prompt="test-2", created_at=now_iso),
+            parent_continuation=TaskContinuation(parent_id, "child-sc-2", now_iso, now_iso),
+            yield_record=AssignmentYieldRecord(
+                assignment_id=assign_id,
+                parent_task_id=parent_id,
+                principal_id=principal.principal_id,
+                proposal_id="prop-second-sc",
+                child_task_id="child-sc-2",
+                delegation_decision_id="dec-3",
+                continuation_version=1,
+                yielded_at=now_iso,
+            ),
+            wake_up_hint=WakeUpHint(
+                hint_id="hint-2",
+                capability="analysis",
+                created_at=now_iso,
+                execution_kind="delegated_child",
+                task_id="child-sc-2",
+            ),
+            expected_fencing_epoch=1,
+            now=now_iso,
+        )
