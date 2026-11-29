@@ -1,5 +1,4 @@
 import asyncio
-import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
@@ -938,15 +937,18 @@ async def test_v2_resumed_claim_allowed_for_timed_out_and_completes_parent() -> 
     assert res_claim.assignment.continuation_version == 2
     rw_to = await store.get_resolved_delegation_wave(parent_id, wave_id)
     assert rw_to is not None and rw_to.resolution == "TIMED_OUT"
-    ctx_to = await GetResumedContinuationContext(store, PEPPER).execute(
-        res_p2, parent_id, res_claim.assignment.assignment_id, res_claim.assignment_proof
-    )
-    assert ctx_to.version == 2
+    ctx_to = await GetResumedContinuationContext(
+        store, PEPPER, clock=lambda: dt + timedelta(seconds=902)
+    ).execute(res_p2, parent_id, res_claim.assignment.assignment_id, res_claim.assignment_proof)
+    assert ctx_to.version == 3
     assert ctx_to.root_task_id == parent_id
     assert ctx_to.assignment_id == res_claim.assignment.assignment_id
     assert ctx_to.fencing_epoch == res_claim.assignment.fencing_epoch
     assert ctx_to.resolved_wave is not None and ctx_to.resolved_wave.resolution == "TIMED_OUT"
     assert ctx_to.child_outcome is None and ctx_to.child_result is None
+    assert ctx_to.contribution_bundle is not None
+    assert ctx_to.contribution_bundle.parent_task_id == parent_id
+    assert ctx_to.contribution_bundle.wave_id == wave_id
 
     done = await CompleteTurn(store, store, PEPPER, clock=lambda: dt + timedelta(seconds=905)).execute(
         res_p2,
@@ -1245,10 +1247,12 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         await AcknowledgeAssignment(gw, PEPPER, clock=lambda: dt + timedelta(seconds=902)).execute(
             rp_res, tp, r_claim.assignment.assignment_id, r_claim.assignment_proof
         )
-        live_ctx_to = await GetResumedContinuationContext(gw, PEPPER).execute(
-            rp_res, tp, r_claim.assignment.assignment_id, r_claim.assignment_proof
-        )
-        assert live_ctx_to.version == 2
+        live_ctx_to = await GetResumedContinuationContext(
+            gw, PEPPER, clock=lambda: dt + timedelta(seconds=903)
+        ).execute(rp_res, tp, r_claim.assignment.assignment_id, r_claim.assignment_proof)
+        assert live_ctx_to.version == 3
+        assert live_ctx_to.contribution_bundle is not None
+        assert live_ctx_to.contribution_bundle.parent_task_id == tp
         assert live_ctx_to.root_task_id == tp
         assert live_ctx_to.assignment_id == r_claim.assignment.assignment_id
         assert live_ctx_to.fencing_epoch == r_claim.assignment.fencing_epoch
@@ -1321,12 +1325,14 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         await AcknowledgeAssignment(gw, PEPPER, clock=lambda: dt + timedelta(seconds=51)).execute(
             ru_p, cp, ru_claim.assignment.assignment_id, ru_claim.assignment_proof
         )
-        live_ctx_unsat = await GetResumedContinuationContext(gw, PEPPER).execute(
-            ru_p, cp, ru_claim.assignment.assignment_id, ru_claim.assignment_proof
-        )
-        assert live_ctx_unsat.version == 2
+        live_ctx_unsat = await GetResumedContinuationContext(
+            gw, PEPPER, clock=lambda: dt + timedelta(seconds=52)
+        ).execute(ru_p, cp, ru_claim.assignment.assignment_id, ru_claim.assignment_proof)
+        assert live_ctx_unsat.version == 3
         assert live_ctx_unsat.resolved_wave is not None
         assert live_ctx_unsat.resolved_wave.resolution == "UNSATISFIABLE"
+        assert live_ctx_unsat.contribution_bundle is not None
+        assert live_ctx_unsat.contribution_bundle.resolution == "UNSATISFIABLE"
         saved_rw_raw = await admin.get(rw_key)
         await admin.delete(rw_key)
         await admin.hset(rw_key, "bad", "type")
@@ -1751,6 +1757,11 @@ async def test_v2_resumed_continuation_context_boundary_and_public_api_roundtrip
         runtime_principals=principals,
     )
     app = create_app(settings=settings, task_store=store, task_queue=store)
+    # Scenario clock: assembly reads statuses as-of scenario time so the
+    # in-memory store does not expire the scenario claim against wall time.
+    app.state.get_resumed_continuation_context = GetResumedContinuationContext(
+        store, PEPPER, clock=lambda: dt + timedelta(seconds=14)
+    )
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http_client:
         url = f"/api/tasks/{parent_id}/continuation-context?assignment_id={res_claim.assignment.assignment_id}"
@@ -1779,13 +1790,18 @@ async def test_v2_resumed_continuation_context_boundary_and_public_api_roundtrip
         )
         assert r_ok.status_code == 200
         body = r_ok.json()
-        assert body["version"] == 2
+        assert body["version"] == 3
         assert body["root_task_id"] == parent_id
         assert body["assignment_id"] == res_claim.assignment.assignment_id
         assert body["fencing_epoch"] == 2
         assert body["resolved_wave"]["resolution"] == "SATISFIED"
+        assert body["contribution_bundle"]["parent_task_id"] == parent_id
+        assert body["contribution_bundle"]["wave_id"] == wave_id
         assert "child_result" not in body
-        assert "child result stays out of v2 context" not in json.dumps(body)
+        assert "child_outcome" not in body
+        # v3 carries child content only inside the authoritative bundle's
+        # contribution records -- never as v1 top-level fields.
+        assert body["contribution_bundle"]["contributions"]
 
     client = OrchestratorClient(
         base_url="http://test",
@@ -1795,9 +1811,11 @@ async def test_v2_resumed_continuation_context_boundary_and_public_api_roundtrip
     parsed_ctx = await client.get_resumed_continuation_context(
         parent_id, res_claim.assignment.assignment_id, res_claim.assignment_proof
     )
-    assert parsed_ctx.version == 2
+    assert parsed_ctx.version == 3
     assert parsed_ctx.resolved_wave is not None
     assert parsed_ctx.resolved_wave.wave_id == wave_id
+    assert parsed_ctx.contribution_bundle is not None
+    assert await client.get_contribution_bundle(parent_id) == parsed_ctx.contribution_bundle
     assert await client.get_continuation(parent_id, version=2) == parsed_ctx.continuation
 
     # Cancelled parent cannot obtain resumed context (even if corrupted claim existed)

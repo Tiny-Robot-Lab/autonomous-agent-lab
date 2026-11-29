@@ -987,6 +987,9 @@ async def test_client_parses_v3_and_serves_cached_bundle() -> None:
 
 
 def test_production_research_path_and_lua_unchanged() -> None:
+    # Increment 3 activation shape: the v3 envelope is produced by the
+    # application layer only. No new endpoint, no Research-side assembly, and
+    # no Redis/Lua claim-version change exist.
     repo = Path(__file__).resolve().parents[1]
     api_source = (repo / "services/orchestrator/src/orchestrator/presentation/api.py").read_text()
     use_cases_source = (
@@ -998,15 +1001,20 @@ def test_production_research_path_and_lua_unchanged() -> None:
     redis_source = (
         repo / "services/orchestrator/src/orchestrator/infrastructure/redis_adapter.py"
     ).read_text()
+    # Activation wiring lives exactly once, in GetResumedContinuationContext.
+    assert "assemble_bundle_carrying_context" in use_cases_source
+    # The claim path still admits continuation versions 1 and 2 only.
+    assert "claim.continuation_version in (1, 2)" in use_cases_source
     for source, name in (
         (api_source, "api.py"),
-        (use_cases_source, "use_cases.py"),
         (processor_source, "processor.py"),
     ):
         assert "contribution_assembly" not in source, name
-        assert "CONTINUATION_CONTEXT_V3" not in source, name
         assert "assemble_bundle_carrying_context" not in source, name
+    assert "assemble_bundle_carrying_context" not in redis_source
     assert "ContributionBundle" not in redis_source
     assert "CONTINUATION_CONTEXT_V3" not in redis_source
-    # The production continuation-context endpoint still serves v1/v2 only.
+    # Research consumes the assembled bundle; it never assembles one.
+    assert "get_contribution_bundle" in processor_source
+    # The production continuation-context endpoint is unchanged.
     assert "get_resumed_continuation_context" in api_source

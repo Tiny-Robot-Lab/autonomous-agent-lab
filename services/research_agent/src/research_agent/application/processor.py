@@ -24,6 +24,9 @@ from agent_contracts import (
 )
 
 from research_agent.application.delegation import ResearchDelegationCoordinator
+from research_agent.application.deterministic_synthesis import (
+    synthesize_deterministic_aggregation,
+)
 from research_agent.application.ports import (
     ContinuationContextReader,
     DelegationClient,
@@ -47,6 +50,48 @@ class ResearchExecutionError(Exception):
         self.task_id = task_id
         self.original_error = original_error
         super().__init__(f"Research task {task_id} failed: {original_error}")
+
+
+def _primary_evidence_text(content: Mapping[str, Any] | None, artifact_id: str) -> str:
+    """Extract the sealed parent primary-evidence text (Issue #35 Increment 3).
+
+    Preserves the long-standing sealed-artifact behavior shared by the v1 and
+    resumed multi-child paths: parent evidence stays parent evidence and is
+    never treated as child artifact provenance.
+    """
+    if not isinstance(content, Mapping) or not content:
+        raise RuntimeError(f"Primary stage artifact '{artifact_id}' content is missing or corrupt")
+    if "material" in content:
+        text = str(content["material"])
+    elif "summary" in content:
+        text = str(content["summary"])
+    elif "findings" in content:
+        text = str(content["findings"])
+    elif "text" in content:
+        text = str(content["text"])
+    else:
+        text = json.dumps(content)
+    if not text.strip():
+        raise RuntimeError("Primary research evidence text is empty")
+    return text
+
+
+def _required_success_text(wave: Any) -> str | None:
+    """Render required-success threshold metadata without ranking or judgment."""
+    fraction = getattr(wave, "required_success_fraction", None)
+    if fraction is not None:
+        numerator = getattr(fraction, "numerator", None)
+        denominator = getattr(fraction, "denominator", None)
+        if isinstance(fraction, Mapping):
+            numerator = fraction.get("numerator")
+            denominator = fraction.get("denominator")
+        if isinstance(numerator, int) and isinstance(denominator, int):
+            return f"{numerator}/{denominator}"
+        return str(fraction)
+    count = getattr(wave, "required_success_count", None)
+    if isinstance(count, int) and type(count) is not bool:
+        return str(count)
+    return None
 
 
 class ResearchProcessor:
@@ -166,41 +211,74 @@ class ResearchProcessor:
                             f"Primary sealed stage artifact '{art_ref.artifact_id}' missing or unsealed"
                         )
 
-                    # 4. Bounded lifecycle-validation completion (strictly no Issue #35 synthesis/aggregation)
+                    # 4. Authoritative ContributionBundle (Issue #35 Increment 3,
+                    #    activated). Research consumes the assembled bundle; it
+                    #    never performs N+1 authoritative reads or reconstructs
+                    #    the wave. A missing or unbound bundle fails closed.
+                    bundle_reader = getattr(reader, "get_contribution_bundle", None)
+                    if bundle_reader is None:
+                        raise RuntimeError(
+                            f"Contribution bundle reader not available for resumed task '{task.task_id}'"
+                        )
+                    bundle = await bundle_reader(task.task_id)
+                    if bundle is None:
+                        raise RuntimeError(
+                            f"Contribution bundle not found for resumed task '{task.task_id}'"
+                        )
+                    if (
+                        bundle.parent_task_id != continuation.parent_task_id
+                        or bundle.wave_id != continuation.wave_id
+                        or tuple(bundle.required_child_task_ids)
+                        != tuple(continuation.required_child_task_ids)
+                    ):
+                        raise RuntimeError(
+                            f"Contribution bundle is not bound to continuation for task '{task.task_id}'"
+                        )
+
+                    # 5. Barrier policy and required-success metadata, read-only.
                     policy_str = BarrierPolicy.WAIT_ALL.value
+                    required_success: str | None = None
+                    wave_rec = None
                     if hasattr(reader, "get_accepted_delegation_wave"):
                         try:
-                            wave_rec = await reader.get_accepted_delegation_wave(task.task_id, continuation.wave_id)
-                            if (
-                                wave_rec is not None
-                                and hasattr(wave_rec, "barrier_policy")
-                                and isinstance(wave_rec.barrier_policy, str)
-                                and wave_rec.barrier_policy.strip()
-                            ):
-                                policy_str = wave_rec.barrier_policy.strip()
+                            wave_rec = await reader.get_accepted_delegation_wave(
+                                task.task_id, continuation.wave_id
+                            )
                         except Exception as exc:  # noqa: BLE001 - best-effort fallback to WAIT_ALL
-                            logger.debug("Failed to read accepted delegation wave for task %s: %s", task.task_id, exc)
-                    elif hasattr(reader, "_cached_contexts"):
+                            logger.debug(
+                                "Failed to read accepted delegation wave for task %s: %s",
+                                task.task_id,
+                                exc,
+                            )
+                            wave_rec = None
+                    if wave_rec is None and hasattr(reader, "_cached_contexts"):
                         ctx = getattr(reader, "_cached_contexts", {}).get(task.task_id)
-                        if (
-                            ctx is not None
-                            and ctx.resolved_wave is not None
-                            and isinstance(ctx.resolved_wave.barrier_policy, str)
-                            and ctx.resolved_wave.barrier_policy.strip()
-                        ):
-                            policy_str = ctx.resolved_wave.barrier_policy.strip()
+                        if ctx is not None and ctx.resolved_wave is not None:
+                            wave_rec = ctx.resolved_wave
+                    if (
+                        wave_rec is not None
+                        and isinstance(getattr(wave_rec, "barrier_policy", None), str)
+                        and wave_rec.barrier_policy.strip()
+                    ):
+                        policy_str = wave_rec.barrier_policy.strip()
+                        required_success = _required_success_text(wave_rec)
 
-                    child_count = len(continuation.required_child_task_ids)
-                    lifecycle_output = (
-                        "Collaborative Research parent lifecycle complete. Authoritative wave resolution: "
-                        f"{continuation.wave_resolution} across {child_count} analysis children "
-                        f"(barrier_policy={policy_str}). "
-                        "Structured child-result aggregation remains Issue #35."
+                    # 6. Deterministic structured synthesis (no inference,
+                    #    ranking, or runtime/executor identity).
+                    primary_evidence_text = _primary_evidence_text(
+                        stage_artifact.content, art_ref.artifact_id
+                    )
+                    final_output, aggregated_sources = synthesize_deterministic_aggregation(
+                        primary_evidence_text=primary_evidence_text,
+                        bundle=bundle,
+                        barrier_policy=policy_str,
+                        required_success=required_success,
                     )
                     result = ResearchResult(
                         task_id=task.task_id,
-                        output=lifecycle_output,
+                        output=final_output,
                         acknowledged=True,
+                        sources=aggregated_sources,
                     )
                 else:
                     # 1. Authoritative TaskInput
@@ -229,25 +307,9 @@ class ResearchProcessor:
                         raise RuntimeError(
                             f"Primary sealed stage artifact '{art_ref.artifact_id}' missing or unsealed"
                         )
-                    if not isinstance(stage_artifact.content, Mapping) or not stage_artifact.content:
-                        raise RuntimeError(
-                            f"Primary stage artifact '{art_ref.artifact_id}' content is missing or corrupt"
-                        )
-
-                    primary_evidence_text = ""
-                    if "material" in stage_artifact.content:
-                        primary_evidence_text = str(stage_artifact.content["material"])
-                    elif "summary" in stage_artifact.content:
-                        primary_evidence_text = str(stage_artifact.content["summary"])
-                    elif "findings" in stage_artifact.content:
-                        primary_evidence_text = str(stage_artifact.content["findings"])
-                    elif "text" in stage_artifact.content:
-                        primary_evidence_text = str(stage_artifact.content["text"])
-                    else:
-                        primary_evidence_text = json.dumps(stage_artifact.content)
-
-                    if not primary_evidence_text.strip():
-                        raise RuntimeError("Primary research evidence text is empty")
+                    primary_evidence_text = _primary_evidence_text(
+                        stage_artifact.content, art_ref.artifact_id
+                    )
 
                     # 4. Child terminal outcome
                     child_outcome = await reader.get_terminal_outcome(child_task_id)
