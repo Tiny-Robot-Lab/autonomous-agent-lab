@@ -23,7 +23,12 @@ class ResearchDelegationCoordinator:
     """
 
     ALLOWED_DECISIONS = frozenset(
-        {"complete_locally", "delegate_analysis", "delegate_analysis_wave"}
+        {
+            "complete_locally",
+            "delegate_analysis",
+            "delegate_analysis_wave",
+            "delegate_analysis_wave_partial",
+        }
     )
 
     def __init__(self, mode: str = "complete_locally") -> None:
