@@ -29,6 +29,12 @@ from .continuation_context import (
     MAX_CONTINUATION_CONTEXT_V2_BYTES,
     ResumedContinuationContext,
 )
+from .contribution_bundle import (
+    CONTRIBUTION_BUNDLE_CONTRACT_VERSION,
+    MAX_CONTRIBUTION_BUNDLE_BYTES,
+    ChildContribution,
+    ContributionBundle,
+)
 from .delegation_grant import (
     DELEGATION_GRANT_CONTRACT_VERSION,
     DELEGATION_GRANT_V2_CONTRACT_VERSION,
@@ -312,6 +318,7 @@ __all__ = [
     "CONTINUATION_V2_STATE_ACTIVE",
     "CONTINUATION_V2_STATE_CLOSED",
     "CONTINUATION_V2_STATE_RELEASED",
+    "CONTRIBUTION_BUNDLE_CONTRACT_VERSION",
     "DEFAULT_HEALTH_PROBE_TIMEOUT_SECONDS",
     "DELEGATION_GRANT_CONTRACT_VERSION",
     "DELEGATION_GRANT_V2_CONTRACT_VERSION",
@@ -330,6 +337,7 @@ __all__ = [
     "MAX_CONTINUATION_BYTES",
     "MAX_CONTINUATION_CONTEXT_V2_BYTES",
     "MAX_CONTINUATION_IDENTIFIER_BYTES",
+    "MAX_CONTRIBUTION_BUNDLE_BYTES",
     "MAX_CONTROL_RECORD_BYTES",
     "MAX_FRACTION_VALUE",
     "MAX_ITEM_CONTROL_FIELDS_BYTES",
@@ -387,12 +395,14 @@ __all__ = [
     "BarrierEvaluationOutcome",
     "BarrierEvaluationResult",
     "BarrierPolicy",
+    "ChildContribution",
     "ChildTaskExecutionMaterial",
     "ClaimExpiryRecord",
     "ClaimTaskResponse",
     "CompletionCommand",
     "CompletionRecord",
     "CompletionResponse",
+    "ContributionBundle",
     "DelegationGrant",
     "DelegationGrantV2",
     "DelegationProposalRecord",
