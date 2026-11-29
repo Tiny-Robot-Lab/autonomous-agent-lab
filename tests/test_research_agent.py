@@ -4266,6 +4266,11 @@ async def test_research_delegation_coordinator_wave_mode() -> None:
     assert coord.decide(task, "initial") == "delegate_analysis_wave"
     assert coord.decide(task, "resumed_continuation") == "complete_locally"
 
+    coord_partial = ResearchDelegationCoordinator("delegate_analysis_wave_partial")
+    assert coord_partial.mode == "delegate_analysis_wave_partial"
+    assert coord_partial.decide(task, "initial") == "delegate_analysis_wave_partial"
+    assert coord_partial.decide(task, "resumed_continuation") == "complete_locally"
+
 
 @pytest.mark.anyio
 async def test_research_processor_proposes_wave_and_yields() -> None:
@@ -4318,6 +4323,52 @@ async def test_research_processor_proposes_wave_and_yields() -> None:
         "analysis-operations",
     ]
     # Verified yield: no turn completion submitted
+    mock_client.submit_completion.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_research_processor_proposes_partial_wave_and_yields() -> None:
+    from agent_contracts import BarrierPolicy, DelegationWaveProposalRequest
+    from research_agent.application.delegation import ResearchDelegationCoordinator
+
+    mock_bus = AsyncMock()
+    mock_executor = AsyncMock()
+    mock_executor.execute.return_value = ResearchResult(
+        task_id="task-wave-part-1",
+        output="Primary research deployment plan material.",
+        acknowledged=True,
+    )
+    mock_client = AsyncMock()
+
+    processor = ResearchProcessor(
+        agent_id="research-test",
+        bus=mock_bus,
+        executor=mock_executor,
+        completion_client=mock_client,
+        delegation_client=mock_client,
+        delegation_coordinator=ResearchDelegationCoordinator("delegate_analysis_wave_partial"),
+    )
+
+    task = TaskRequested.create("Propose a practical deployment plan for a small self-hosted learning service.")
+    await processor.run_once(
+        task,
+        assignment_id="asgn-wave-part-1",
+        assignment_proof="proof-wave-part-1",
+        execution_kind="initial",
+    )
+
+    mock_client.stage_artifact.assert_awaited_once()
+    mock_client.propose_delegation_wave.assert_awaited_once()
+    call_kwargs = mock_client.propose_delegation_wave.call_args.kwargs
+    assert call_kwargs["task_id"] == task.task_id
+    assert call_kwargs["assignment_id"] == "asgn-wave-part-1"
+    assert call_kwargs["assignment_proof"] == "proof-wave-part-1"
+    wave_req: DelegationWaveProposalRequest = call_kwargs["request"]
+    assert wave_req.barrier_policy == BarrierPolicy.PARTIAL.value
+    assert wave_req.required_success_fraction is not None
+    assert wave_req.required_success_fraction.numerator == 2
+    assert wave_req.required_success_fraction.denominator == 3
+    assert len(wave_req.items) == 3
     mock_client.submit_completion.assert_not_awaited()
 
 

@@ -15,6 +15,7 @@ from agent_contracts import (
     CompletionCommand,
     DelegationWaveProposalItem,
     DelegationWaveProposalRequest,
+    RequiredSuccessFraction,
     TaskContinuationV2,
     TaskRequested,
     TaskResult,
@@ -144,9 +145,13 @@ class ResearchProcessor:
                         raise RuntimeError(
                             f"TaskContinuationV2 state must be '{CONTINUATION_V2_STATE_RELEASED}', got '{continuation.state}'"
                         )
-                    if continuation.wave_resolution != WaveResolution.SATISFIED.value:
+                    if continuation.wave_resolution not in (
+                        WaveResolution.SATISFIED.value,
+                        WaveResolution.TIMED_OUT.value,
+                        WaveResolution.UNSATISFIABLE.value,
+                    ):
                         raise RuntimeError(
-                            f"Expected wave_resolution '{WaveResolution.SATISFIED.value}', got '{continuation.wave_resolution}'"
+                            f"Unexpected wave_resolution '{continuation.wave_resolution}' in released continuation v2"
                         )
 
                     # 3. Sealed StageArtifact
@@ -162,11 +167,34 @@ class ResearchProcessor:
                         )
 
                     # 4. Bounded lifecycle-validation completion (strictly no Issue #35 synthesis/aggregation)
+                    policy_str = BarrierPolicy.WAIT_ALL.value
+                    if hasattr(reader, "get_accepted_delegation_wave"):
+                        try:
+                            wave_rec = await reader.get_accepted_delegation_wave(task.task_id, continuation.wave_id)
+                            if (
+                                wave_rec is not None
+                                and hasattr(wave_rec, "barrier_policy")
+                                and isinstance(wave_rec.barrier_policy, str)
+                                and wave_rec.barrier_policy.strip()
+                            ):
+                                policy_str = wave_rec.barrier_policy.strip()
+                        except Exception as exc:  # noqa: BLE001 - best-effort fallback to WAIT_ALL
+                            logger.debug("Failed to read accepted delegation wave for task %s: %s", task.task_id, exc)
+                    elif hasattr(reader, "_cached_contexts"):
+                        ctx = getattr(reader, "_cached_contexts", {}).get(task.task_id)
+                        if (
+                            ctx is not None
+                            and ctx.resolved_wave is not None
+                            and isinstance(ctx.resolved_wave.barrier_policy, str)
+                            and ctx.resolved_wave.barrier_policy.strip()
+                        ):
+                            policy_str = ctx.resolved_wave.barrier_policy.strip()
+
                     child_count = len(continuation.required_child_task_ids)
                     lifecycle_output = (
                         "Collaborative Research parent lifecycle complete. Authoritative wave resolution: "
                         f"{continuation.wave_resolution} across {child_count} analysis children "
-                        f"(barrier_policy={BarrierPolicy.WAIT_ALL.value}). "
+                        f"(barrier_policy={policy_str}). "
                         "Structured child-result aggregation remains Issue #35."
                     )
                     result = ResearchResult(
@@ -352,7 +380,7 @@ class ResearchProcessor:
                         task.task_id,
                     )
                     return
-                elif decision == "delegate_analysis_wave":
+                elif decision in ("delegate_analysis_wave", "delegate_analysis_wave_partial"):
                     client = self.delegation_client or (
                         self.completion_client
                         if isinstance(self.completion_client, DelegationClient)
@@ -360,7 +388,7 @@ class ResearchProcessor:
                     )
                     if client is None:
                         raise RuntimeError(
-                            "DelegationClient is required for delegate_analysis_wave execution"
+                            f"DelegationClient is required for {decision} execution"
                         )
                     evidence_text = result.output
                     if not evidence_text or not evidence_text.strip():
@@ -404,10 +432,20 @@ class ResearchProcessor:
                             target_capability="analysis",
                         ),
                     )
+                    if decision == "delegate_analysis_wave_partial":
+                        barrier_policy = BarrierPolicy.PARTIAL.value
+                        req_fraction: RequiredSuccessFraction | None = (
+                            RequiredSuccessFraction(numerator=2, denominator=3)
+                        )
+                    else:
+                        barrier_policy = BarrierPolicy.WAIT_ALL.value
+                        req_fraction = None
+
                     wave_req = DelegationWaveProposalRequest(
                         proposal_id=proposal_id,
                         items=items,
-                        barrier_policy=BarrierPolicy.WAIT_ALL.value,
+                        barrier_policy=barrier_policy,
+                        required_success_fraction=req_fraction,
                         parent_input_version=1,
                         version=DELEGATION_WAVE_PROPOSAL_CONTRACT_VERSION,
                     )
