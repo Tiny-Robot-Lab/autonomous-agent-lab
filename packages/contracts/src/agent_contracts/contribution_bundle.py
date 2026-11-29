@@ -32,7 +32,8 @@ from .terminal_completion import (
 CONTRIBUTION_BUNDLE_CONTRACT_VERSION: int = 1
 
 # Delivery-seam bound: the bundle is delivered inside an authenticated
-# ResumedContinuationContext v2, whose canonical envelope is
+# ResumedContinuationContext envelope (dormant version=3 in Increment 2; the
+# version=2 envelope never carries a bundle), whose canonical envelope is
 # MAX_CONTINUATION_CONTEXT_V2_BYTES. The bundle alone must never exceed the
 # envelope it rides in, so it is capped at half that envelope: half for the
 # bundle (contribution records, result/failure text, sources, provenance, and
@@ -40,7 +41,7 @@ CONTRIBUTION_BUNDLE_CONTRACT_VERSION: int = 1
 # for parent input, the released continuation, the sealed artifact reference,
 # resolved wave state, and membership framing. Increment 2 MUST validate the
 # complete serialized continuation context against
-# MAX_CONTINUATION_CONTEXT_V2_BYTES and fail closed when context + bundle
+# MAX_CONTINUATION_CONTEXT_V3_BYTES and fail closed when context + bundle
 # exceed it. Required members, sources, provenance, and contribution records
 # must never be truncated, summarized, dropped, reordered, or selectively
 # omitted to fit.
@@ -376,9 +377,9 @@ class ContributionBundle:
     exact replay of the same wave yields byte-identical serialization.
     It is not a second aggregate-result authority: the fenced parent
     completion remains the single commit point for the parent TaskResult.
-    Delivery seam: the bundle travels inside an authenticated
-    ResumedContinuationContext v2 and is therefore bounded by half that
-    context envelope (see MAX_CONTRIBUTION_BUNDLE_BYTES).
+    Delivery seam: the bundle travels inside the dormant authenticated
+    ResumedContinuationContext version=3 envelope and is therefore bounded by
+    half that context envelope (see MAX_CONTRIBUTION_BUNDLE_BYTES).
     """
 
     version: int = CONTRIBUTION_BUNDLE_CONTRACT_VERSION

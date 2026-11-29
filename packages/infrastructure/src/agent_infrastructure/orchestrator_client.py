@@ -12,8 +12,10 @@ from typing import Any
 
 import httpx
 from agent_contracts import (
+    CONTINUATION_CONTEXT_V3_CONTRACT_VERSION,
     ChildTaskExecutionMaterial,
     CompletionCommand,
+    ContributionBundle,
     DelegationWaveProposalRequest,
     ResumedContinuationContext,
     StageArtifact,
@@ -345,6 +347,17 @@ class OrchestratorClient:
             ):
                 return art
         return None
+
+    async def get_contribution_bundle(self, task_id: str) -> ContributionBundle | None:
+        """Return the cached bundle-carrying (version=3) context's bundle, if any.
+
+        Dormant Increment 2 parsing support: no production Research path calls
+        this accessor until Increment 3 activates the version=3 envelope.
+        """
+        ctx = self._cached_contexts.get(str(task_id).strip())
+        if ctx is None or ctx.version != CONTINUATION_CONTEXT_V3_CONTRACT_VERSION:
+            return None
+        return ctx.contribution_bundle
 
     async def get_terminal_outcome(self, task_id: str) -> TerminalOutcome | None:
         clean_task = str(task_id).strip()

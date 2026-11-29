@@ -1587,6 +1587,10 @@ def test_resumed_continuation_context_v2_contract_strict_validation() -> None:
 
     # Unsupported versions, bool-as-int, unknown fields, missing fields, and forbidden v1 fields
     with pytest.raises(ValueError, match="Unsupported contract version"):
+        ResumedContinuationContext.from_dict({**raw_dict, "version": 4})
+    # Issue #35 Increment 2 reserves version 3 for the dormant bundle-carrying
+    # envelope: a v2 payload re-tagged as v3 without a bundle fails closed.
+    with pytest.raises(ValueError, match="contribution_bundle is required"):
         ResumedContinuationContext.from_dict({**raw_dict, "version": 3})
     with pytest.raises(TypeError, match="bool"):
         ResumedContinuationContext.from_dict({**raw_dict, "fencing_epoch": True})
