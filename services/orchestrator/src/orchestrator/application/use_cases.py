@@ -85,6 +85,7 @@ from orchestrator.domain.task import (
     Task,
 )
 
+from .contribution_assembly import assemble_bundle_carrying_context
 from .ports import (
     AssessingCapabilityRouter,
     AuthoritativeTaskStore,
@@ -2348,12 +2349,14 @@ class GetResumedContinuationContext:
         self,
         task_store: AuthoritativeTaskStore,
         assignment_proof_pepper: str,
+        clock: Any = None,
     ) -> None:
         if task_store is None:
             raise TypeError("GetResumedContinuationContext requires an AuthoritativeTaskStore")
         self._task_store = task_store
         self._master_secret = parse_master_secret(assignment_proof_pepper)
         self._token_key, self._verifier_key = derive_proof_subkeys(self._master_secret)
+        self._clock = clock or (lambda: datetime.now(UTC))
 
     async def execute(
         self,
@@ -2421,12 +2424,25 @@ class GetResumedContinuationContext:
             raise InvalidClaimProofError("Assignment proof verification failed")
 
         if claim.continuation_version == 2:
-            return await self._task_store.read_resumed_continuation_v2_context(
+            parent_context = await self._task_store.read_resumed_continuation_v2_context(
                 parent_task_id=clean_task,
                 assignment_id=clean_assignment,
                 principal_id=principal.principal_id,
                 bound_agent_id=principal.bound_agent_id,
                 expected_fencing_epoch=cur_epoch,
+            )
+            # Issue #35 Increment 3 activation: eligible resumed multi-child v2
+            # turns return the bundle-carrying version=3 envelope after
+            # authoritative assembly. The claim stays version=2 (no Redis/Lua
+            # claim-version change); assembly errors propagate as v3-or-error
+            # with no silent fallback to lifecycle-only v2.
+            return await assemble_bundle_carrying_context(
+                task_store=self._task_store,
+                completion_store=self._task_store,
+                parent_context=parent_context,
+                assignment_id=clean_assignment,
+                expected_fencing_epoch=cur_epoch,
+                now=normalize_canonical_utc_timestamp(self._clock()),
             )
 
         # 1. Authoritative TaskInput v1

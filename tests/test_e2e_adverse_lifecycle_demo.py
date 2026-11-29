@@ -290,11 +290,16 @@ async def test_e2e_partial_barrier_satisfaction_and_residual_closure(
 
         parent_result = await store.get_canonical_result(parent_id)
         assert parent_result is not None
+        assert "Primary Research Evidence:" in parent_result.output
+        assert "Collaboration Outcome:" in parent_result.output
         assert (
-            "Authoritative wave resolution: SATISFIED across 3 analysis children (barrier_policy=PARTIAL)"
+            "Authoritative wave resolution: SATISFIED across 3 analysis children (barrier_policy=PARTIAL"
             in parent_result.output
         )
-        assert "Structured child-result aggregation remains Issue #35" in parent_result.output
+        assert "Structured child-result aggregation remains Issue #35" not in parent_result.output
+        assert "required_success=2/3" in parent_result.output
+        assert "successful_contributions=2" in parent_result.output
+        assert "Closed at barrier resolution without contribution." in parent_result.output
 
         collab_final = (await http_client.get(f"/api/tasks/{parent_id}/collaboration")).json()
         assert collab_final["parent_status"] == "completed"
@@ -423,8 +428,15 @@ async def test_e2e_analysis_child_canonical_failure_wait_all(
         assert store.statuses[parent_id] == "completed"
         parent_result = await store.get_canonical_result(parent_id)
         assert parent_result is not None
-        assert "Authoritative wave resolution: SATISFIED across 3 analysis children" in parent_result.output
-        assert "Structured child-result aggregation remains Issue #35" in parent_result.output
+        assert "Primary Research Evidence:" in parent_result.output
+        assert "Collaboration Outcome:" in parent_result.output
+        assert (
+            "Authoritative wave resolution: SATISFIED across 3 analysis children"
+            in parent_result.output
+        )
+        assert "Structured child-result aggregation remains Issue #35" not in parent_result.output
+        assert "successful_contributions=2" in parent_result.output
+        assert "status=failed" in parent_result.output
 
 
 @pytest.mark.anyio
@@ -738,8 +750,16 @@ async def test_e2e_wave_timeout_and_parent_resumption(
         assert store.statuses[parent_id] == "completed"
         parent_result = await store.get_canonical_result(parent_id)
         assert parent_result is not None
-        assert "Authoritative wave resolution: TIMED_OUT across 3 analysis children" in parent_result.output
-        assert "Structured child-result aggregation remains Issue #35" in parent_result.output
+        assert "Primary Research Evidence:" in parent_result.output
+        assert "Collaboration Outcome:" in parent_result.output
+        assert (
+            "Authoritative wave resolution: TIMED_OUT across 3 analysis children"
+            in parent_result.output
+        )
+        assert "Structured child-result aggregation remains Issue #35" not in parent_result.output
+        assert "successful_contributions=1" in parent_result.output
+        assert "status=completed" in parent_result.output
+        assert "Closed at barrier resolution without contribution." in parent_result.output
 
         collab_final = (await http_client.get(f"/api/tasks/{parent_id}/collaboration")).json()
         assert collab_final["parent_status"] == "completed"

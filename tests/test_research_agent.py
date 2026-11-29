@@ -4377,10 +4377,13 @@ async def test_research_processor_resumed_v2_lifecycle_only() -> None:
     from agent_contracts import (
         CONTINUATION_V2_STATE_RELEASED,
         ArtifactReference,
+        ChildContribution,
+        ContributionBundle,
         StageArtifact,
         TaskContinuationV2,
         TaskInput,
         WaveResolution,
+        derive_terminal_outcome_id,
     )
 
     mock_bus = AsyncMock()
@@ -4433,6 +4436,32 @@ async def test_research_processor_resumed_v2_lifecycle_only() -> None:
     )
     mock_reader.get_stage_artifact.return_value = stage_art
 
+    import hashlib
+
+    def _oid(cid: str) -> str:
+        return derive_terminal_outcome_id(hashlib.sha256(f"{cid}:completed".encode()).hexdigest())
+
+    child_ids = (f"{parent_id}.c1", f"{parent_id}.c2", f"{parent_id}.c3")
+    contribs = tuple(
+        ChildContribution(
+            child_task_id=cid,
+            required_capability="analysis",
+            status="completed",
+            outcome_id=_oid(cid),
+            result_output=f"Findings from {cid}.",
+            sources=[{"uri": f"https://example.com/{cid}"}],
+        )
+        for cid in child_ids
+    )
+    mock_reader.get_contribution_bundle.return_value = ContributionBundle(
+        parent_task_id=parent_id,
+        wave_id="wave-1",
+        barrier_policy="WAIT_ALL",
+        resolution="SATISFIED",
+        required_child_task_ids=child_ids,
+        contributions=contribs,
+    )
+
     processor = ResearchProcessor(
         agent_id="research-test",
         bus=mock_bus,
@@ -4456,10 +4485,19 @@ async def test_research_processor_resumed_v2_lifecycle_only() -> None:
     assert cmd.continuation_version == 2
     assert cmd.completed_result is not None
     output = cmd.completed_result.output
-    assert "Collaborative Research parent lifecycle complete. Authoritative wave resolution: SATISFIED across 3 analysis children (barrier_policy=WAIT_ALL)." in output
-    assert "Structured child-result aggregation remains Issue #35." in output
+    assert "Primary Research Evidence:" in output
+    assert "Sealed primary evidence" in output
+    assert "Collaboration Outcome:" in output
+    assert (
+        "Authoritative wave resolution: SATISFIED across 3 analysis children "
+        "(barrier_policy=WAIT_ALL, successful_contributions=3)." in output
+    )
+    assert "Structured child-result aggregation remains Issue #35." not in output
+    for cid in child_ids:
+        assert cid in output
 
-    # Strict Issue #35 isolation: zero calls to get_canonical_result or get_terminal_outcome
+    # Activated Issue #35 path: bundle consumed once; no N+1 authoritative reads
+    mock_reader.get_contribution_bundle.assert_awaited_once()
     mock_reader.get_canonical_result.assert_not_awaited()
     mock_reader.get_terminal_outcome.assert_not_awaited()
 

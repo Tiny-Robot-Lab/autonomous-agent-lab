@@ -307,16 +307,26 @@ async def test_e2e_production_loop_full_delegation_wave_demo(monkeypatch: pytest
 
         parent_result = await store.get_canonical_result(parent_id)
         assert parent_result is not None
-        assert "Authoritative wave resolution: SATISFIED across 3 analysis children (barrier_policy=WAIT_ALL)" in parent_result.output
-        assert "Structured child-result aggregation remains Issue #35" in parent_result.output
+        assert "Primary Research Evidence:" in parent_result.output
+        assert "Collaboration Outcome:" in parent_result.output
+        assert (
+            "Authoritative wave resolution: SATISFIED across 3 analysis children (barrier_policy=WAIT_ALL"
+            in parent_result.output
+        )
+        assert "Structured child-result aggregation remains Issue #35" not in parent_result.output
 
         # Query canonical result via GET /api/tasks/{parent_id}/result endpoint
         res_resp = await http_client.get(f"/api/tasks/{parent_id}/result")
         assert res_resp.status_code == 200
         res_data = res_resp.json()
         assert res_data["status"] == "completed"
-        assert "Authoritative wave resolution: SATISFIED across 3 analysis children (barrier_policy=WAIT_ALL)" in res_data["output"]
-        assert "Structured child-result aggregation remains Issue #35" in res_data["output"]
+        assert "Primary Research Evidence:" in res_data["output"]
+        assert "Collaboration Outcome:" in res_data["output"]
+        assert (
+            "Authoritative wave resolution: SATISFIED across 3 analysis children (barrier_policy=WAIT_ALL"
+            in res_data["output"]
+        )
+        assert "Structured child-result aggregation remains Issue #35" not in res_data["output"]
 
         # Verify collaboration lifecycle endpoint reflects final completed parent
         collab_final = await http_client.get(f"/api/tasks/{parent_id}/collaboration")
