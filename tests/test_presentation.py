@@ -1997,6 +1997,7 @@ def _make_terminal_outcome(
     bound_agent_id: str = "analysis-agent-1",
     runtime_principal_id: str = "principal-analysis-1",
     safe_summary: str = "Analysis task completed.",
+    failure_code: str | None = None,
 ):
     import hashlib
 
@@ -2015,6 +2016,7 @@ def _make_terminal_outcome(
         terminal_status=terminal_status,
         safe_summary=safe_summary,
         completed_at=completed_at,
+        failure_code=failure_code,
     )
 
 
@@ -2057,6 +2059,8 @@ async def test_presentation_task_collaboration_endpoint_non_collaborative() -> N
         "barrier_policy": None,
         "wave_resolution": None,
         "children": [],
+        "contributions": [],
+        "required_success": None,
     }
 
 
@@ -2163,18 +2167,25 @@ async def test_presentation_task_collaboration_endpoint_unresolved_wave() -> Non
         "status": "pending",
         "terminal_status": None,
     }
+    # Unresolved waves stay lifecycle-only: no contribution section
+    assert res["contributions"] == []
+    assert res["required_success"] is None
 
 
 @pytest.mark.anyio
 async def test_presentation_task_collaboration_endpoint_resolved_satisfied_and_resumable() -> None:
     from agent_contracts import (
+        RESOLVED_DELEGATION_WAVE_V2_CONTRACT_VERSION,
         AcceptedDelegationWave,
+        RequiredCapabilityRecord,
         ResolvedDelegationWave,
         TaskContinuationV2,
+        TaskResult,
     )
     from agent_contracts import (
         TaskInput as ContractTaskInput,
     )
+    from orchestrator.domain.task import TaskLineage
 
     store = InMemoryAuthoritativeTaskStore()
     root = TaskRequested.create("Root parent task")
@@ -2187,14 +2198,34 @@ async def test_presentation_task_collaboration_endpoint_resolved_satisfied_and_r
     child3_id = "child-3"
     children_tuple = (child1_id, child2_id, child3_id)
 
+    child_outcomes: dict[str, dict[str, str | None]] = {}
     for cid in children_tuple:
         store.inputs[(cid, 1)] = ContractTaskInput(
             task_id=cid, prompt=f"Intent for {cid}", created_at=root.created_at
         )
         store.statuses[cid] = "completed"
-        store.terminal_outcomes[cid] = _make_terminal_outcome(
+        outcome = _make_terminal_outcome(
             cid, terminal_status="completed", completed_at=root.created_at
         )
+        store.terminal_outcomes[cid] = outcome
+        store.canonical_results[cid] = TaskResult(
+            task_id=cid,
+            output=f"Output for {cid}.",
+            status="completed",
+            acknowledged=True,
+        )
+        store.required_capabilities[cid] = RequiredCapabilityRecord(
+            task_id=cid,
+            required_capability="analysis",
+            created_at=root.created_at,
+            version=1,
+        )
+        store.lineages[cid] = TaskLineage(
+            task_id=cid,
+            root_task_id=root.task_id,
+            parent_task_id=root.task_id,
+        )
+        child_outcomes[cid] = {"status": "completed", "outcome_id": outcome.outcome_id}
 
     continuation = TaskContinuationV2(
         parent_task_id=root.task_id,
@@ -2222,13 +2253,26 @@ async def test_presentation_task_collaboration_endpoint_resolved_satisfied_and_r
     store.accepted_waves[(root.task_id, wave_id)] = accepted_wave
 
     resolved_wave = ResolvedDelegationWave(
+        version=RESOLVED_DELEGATION_WAVE_V2_CONTRACT_VERSION,
         wave_id=wave_id,
         parent_task_id=root.task_id,
         required_child_task_ids=children_tuple,
+        accepted_at=root.created_at,
+        accepted_wave_fingerprint="a" * 64,
         barrier_policy="WAIT_ALL",
         resolution="SATISFIED",
         resolved_at=root.created_at,
         wave_deadline=deadline_deriv.wave_deadline,
+        deadline_policy_id="deterministic_bounded_baseline_v1",
+        deadline_policy_version=1,
+        completed_count=3,
+        terminal_count=3,
+        unresolved_count=0,
+        child_outcomes=child_outcomes,
+        residual_child_task_ids=(),
+        triggering_child_task_id=child1_id,
+        triggering_assignment_id=f"asgn-{child1_id}",
+        triggering_fencing_epoch=1,
     )
     store.resolved_waves[(root.task_id, wave_id)] = resolved_wave
 
@@ -2253,18 +2297,30 @@ async def test_presentation_task_collaboration_endpoint_resolved_satisfied_and_r
     for c in res["children"]:
         assert c["status"] == "completed"
         assert c["terminal_status"] == "completed"
+    # Structured contributions mirror required membership order
+    assert res["required_success"] is None
+    assert [c["child_task_id"] for c in res["contributions"]] == list(children_tuple)
+    for contrib in res["contributions"]:
+        assert contrib["required_capability"] == "analysis"
+        assert contrib["status"] == "completed"
+        assert contrib["result_output"] == f"Output for {contrib['child_task_id']}."
+        assert "failure_summary" not in contrib
 
 
 @pytest.mark.anyio
 async def test_presentation_task_collaboration_endpoint_residual_closed_child() -> None:
     from agent_contracts import (
+        RESOLVED_DELEGATION_WAVE_V2_CONTRACT_VERSION,
         AcceptedDelegationWave,
+        RequiredCapabilityRecord,
         ResolvedDelegationWave,
         TaskContinuationV2,
+        TaskResult,
     )
     from agent_contracts import (
         TaskInput as ContractTaskInput,
     )
+    from orchestrator.domain.task import TaskLineage
 
     store = InMemoryAuthoritativeTaskStore()
     root = TaskRequested.create("Root parent task")
@@ -2277,29 +2333,61 @@ async def test_presentation_task_collaboration_endpoint_residual_closed_child() 
     child3_id = "child-c3"
     children_tuple = (child1_id, child2_id, child3_id)
 
+    child_outcomes: dict[str, dict[str, str | None]] = {}
+
     # child 1 completed
     store.inputs[(child1_id, 1)] = ContractTaskInput(
         task_id=child1_id, prompt="Intent 1", created_at=root.created_at
     )
     store.statuses[child1_id] = "completed"
-    store.terminal_outcomes[child1_id] = _make_terminal_outcome(
+    outcome1 = _make_terminal_outcome(
         child1_id, terminal_status="completed", completed_at=root.created_at
     )
+    store.terminal_outcomes[child1_id] = outcome1
+    store.canonical_results[child1_id] = TaskResult(
+        task_id=child1_id,
+        output="Output for child-c1.",
+        status="completed",
+        acknowledged=True,
+    )
+    child_outcomes[child1_id] = {"status": "completed", "outcome_id": outcome1.outcome_id}
 
     # child 2 completed
     store.inputs[(child2_id, 1)] = ContractTaskInput(
         task_id=child2_id, prompt="Intent 2", created_at=root.created_at
     )
     store.statuses[child2_id] = "completed"
-    store.terminal_outcomes[child2_id] = _make_terminal_outcome(
+    outcome2 = _make_terminal_outcome(
         child2_id, terminal_status="completed", completed_at=root.created_at
     )
+    store.terminal_outcomes[child2_id] = outcome2
+    store.canonical_results[child2_id] = TaskResult(
+        task_id=child2_id,
+        output="Output for child-c2.",
+        status="completed",
+        acknowledged=True,
+    )
+    child_outcomes[child2_id] = {"status": "completed", "outcome_id": outcome2.outcome_id}
 
     # child 3 residual closed
     store.inputs[(child3_id, 1)] = ContractTaskInput(
         task_id=child3_id, prompt="Intent 3", created_at=root.created_at
     )
     store.statuses[child3_id] = "ended / barrier_resolved"
+    child_outcomes[child3_id] = {"status": "ended / barrier_resolved", "outcome_id": None}
+
+    for cid in children_tuple:
+        store.required_capabilities[cid] = RequiredCapabilityRecord(
+            task_id=cid,
+            required_capability="analysis",
+            created_at=root.created_at,
+            version=1,
+        )
+        store.lineages[cid] = TaskLineage(
+            task_id=cid,
+            root_task_id=root.task_id,
+            parent_task_id=root.task_id,
+        )
 
     continuation = TaskContinuationV2(
         parent_task_id=root.task_id,
@@ -2319,7 +2407,8 @@ async def test_presentation_task_collaboration_endpoint_residual_closed_child() 
         wave_id=wave_id,
         parent_task_id=root.task_id,
         required_child_task_ids=children_tuple,
-        barrier_policy="WAIT_ALL",
+        barrier_policy="PARTIAL",
+        required_success_fraction={"numerator": 2, "denominator": 3},
         deadline_derivation=deadline_deriv,
         accepted_at=root.created_at,
         wave_deadline=deadline_deriv.wave_deadline,
@@ -2327,14 +2416,28 @@ async def test_presentation_task_collaboration_endpoint_residual_closed_child() 
     store.accepted_waves[(root.task_id, wave_id)] = accepted_wave
 
     resolved_wave = ResolvedDelegationWave(
+        version=RESOLVED_DELEGATION_WAVE_V2_CONTRACT_VERSION,
         wave_id=wave_id,
         parent_task_id=root.task_id,
         required_child_task_ids=children_tuple,
-        barrier_policy="WAIT_ALL",
+        accepted_at=root.created_at,
+        accepted_wave_fingerprint="a" * 64,
+        barrier_policy="PARTIAL",
+        required_success_fraction={"numerator": 2, "denominator": 3},
         resolution="SATISFIED",
         resolved_at=root.created_at,
         wave_deadline=deadline_deriv.wave_deadline,
+        deadline_policy_id="deterministic_bounded_baseline_v1",
+        deadline_policy_version=1,
+        completed_count=2,
+        terminal_count=2,
+        unresolved_count=1,
+        child_outcomes=child_outcomes,
+        residual_child_task_ids=(child3_id,),
         residual_disposition="ended / barrier_resolved",
+        triggering_child_task_id=child1_id,
+        triggering_assignment_id=f"asgn-{child1_id}",
+        triggering_fencing_epoch=1,
     )
     store.resolved_waves[(root.task_id, wave_id)] = resolved_wave
 
@@ -2353,6 +2456,11 @@ async def test_presentation_task_collaboration_endpoint_residual_closed_child() 
         "status": "ended / barrier_resolved",
         "terminal_status": None,
     }
+    assert res["required_success"] == "2/3"
+    contribs = {c["child_task_id"]: c for c in res["contributions"]}
+    assert contribs[child3_id]["status"] == "ended / barrier_resolved"
+    assert "outcome_id" not in contribs[child3_id]
+    assert "result_output" not in contribs[child3_id]
 
 
 @pytest.mark.anyio
@@ -2381,13 +2489,17 @@ async def test_presentation_task_collaboration_endpoint_not_found_and_validation
 @pytest.mark.anyio
 async def test_presentation_task_collaboration_endpoint_data_minimization() -> None:
     from agent_contracts import (
+        RESOLVED_DELEGATION_WAVE_V2_CONTRACT_VERSION,
         AcceptedDelegationWave,
+        RequiredCapabilityRecord,
         ResolvedDelegationWave,
         TaskContinuationV2,
+        TaskResult,
     )
     from agent_contracts import (
         TaskInput as ContractTaskInput,
     )
+    from orchestrator.domain.task import TaskLineage
 
     store = InMemoryAuthoritativeTaskStore()
     root = TaskRequested.create("Root task for minimization check")
@@ -2396,23 +2508,50 @@ async def test_presentation_task_collaboration_endpoint_data_minimization() -> N
 
     wave_id = "wave-minimization"
     child_id = "child-min-1"
+    child2_id = "child-min-2"
+    children_tuple = (child_id, child2_id)
 
-    store.inputs[(child_id, 1)] = ContractTaskInput(
-        task_id=child_id, prompt="Minimization intent", created_at=root.created_at
-    )
-    store.statuses[child_id] = "completed"
-    store.terminal_outcomes[child_id] = _make_terminal_outcome(
-        child_id,
-        terminal_status="completed",
-        completed_at=root.created_at,
-        safe_summary="A safe summary that must be omitted",
-        runtime_principal_id="principal-analysis-1",
-    )
+    child_outcomes: dict[str, dict[str, str | None]] = {}
+    for cid, prompt in (
+        (child_id, "Minimization intent"),
+        (child2_id, "Second minimization intent"),
+    ):
+        store.inputs[(cid, 1)] = ContractTaskInput(
+            task_id=cid, prompt=prompt, created_at=root.created_at
+        )
+        store.statuses[cid] = "completed"
+        outcome = _make_terminal_outcome(
+            cid,
+            terminal_status="completed",
+            completed_at=root.created_at,
+            safe_summary="A safe summary that must be omitted",
+            runtime_principal_id="principal-analysis-1",
+        )
+        store.terminal_outcomes[cid] = outcome
+        store.canonical_results[cid] = TaskResult(
+            task_id=cid,
+            output=f"Output for {cid}.",
+            status="completed",
+            acknowledged=True,
+            sources=[{"url": "https://example.com/evidence"}],
+        )
+        store.required_capabilities[cid] = RequiredCapabilityRecord(
+            task_id=cid,
+            required_capability="analysis",
+            created_at=root.created_at,
+            version=1,
+        )
+        store.lineages[cid] = TaskLineage(
+            task_id=cid,
+            root_task_id=root.task_id,
+            parent_task_id=root.task_id,
+        )
+        child_outcomes[cid] = {"status": "completed", "outcome_id": outcome.outcome_id}
 
     continuation = TaskContinuationV2(
         parent_task_id=root.task_id,
         wave_id=wave_id,
-        required_child_task_ids=(child_id,),
+        required_child_task_ids=children_tuple,
         created_at=root.created_at,
         updated_at=root.created_at,
         continuation_version=2,
@@ -2422,11 +2561,11 @@ async def test_presentation_task_collaboration_endpoint_data_minimization() -> N
     store.continuations[(root.task_id, 2)] = continuation
     store.latest_continuation[root.task_id] = 2
 
-    deadline_deriv = _make_deadline_derivation(1, root.created_at)
+    deadline_deriv = _make_deadline_derivation(2, root.created_at)
     accepted_wave = AcceptedDelegationWave(
         wave_id=wave_id,
         parent_task_id=root.task_id,
-        required_child_task_ids=(child_id,),
+        required_child_task_ids=children_tuple,
         barrier_policy="WAIT_ALL",
         deadline_derivation=deadline_deriv,
         accepted_at=root.created_at,
@@ -2435,13 +2574,26 @@ async def test_presentation_task_collaboration_endpoint_data_minimization() -> N
     store.accepted_waves[(root.task_id, wave_id)] = accepted_wave
 
     resolved_wave = ResolvedDelegationWave(
+        version=RESOLVED_DELEGATION_WAVE_V2_CONTRACT_VERSION,
         wave_id=wave_id,
         parent_task_id=root.task_id,
-        required_child_task_ids=(child_id,),
+        required_child_task_ids=children_tuple,
+        accepted_at=root.created_at,
+        accepted_wave_fingerprint="a" * 64,
         barrier_policy="WAIT_ALL",
         resolution="SATISFIED",
         resolved_at=root.created_at,
         wave_deadline=deadline_deriv.wave_deadline,
+        deadline_policy_id="deterministic_bounded_baseline_v1",
+        deadline_policy_version=1,
+        completed_count=2,
+        terminal_count=2,
+        unresolved_count=0,
+        child_outcomes=child_outcomes,
+        residual_child_task_ids=(),
+        triggering_child_task_id=child_id,
+        triggering_assignment_id=f"asgn-{child_id}",
+        triggering_fencing_epoch=1,
     )
     store.resolved_waves[(root.task_id, wave_id)] = resolved_wave
 
@@ -2459,6 +2611,7 @@ async def test_presentation_task_collaboration_endpoint_data_minimization() -> N
     # Excluded fields must not be present
     forbidden_terms = [
         "principal-analysis-1",
+        "analysis-agent-1",
         "assignment_proof",
         "proof_digest",
         "fencing_epoch",
@@ -2485,11 +2638,23 @@ async def test_presentation_task_collaboration_endpoint_data_minimization() -> N
         "barrier_policy",
         "wave_resolution",
         "children",
+        "contributions",
+        "required_success",
     }
     assert set(res.keys()) == approved_keys
     child_approved_keys = {"task_id", "intent", "status", "terminal_status"}
     for child in res["children"]:
         assert set(child.keys()) == child_approved_keys
+    contribution_approved_keys = {
+        "child_task_id",
+        "required_capability",
+        "status",
+        "outcome_id",
+        "result_output",
+        "sources",
+    }
+    for contrib in res["contributions"]:
+        assert set(contrib.keys()) == contribution_approved_keys
 
 
 @pytest.mark.anyio
@@ -2534,8 +2699,21 @@ def test_dashboard_html_contains_collaboration_elements() -> None:
     assert 'id="collab-content"' in content
     assert 'class="card collab-card"' in content
 
-    # Issue #35 boundary notice is explicitly displayed in copy
-    assert "Child result aggregation and multi-agent synthesis remain deferred to Issue #35" in content
+    # Copy describes lifecycle plus specialist contributions (#37)
+    assert "Authoritative delegation lifecycle and specialist contributions." in content
+    assert "remain deferred to Issue #35" not in content
+
+    # Structured contribution rendering exists and stays read-only
+    assert "capability=" in content
+    assert "<details" in content
+    assert "renderContributionDetail" in content
+    assert "No child result was produced (dispatch_failed)." in content
+    assert "Closed at barrier resolution without contribution." in content
+    assert "Required success:" in content
+    # The browser only uses the public projection, never runtime endpoints
+    assert "continuation-context" not in content
+    assert "X-Assignment-Proof" not in content
+    assert "Bearer " not in content
 
     # Polling integration with task result polling
     assert "fetchTaskCollaboration(taskId)" in content
@@ -2570,6 +2748,10 @@ def test_dashboard_html_collaboration_labels_and_distinctions() -> None:
     # Residual status matches exact authoritative string
     assert "s === 'ended / barrier_resolved'" in content
     assert "s.includes('barrier_resolved')" not in content
+
+    # Dispatch failure has an exact badge without inventing vocabulary
+    assert "s === 'dispatch_failed'" in content
+    assert "'Dispatch Failed'" in content
 
     # Unknown intent fallback
     assert "'Unknown intent'" in content
@@ -2815,26 +2997,105 @@ async def test_presentation_task_collaboration_corrupt_missing_child_task_input(
 @pytest.mark.parametrize("resolution", ["UNSATISFIABLE", "TIMED_OUT", "CANCELLED", "SATISFIED"])
 async def test_presentation_task_collaboration_wave_resolutions_pass_through_exact(resolution: str) -> None:
     from agent_contracts import (
+        RESOLVED_DELEGATION_WAVE_V2_CONTRACT_VERSION,
         AcceptedDelegationWave,
+        RequiredCapabilityRecord,
         ResolvedDelegationWave,
         TaskContinuationV2,
+        TaskResult,
     )
     from agent_contracts import (
         TaskInput as ContractTaskInput,
     )
+    from orchestrator.domain.task import TaskLineage
 
     store = InMemoryAuthoritativeTaskStore()
     root = TaskRequested.create(f"Root parent task for resolution {resolution}")
     await store.register_root_task(root)
 
-    wave_id = f"wave-res-{resolution.lower()}"
-    child_id = "child-1"
-    children_tuple = (child_id,)
+    # Production-valid per-resolution fixtures (v2 snapshot, membership ≥ 2):
+    # SATISFIED/WAIT_ALL all terminal; TIMED_OUT/CANCELLED carry residuals;
+    # UNSATISFIABLE requires PARTIAL with an unreachable threshold.
+    if resolution == "UNSATISFIABLE":
+        barrier_policy = "PARTIAL"
+        fraction: dict[str, int] | None = {"numerator": 2, "denominator": 3}
+        child_specs = [
+            ("child-1", "failed"),
+            ("child-2", "claim_timed_out"),
+            ("child-3", "ended / barrier_resolved"),
+        ]
+        state = "released"
+    elif resolution in ("TIMED_OUT", "CANCELLED"):
+        barrier_policy = "WAIT_ALL"
+        fraction = None
+        child_specs = [
+            ("child-1", "completed"),
+            ("child-2", "ended / barrier_resolved"),
+        ]
+        state = "released" if resolution == "TIMED_OUT" else "closed"
+    else:
+        barrier_policy = "WAIT_ALL"
+        fraction = None
+        child_specs = [
+            ("child-1", "completed"),
+            ("child-2", "completed"),
+        ]
+        state = "released"
 
-    store.inputs[(child_id, 1)] = ContractTaskInput(
-        task_id=child_id, prompt="Intent 1", created_at=root.created_at
-    )
-    store.statuses[child_id] = "completed"
+    wave_id = f"wave-res-{resolution.lower()}"
+    children_tuple = tuple(cid for cid, _ in child_specs)
+
+    child_outcomes: dict[str, dict[str, str | None]] = {}
+    for cid, status in child_specs:
+        store.inputs[(cid, 1)] = ContractTaskInput(
+            task_id=cid, prompt=f"Intent for {cid}", created_at=root.created_at
+        )
+        store.statuses[cid] = status
+        if status != "ended / barrier_resolved":
+            from agent_contracts import (
+                CLAIM_TIMED_OUT_SAFE_SUMMARY,
+                SAFE_COMPLETION_SUMMARIES,
+            )
+
+            if status == "claim_timed_out":
+                outcome_kwargs: dict = {
+                    "safe_summary": CLAIM_TIMED_OUT_SAFE_SUMMARY,
+                }
+            elif status == "failed":
+                outcome_kwargs = {
+                    "safe_summary": SAFE_COMPLETION_SUMMARIES["EXECUTION_FAILED"],
+                    "failure_code": "EXECUTION_FAILED",
+                }
+            else:
+                outcome_kwargs = {}
+            outcome = _make_terminal_outcome(
+                cid,
+                terminal_status=status,
+                completed_at=root.created_at,
+                **outcome_kwargs,
+            )
+            store.terminal_outcomes[cid] = outcome
+            if status == "completed":
+                store.canonical_results[cid] = TaskResult(
+                    task_id=cid,
+                    output=f"Output for {cid}.",
+                    status="completed",
+                    acknowledged=True,
+                )
+            child_outcomes[cid] = {"status": status, "outcome_id": outcome.outcome_id}
+        else:
+            child_outcomes[cid] = {"status": status, "outcome_id": None}
+        store.required_capabilities[cid] = RequiredCapabilityRecord(
+            task_id=cid,
+            required_capability="analysis",
+            created_at=root.created_at,
+            version=1,
+        )
+        store.lineages[cid] = TaskLineage(
+            task_id=cid,
+            root_task_id=root.task_id,
+            parent_task_id=root.task_id,
+        )
 
     continuation = TaskContinuationV2(
         parent_task_id=root.task_id,
@@ -2843,30 +3104,60 @@ async def test_presentation_task_collaboration_wave_resolutions_pass_through_exa
         created_at=root.created_at,
         updated_at=root.created_at,
         continuation_version=2,
-        state="released" if resolution in ("SATISFIED", "UNSATISFIABLE", "TIMED_OUT") else "closed",
+        state=state,
         wave_resolution=resolution if resolution != "CANCELLED" else None,
     )
     store.continuations[(root.task_id, 2)] = continuation
     store.latest_continuation[root.task_id] = 2
 
-    deadline_deriv = _make_deadline_derivation(1, root.created_at)
+    deadline_deriv = _make_deadline_derivation(len(children_tuple), root.created_at)
+    accepted_kwargs: dict = {
+        "wave_id": wave_id,
+        "parent_task_id": root.task_id,
+        "required_child_task_ids": children_tuple,
+        "barrier_policy": barrier_policy,
+        "deadline_derivation": deadline_deriv,
+        "accepted_at": root.created_at,
+        "wave_deadline": deadline_deriv.wave_deadline,
+    }
+    if fraction is not None:
+        accepted_kwargs["required_success_fraction"] = fraction
     store.accepted_waves[(root.task_id, wave_id)] = AcceptedDelegationWave(
-        wave_id=wave_id,
-        parent_task_id=root.task_id,
-        required_child_task_ids=children_tuple,
-        barrier_policy="WAIT_ALL",
-        deadline_derivation=deadline_deriv,
-        accepted_at=root.created_at,
-        wave_deadline=deadline_deriv.wave_deadline,
+        **accepted_kwargs
     )
+    completed_count = sum(1 for _, s in child_specs if s == "completed")
+    terminal_count = sum(1 for _, s in child_specs if s != "ended / barrier_resolved")
+    residual_ids = tuple(cid for cid, s in child_specs if s == "ended / barrier_resolved")
+    resolved_kwargs: dict = {
+        "version": RESOLVED_DELEGATION_WAVE_V2_CONTRACT_VERSION,
+        "wave_id": wave_id,
+        "parent_task_id": root.task_id,
+        "required_child_task_ids": children_tuple,
+        "accepted_at": root.created_at,
+        "accepted_wave_fingerprint": "a" * 64,
+        "barrier_policy": barrier_policy,
+        "resolution": resolution,
+        "resolved_at": root.created_at,
+        "wave_deadline": deadline_deriv.wave_deadline,
+        "deadline_policy_id": "deterministic_bounded_baseline_v1",
+        "deadline_policy_version": 1,
+        "completed_count": completed_count,
+        "terminal_count": terminal_count,
+        "unresolved_count": len(residual_ids),
+        "child_outcomes": child_outcomes,
+        "residual_child_task_ids": residual_ids,
+    }
+    if fraction is not None:
+        resolved_kwargs["required_success_fraction"] = fraction
+    if resolution in ("SATISFIED", "UNSATISFIABLE"):
+        first_terminal = next(
+            cid for cid, s in child_specs if s != "ended / barrier_resolved"
+        )
+        resolved_kwargs["triggering_child_task_id"] = first_terminal
+        resolved_kwargs["triggering_assignment_id"] = f"asgn-{first_terminal}"
+        resolved_kwargs["triggering_fencing_epoch"] = 1
     store.resolved_waves[(root.task_id, wave_id)] = ResolvedDelegationWave(
-        wave_id=wave_id,
-        parent_task_id=root.task_id,
-        required_child_task_ids=children_tuple,
-        barrier_policy="WAIT_ALL",
-        resolution=resolution,
-        resolved_at=root.created_at,
-        wave_deadline=deadline_deriv.wave_deadline,
+        **resolved_kwargs
     )
 
     app = create_app(
@@ -2879,3 +3170,15 @@ async def test_presentation_task_collaboration_wave_resolutions_pass_through_exa
 
     res = await task_collaboration(root.task_id, request=req)
     assert res["wave_resolution"] == resolution
+    if resolution == "CANCELLED":
+        # ADR-0012: CANCELLED is terminal with no synthesis path, so the
+        # public projection stays lifecycle-only with no contributions.
+        assert res["contributions"] == []
+        assert res["required_success"] is None
+        assert [c["task_id"] for c in res["children"]] == list(children_tuple)
+    else:
+        assert [c["child_task_id"] for c in res["contributions"]] == list(children_tuple)
+    if resolution == "UNSATISFIABLE":
+        assert res["required_success"] == "2/3"
+    elif resolution != "CANCELLED":
+        assert res["required_success"] is None

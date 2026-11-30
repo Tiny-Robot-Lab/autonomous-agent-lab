@@ -6,10 +6,15 @@ from agent_contracts import (
     AgentCandidate,
     LivenessPolicy,
     TaskContinuationV2,
+    WaveResolution,
     evaluate_agent_record,
 )
 from agent_contracts.capabilities import DISALLOWED_METADATA_KEYS
 
+from orchestrator.application.contribution_projection import (
+    build_child_state_snapshot,
+    project_contributions,
+)
 from orchestrator.domain.capability import AgentCapability
 from orchestrator.domain.task import CorruptAuthoritativeRecordError
 
@@ -247,6 +252,8 @@ class GetTaskCollaboration:
                 "barrier_policy": None,
                 "wave_resolution": None,
                 "children": [],
+                "contributions": [],
+                "required_success": None,
             }
 
         continuation = await self._task_store.get_continuation(
@@ -280,13 +287,42 @@ class GetTaskCollaboration:
             else continuation.wave_resolution
         )
 
+        # Issue #37 correction: three-way membership consistency across the
+        # canonical records the public projection reads. The wave contracts
+        # normalize membership to sorted tuples, so exact tuple equality
+        # applies. Any divergence is corrupt authoritative state: fail closed
+        # with no partial lifecycle/contribution response rather than
+        # omitting, adding, reordering, or normalizing children to fit.
+        if resolved_wave is not None and (
+            tuple(accepted_wave.required_child_task_ids)
+            != tuple(resolved_wave.required_child_task_ids)
+            or tuple(continuation.required_child_task_ids)
+            != tuple(resolved_wave.required_child_task_ids)
+        ):
+            raise CorruptAuthoritativeRecordError(
+                f"Delegation wave '{wave_id}' membership is inconsistent "
+                f"across canonical records for task '{clean_id}'"
+            )
+
+        # Request-local single-read child-state snapshot: every required child's
+        # canonical lifecycle status is read exactly once per request, in
+        # authoritative membership order. Lifecycle rows and the contribution
+        # projection below both consume this exact snapshot, so the response
+        # can never pair a lifecycle row with a contribution built from a
+        # different observation. Results are included for resolved
+        # non-cancelled waves so the projection can prove result
+        # presence/absence without re-reading.
+        snapshots = await build_child_state_snapshot(
+            task_store=self._task_store,
+            completion_store=self._completion_store,
+            required_ids=tuple(accepted_wave.required_child_task_ids),
+            include_results=resolved_wave is not None
+            and resolved_wave.resolution != WaveResolution.CANCELLED.value,
+        )
+
         children_list: list[dict[str, Any]] = []
-        for child_id in accepted_wave.required_child_task_ids:
-            child_status = await self._task_store.get_status(child_id)
-            if child_status is None:
-                raise CorruptAuthoritativeRecordError(
-                    f"Required child '{child_id}' for wave '{wave_id}' missing status record"
-                )
+        for snapshot in snapshots:
+            child_id = snapshot.child_task_id
 
             child_input = await self._task_store.get_task_input(
                 child_id, input_version=1
@@ -298,17 +334,38 @@ class GetTaskCollaboration:
             intent = child_input.prompt
 
             terminal_status = None
-            if self._completion_store is not None:
-                outcome = await self._completion_store.get_terminal_outcome(child_id)
-                if outcome is not None:
-                    terminal_status = outcome.terminal_status
+            if snapshot.outcome is not None:
+                terminal_status = snapshot.outcome.terminal_status
 
             children_list.append({
                 "task_id": child_id,
                 "intent": intent,
-                "status": child_status,
+                "status": snapshot.status,
                 "terminal_status": terminal_status,
             })
+
+        # Structured specialist contributions (Issue #37): read-only view of
+        # the authoritative #35 aggregation for resolved waves only. Missing,
+        # corrupt, inconsistent, or unsafe contribution data fails closed via
+        # CorruptAuthoritativeRecordError (HTTP 500); unresolved waves stay
+        # lifecycle-only with no contribution section.
+        # ADR-0012: CANCELLED is terminal with no resumed synthesis path, so a
+        # canonically cancelled wave keeps its authoritative lifecycle display
+        # with no structured contributions; the absence of contributions is
+        # not corruption and nothing is fabricated to fill it.
+        contributions: list[dict[str, Any]] = []
+        required_success: str | None = None
+        if resolved_wave is not None:
+            if resolved_wave.resolution == WaveResolution.CANCELLED.value:
+                pass
+            else:
+                contributions, required_success = await project_contributions(
+                    task_store=self._task_store,
+                    completion_store=self._completion_store,
+                    parent_task_id=clean_id,
+                    resolved_wave=resolved_wave,
+                    snapshots=snapshots,
+                )
 
         return {
             "parent_task_id": clean_id,
@@ -320,4 +377,6 @@ class GetTaskCollaboration:
             "barrier_policy": accepted_wave.barrier_policy,
             "wave_resolution": wave_resolution,
             "children": children_list,
+            "contributions": contributions,
+            "required_success": required_success,
         }

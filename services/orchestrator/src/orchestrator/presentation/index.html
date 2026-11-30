@@ -1433,6 +1433,71 @@
       color: var(--text-faint);
     }
 
+    .collab-child-cap {
+      font-family: var(--font-mono);
+      font-size: 0.6875rem;
+      color: var(--text-faint);
+      display: block;
+      margin-top: 2px;
+    }
+
+    .collab-contrib {
+      margin: 0 0 8px 24px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-small);
+      background: var(--bg-input);
+      padding: 6px 10px;
+      font-size: 0.8125rem;
+    }
+
+    .collab-contrib summary {
+      cursor: pointer;
+      color: var(--accent-cyan);
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+
+    .collab-contrib-body {
+      margin-top: 8px;
+    }
+
+    .collab-result-text {
+      font-size: 0.8125rem;
+      color: var(--text-main);
+      word-break: break-word;
+    }
+
+    .collab-failure {
+      font-size: 0.8125rem;
+      color: var(--state-error);
+      word-break: break-word;
+    }
+
+    .collab-fixed-note {
+      font-size: 0.8125rem;
+      color: var(--text-muted);
+      font-style: italic;
+    }
+
+    .collab-outcome {
+      font-family: var(--font-mono);
+      font-size: 0.6875rem;
+      color: var(--text-faint);
+      margin-top: 6px;
+    }
+
+    .collab-sources {
+      margin: 8px 0 0;
+      padding-left: 18px;
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }
+
+    .collab-sources li {
+      margin-bottom: 4px;
+      word-break: break-all;
+    }
+
     .collab-wave-bar {
       display: flex;
       align-items: center;
@@ -1637,7 +1702,7 @@
         <section class="card collab-card" id="collaboration-card" style="display: none;" aria-labelledby="collab-heading" aria-live="polite">
           <div class="card-header">
             <h2 id="collab-heading" class="card-title">Collaboration Lifecycle</h2>
-            <p class="card-desc">Deterministic lifecycle synchronization (Issue #34/250). Child result aggregation and multi-agent synthesis remain deferred to Issue #35.</p>
+            <p class="card-desc">Authoritative delegation lifecycle and specialist contributions.</p>
           </div>
           <div class="collab-content" id="collab-content"></div>
         </section>
@@ -1707,13 +1772,15 @@
       // Step 3: Bold formatting (**...**)
       formatted = formatted.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
 
-      // Step 4: Markdown links [title](https://...) with strict protocol validation
+      // Step 4: Markdown links [title](https://...) with parsed URL validation
       formatted = formatted.replace(/\[([^\]]+)\]\((https?:\/\/[^\s\)"'<>]+)\)/g, (match, title, url) => {
+        if (!isSafeWebUrl(url)) return match;
         return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="ext-link">${title}</a>`;
       });
 
-      // Step 5: Autolink bare URLs (http:// or https:// only, avoid re-wrapping inside existing <a>)
+      // Step 5: Autolink bare URLs (parsed http/https validation, avoid re-wrapping inside existing <a>)
       formatted = formatted.replace(/(^|[\s(])(https?:\/\/[^\s\)"'<>]+)/g, (match, prefix, url) => {
+        if (!isSafeWebUrl(url)) return match;
         return `${prefix}<a href="${url}" target="_blank" rel="noopener noreferrer" class="ext-link">${url}</a>`;
       });
 
@@ -2327,6 +2394,9 @@
       if (s === 'failed' || t === 'failed') {
         return { text: 'Failed', cls: 'badge-error' };
       }
+      if (s === 'dispatch_failed') {
+        return { text: 'Dispatch Failed', cls: 'badge-error' };
+      }
       if (s === 'claim_timed_out' || t === 'claim_timed_out') {
         return { text: 'Claim Timed Out', cls: 'badge-fallback' };
       }
@@ -2361,6 +2431,98 @@
       return { text: esc(r), cls: 'badge-unknown' };
     }
 
+    // --- Structured specialist contributions (Issue #37) ---
+    // Read-only presentation of the authoritative #35 aggregation projection.
+    // Every field below comes from the typed `contributions` projection;
+    // nothing is reconstructed from events, timing, /children, or DOM state.
+    function shortOutcome(outcomeId) {
+      const s = String(outcomeId ?? '');
+      if (s.length <= 16) return esc(s);
+      return esc(s.slice(0, 8) + '…' + s.slice(-4));
+    }
+
+    function isSafeWebUrl(value) {
+      if (typeof value !== 'string') return false;
+      let parsed;
+      try {
+        parsed = new URL(value);
+      } catch {
+        return false;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      if (!parsed.hostname) return false;
+      if (parsed.username || parsed.password) return false;
+      return true;
+    }
+
+    function renderSourceEntry(entry) {
+      if (entry && typeof entry === 'object') {
+        let linkUrl = null;
+        for (const value of Object.values(entry)) {
+          if (isSafeWebUrl(value)) {
+            linkUrl = value;
+            break;
+          }
+        }
+        if (linkUrl !== null) {
+          const url = esc(linkUrl);
+          let metaHtml = '';
+          for (const [key, value] of Object.entries(entry)) {
+            if (value === linkUrl) continue;
+            if (typeof value === 'string' && value && /^(title|text|description|note|label|name)$/i.test(String(key))) {
+              metaHtml += (metaHtml ? ' ' : '') + `<span class="collab-source-meta">${esc(value)}</span>`;
+            }
+          }
+          const meta = metaHtml ? ` ${metaHtml}` : '';
+          return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="ext-link">${url}</a>${meta}`;
+        }
+        let text = '';
+        try {
+          text = JSON.stringify(entry);
+        } catch {
+          text = String(entry);
+        }
+        return `<code>${esc(text)}</code>`;
+      }
+      return `<code>${esc(String(entry ?? ''))}</code>`;
+    }
+
+    function renderContributionDetail(contrib) {
+      const status = String(contrib.status || '');
+      const badge = mapChildStatusBadge(status, null);
+      const outcomeId = contrib.outcome_id != null ? String(contrib.outcome_id) : null;
+      const outcomeHtml = outcomeId
+        ? `<div class="collab-outcome">outcome=<span title="${esc(outcomeId)}">${shortOutcome(outcomeId)}</span></div>`
+        : '';
+      let bodyHtml = '';
+      if (status === 'completed') {
+        bodyHtml = `<div class="collab-result-text">${safeFormatResult(contrib.result_output || '')}</div>`;
+      } else if (status === 'failed' || status === 'claim_timed_out') {
+        bodyHtml = `<div class="collab-failure">${esc(contrib.failure_summary || '')}</div>`;
+      } else if (status === 'dispatch_failed') {
+        bodyHtml = `<div class="collab-fixed-note">No child result was produced (dispatch_failed).</div>`;
+      } else if (status === 'ended / barrier_resolved') {
+        bodyHtml = `<div class="collab-fixed-note">Closed at barrier resolution without contribution.</div>`;
+      } else {
+        bodyHtml = `<div class="collab-fixed-note">${esc(status)}</div>`;
+      }
+      let sourcesHtml = '';
+      if (Array.isArray(contrib.sources) && contrib.sources.length > 0) {
+        const items = contrib.sources.map(src => `<li>${renderSourceEntry(src)}</li>`).join('');
+        sourcesHtml = `<ol class="collab-sources">${items}</ol>`;
+      }
+      return `
+        <details class="collab-contrib">
+          <summary>Contribution · ${esc(badge.text)}</summary>
+          <div class="collab-contrib-body">
+            ${bodyHtml}
+            ${sourcesHtml}
+            ${outcomeHtml}
+          </div>
+        </details>
+      `;
+    }
+
     function renderCollaborationLifecycle(data) {
       if (!collaborationCardEl || !collabContentEl || !data || !data.has_collaboration) {
         hideCollaborationLifecycle();
@@ -2376,12 +2538,26 @@
       const barrierPolicy = esc(data.barrier_policy || 'WAIT_ALL');
       const parentId = esc(data.parent_task_id || '');
 
+      const contribById = {};
+      if (Array.isArray(data.contributions)) {
+        for (const contrib of data.contributions) {
+          if (contrib && typeof contrib.child_task_id === 'string') {
+            contribById[contrib.child_task_id] = contrib;
+          }
+        }
+      }
+
       let childrenHtml = '';
       if (Array.isArray(data.children)) {
         childrenHtml = data.children.map(child => {
           const childBadge = mapChildStatusBadge(child.status, child.terminal_status);
           const childIntent = esc(child.intent || 'Unknown intent');
           const childId = esc(child.task_id || '');
+          const contrib = contribById[child.task_id] || null;
+          const capHtml = contrib
+            ? `<span class="collab-child-cap">capability=${esc(contrib.required_capability || '')}</span>`
+            : '';
+          const detailHtml = contrib ? renderContributionDetail(contrib) : '';
           return `
             <div class="collab-child-item">
               <div class="collab-child-left">
@@ -2389,13 +2565,19 @@
                 <div>
                   <span class="collab-child-intent">${childIntent}</span>
                   <span class="collab-child-id">(${childId})</span>
+                  ${capHtml}
                 </div>
               </div>
               <span class="collab-badge ${childBadge.cls}">${childBadge.text}</span>
             </div>
+            ${detailHtml}
           `;
         }).join('');
       }
+
+      const requiredSuccessHtml = (data.required_success && barrierPolicy === 'PARTIAL')
+        ? `<div><span style="color: var(--text-faint); margin-right: 6px;">Required success:</span><span style="color: var(--text-main); font-weight: 500;">${esc(String(data.required_success))}</span></div>`
+        : '';
 
       collabContentEl.innerHTML = `
         <div class="collab-header-meta">
@@ -2421,6 +2603,7 @@
             <span style="color: var(--text-faint); margin-right: 6px;">Resolution:</span>
             <span class="collab-badge ${resolutionBadge.cls}">${resolutionBadge.text}</span>
           </div>
+          ${requiredSuccessHtml}
         </div>
       `;
 

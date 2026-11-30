@@ -159,6 +159,8 @@ async def test_e2e_production_loop_full_delegation_wave_demo(monkeypatch: pytest
             "barrier_policy": None,
             "wave_resolution": None,
             "children": [],
+            "contributions": [],
+            "required_success": None,
         }
 
         # 2. Production initial Research loop on research-agent-1
