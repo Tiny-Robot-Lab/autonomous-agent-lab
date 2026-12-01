@@ -13,6 +13,40 @@ from .serialization import (
 RECOVERY_CONTRACT_VERSION: int = 1
 ALLOWED_RECOVERY_DISPOSITIONS: frozenset[str] = frozenset({"restore_claimable"})
 
+# Maximum UTF-8 byte length accepted for a raw recovery-decision index member
+# before it may be used in key construction. Matches MAX_WAVE_IDENTIFIER_BYTES
+# (delegation_wave.py), the demonstrated bound for the sibling opaque decision
+# IDs (cancellation_decision_id, proposal_id, wave_id), and the 256-character
+# caller-supplied command-ID precedent (MAX_COMPLETION_COMMAND_ID_LENGTH in
+# terminal_completion.py). Validation-only; lifecycle policy is unchanged.
+MAX_RECOVERY_DECISION_ID_BYTES: int = 256
+
+# Maximum canonical JSON byte size accepted for a single RecoveryDecisionRecord
+# during bounded trace reads. Matches MAX_CONTROL_RECORD_BYTES
+# (delegation_wave.py), the demonstrated bound for control-plane records, and
+# the 16,384-byte Lua-side cap already enforced on resolved-wave JSON in
+# CANCEL_DELEGATION_WAVE_LUA. Validation-only; lifecycle policy is unchanged.
+MAX_RECOVERY_DECISION_RECORD_BYTES: int = 16 * 1024
+
+# Reader-safety bound on the number of indexed recovery decisions consulted for
+# one authoritative trace projection (ADR-0014 Decision 9). No lifecycle policy
+# bounds recovery count, so this number is a separately reviewed
+# implementation-contract safety choice, not a lifecycle limit: it sits far
+# above any evidenced per-task recovery usage (tests exercise one or two
+# cycles; each cycle requires claim expiry plus an operator-signed decision)
+# while bounding worst-case read amplification to one SCARD, one SMEMBERS, and
+# at most this many bounded record reads. A task whose history exceeds the
+# bound remains fully operational; only its trace projection reports
+# structural unavailability (fail-closed, never truncated).
+MAX_RECOVERY_TRACE_DECISIONS: int = 64
+
+# Total-byte safeguard across the bounded per-record reads of one recovery
+# history (ADR-0014 Decision 9). Defined as MAX_RECOVERY_TRACE_DECISIONS times
+# MAX_RECOVERY_DECISION_RECORD_BYTES so the count and byte safeguards stay
+# mutually consistent: neither bound can be exhausted without the other
+# binding first on maximum-size records.
+MAX_RECOVERY_TRACE_BYTES: int = MAX_RECOVERY_TRACE_DECISIONS * MAX_RECOVERY_DECISION_RECORD_BYTES
+
 
 def compute_recovery_decision_fingerprint(
     *,

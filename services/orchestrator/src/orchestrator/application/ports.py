@@ -2,6 +2,12 @@ from collections.abc import Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from agent_contracts import (
+    ASSIGNMENT_YIELD_CONTRACT_VERSION,
+    DELEGATION_GRANT_CONTRACT_VERSION,
+    DELEGATION_GRANT_V2_CONTRACT_VERSION,
+    MAX_RECOVERY_DECISION_ID_BYTES,
+    MAX_WAVE_IDENTIFIER_BYTES,
+    WAVE_YIELD_CONTRACT_VERSION,
     AcceptedDelegationWave,
     ActiveClaim,
     AgentCandidate,
@@ -514,6 +520,208 @@ class TurnCompletionStore(Protocol):
     ) -> AssignmentCompletionRecord | None:
         """Retrieve the assignment-completion audit record, if any."""
         ...
+
+
+def discriminate_assignment_yield(
+    data: dict[str, Any],
+) -> AssignmentYieldRecord | WaveYieldRecord:
+    """Parse one stored assignment-yield payload into its exact typed union member.
+
+    The discriminator triple (contract version, yield reason, continuation
+    version) must consistently identify exactly one yield type: version 1 with
+    ``delegation_proposal`` and continuation version 1 parses only as
+    :class:`AssignmentYieldRecord`; version 2 with ``delegation_wave`` and
+    continuation version 2 parses only as :class:`WaveYieldRecord`. Unknown,
+    contradictory, malformed, or ambiguous discriminator combinations raise
+    ``ValueError``. After a validation failure the caller must not fall back
+    to parsing the same payload as the other type.
+    """
+    if not isinstance(data, dict):
+        raise TypeError(f"assignment-yield payload must be a dict, got {type(data).__name__}")
+    version = data.get("version")
+    yield_reason = data.get("yield_reason")
+    continuation_version = data.get("continuation_version")
+    if (
+        version == ASSIGNMENT_YIELD_CONTRACT_VERSION
+        and yield_reason == "delegation_proposal"
+        and continuation_version == 1
+    ):
+        return AssignmentYieldRecord.from_dict(data)
+    if (
+        version == WAVE_YIELD_CONTRACT_VERSION
+        and yield_reason == "delegation_wave"
+        and continuation_version == 2
+    ):
+        return WaveYieldRecord.from_dict(data)
+    raise ValueError(
+        "Ambiguous or contradictory assignment-yield discriminator: "
+        f"version={version!r}, yield_reason={yield_reason!r}, "
+        f"continuation_version={continuation_version!r}"
+    )
+
+
+def validate_assignment_yield_grant_version(
+    record: AssignmentYieldRecord | WaveYieldRecord,
+    expected_grant_version: int | None,
+) -> None:
+    """Cross-check a discriminated yield record against its governing grant version.
+
+    A v1 yield requires a v1 authority grant and a v2 yield requires a v2
+    authority grant. ``None`` disables the check. Mismatches raise
+    ``ValueError``.
+    """
+    if expected_grant_version is None:
+        return
+    if type(expected_grant_version) is bool or not isinstance(expected_grant_version, int):
+        raise TypeError(
+            "expected_grant_version must be an int or None, "
+            f"got {type(expected_grant_version).__name__}"
+        )
+    if isinstance(record, WaveYieldRecord):
+        if expected_grant_version != DELEGATION_GRANT_V2_CONTRACT_VERSION:
+            raise ValueError(
+                "Wave yield record requires authority-grant version "
+                f"{DELEGATION_GRANT_V2_CONTRACT_VERSION}, got {expected_grant_version}"
+            )
+        return
+    if isinstance(record, AssignmentYieldRecord):
+        if expected_grant_version != DELEGATION_GRANT_CONTRACT_VERSION:
+            raise ValueError(
+                "Single-delegation yield record requires authority-grant version "
+                f"{DELEGATION_GRANT_CONTRACT_VERSION}, got {expected_grant_version}"
+            )
+        return
+    raise TypeError(f"record must be an assignment-yield record, got {type(record).__name__}")
+
+
+def validate_recovery_index_member(value: bytes | str) -> str:
+    """Validate one raw recovery-index member before key construction.
+
+    Returns the exact stored ID. Rejects undecodable bytes, empty values,
+    padded variants (leading/trailing whitespace), and members exceeding
+    ``MAX_RECOVERY_DECISION_ID_BYTES`` UTF-8 bytes with ``ValueError``.
+    """
+    if isinstance(value, bytes):
+        try:
+            text = value.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Recovery index member is not valid UTF-8: {exc}") from exc
+    elif isinstance(value, str):
+        text = value
+    else:
+        raise TypeError(
+            f"Recovery index member must be bytes or str, got {type(value).__name__}"
+        )
+    if not text or text != text.strip():
+        raise ValueError("Recovery index member must be a non-empty exact unstripped ID")
+    if len(text.encode("utf-8")) > MAX_RECOVERY_DECISION_ID_BYTES:
+        raise ValueError(
+            "Recovery index member exceeds maximum UTF-8 byte bound of "
+            f"{MAX_RECOVERY_DECISION_ID_BYTES} bytes"
+        )
+    return text
+
+
+def validate_cancellation_reference_value(value: bytes | str) -> str:
+    """Validate one raw cancellation-reference value before record lookup.
+
+    Returns the exact stored cancellation decision ID. Rejects undecodable
+    bytes, empty values, whitespace variants, and values exceeding
+    ``MAX_WAVE_IDENTIFIER_BYTES`` UTF-8 bytes with ``ValueError``. No record
+    lookup may use a value that has not passed this validation.
+    """
+    if isinstance(value, bytes):
+        try:
+            text = value.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Cancellation reference is not valid UTF-8: {exc}") from exc
+    elif isinstance(value, str):
+        text = value
+    else:
+        raise TypeError(
+            f"Cancellation reference must be bytes or str, got {type(value).__name__}"
+        )
+    if not text or text != text.strip():
+        raise ValueError("Cancellation reference must be a non-empty exact unstripped ID")
+    if len(text.encode("utf-8")) > MAX_WAVE_IDENTIFIER_BYTES:
+        raise ValueError(
+            "Cancellation reference exceeds maximum UTF-8 byte bound of "
+            f"{MAX_WAVE_IDENTIFIER_BYTES} bytes"
+        )
+    return text
+
+
+@runtime_checkable
+class AuthoritativeTraceReader(Protocol):
+    """Narrow read-only structural protocol for ADR-0014 audit discovery.
+
+    Exposes only the pure authoritative reads the future trace assembler
+    needs. It carries no mutation methods and excludes the side-effecting
+    ``AuthoritativeTaskStore.get_status``. Implementations must match on
+    absence (``None`` or empty), corruption (fail-closed record error), and
+    wrong-type (fail-closed record error) behavior. Completion and outcome
+    records stay behind ``TurnCompletionStore`` where that is the established
+    boundary.
+
+    Recovery-history discipline: consult ``get_recovery_decision_count``
+    (``SCARD`` pre-check) before ``get_recovery_decision_ids``
+    (``SMEMBERS``); fail closed before ``SMEMBERS`` when the count exceeds
+    ``MAX_RECOVERY_TRACE_DECISIONS``; reread and compare cardinality after
+    ``SMEMBERS``; then run bounded per-record reads within
+    ``MAX_RECOVERY_TRACE_BYTES``. Never truncate, paginate, scan, or use
+    ``KEYS``.
+    """
+
+    async def get_lineage(self, task_id: str) -> TaskLineage | None: ...
+    async def get_children(self, parent_task_id: str) -> list[str]: ...
+    async def get_stored_status(self, task_id: str) -> str | None: ...
+    async def get_active_claim(self, task_id: str) -> ActiveClaim | None: ...
+    async def get_optional_fence(self, task_id: str) -> int | None: ...
+    async def get_typed_routing(self, task_id: str) -> RoutingDecision | None: ...
+    async def get_latest_continuation_version(self, parent_task_id: str) -> int | None: ...
+    async def get_continuation(
+        self, parent_task_id: str, continuation_version: int = 1
+    ) -> TaskContinuation | TaskContinuationV2 | None: ...
+    async def get_consumed_grants(self, parent_task_id: str) -> list[str]: ...
+    async def get_delegation_decisions(self, parent_task_id: str) -> list[str]: ...
+    async def get_consumed_waves(self, parent_task_id: str) -> list[str]: ...
+    async def get_authority_grant(
+        self, root_task_id: str, grant_id: str
+    ) -> DelegationGrant | DelegationGrantV2 | None: ...
+    async def get_assignment_yield(
+        self,
+        parent_task_id: str,
+        assignment_id: str,
+        expected_grant_version: int | None = None,
+    ) -> AssignmentYieldRecord | WaveYieldRecord | None: ...
+    async def get_delegation_proposal(
+        self, parent_task_id: str, proposal_id: str
+    ) -> DelegationProposalRecord | None: ...
+    async def get_delegation_wave_proposal(
+        self, parent_task_id: str, proposal_id: str
+    ) -> DelegationWaveProposalRecord | None: ...
+    async def get_claim_expiry(self, task_id: str) -> ClaimExpiryRecord | None: ...
+    async def get_recovery_decision_count(self, task_id: str) -> int: ...
+    async def get_recovery_decision_ids(self, task_id: str) -> list[str]: ...
+    async def get_recovery_decision(
+        self, task_id: str, recovery_decision_id: str
+    ) -> RecoveryDecisionRecord | None: ...
+    async def get_cancellation_reference(
+        self, parent_task_id: str, wave_id: str
+    ) -> str | None: ...
+    async def get_wave_cancellation_record(
+        self, parent_task_id: str, cancellation_decision_id: str
+    ) -> WaveCancellationRecord | None: ...
+    async def get_accepted_delegation_wave(
+        self, parent_task_id: str, wave_id: str
+    ) -> AcceptedDelegationWave | None: ...
+    async def get_resolved_delegation_wave(
+        self, parent_task_id: str, wave_id: str
+    ) -> ResolvedDelegationWave | None: ...
+    async def get_child_completion_marker(
+        self, child_task_id: str
+    ) -> dict[str, Any] | None: ...
+    async def get_child_claim_deadline(self, child_task_id: str) -> str | None: ...
 
 
 class StateReader(Protocol):

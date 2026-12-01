@@ -5,7 +5,7 @@
     "entrypoint_canonical": true,
     "template": true
   },
-  "default_rule": "user default off resetpass resetkeys resetchannels -@all +select (+set %W~task.registration:* %W~task.status:* %W~task.lineage:* %W~task.input:* %W~task.authority:* %W~task.authority_grant:* %W~task.required_capability:* %W~task.artifact:* %W~task.continuation:* %W~task.continuation_latest:* %W~task.claim:* %W~task.claim_deadline:* %W~task.claim_expiry:* %W~task.fence:* %W~task.delegation_proposal:* %W~task.delegation_wave_proposal:* %W~task.delegation_wave:* %W~task.delegation_wave_resolution:* %W~task.delegation_wave_cancellation:* %W~task.assignment_yield:* %W~task.completion:* %W~task.outcome:* %W~task.result:* %W~task.assignment_completion:* %W~task.child_completion:* %W~task.recovery_decision:*) (+del %W~task.claim:*) (+sadd %W~task.children:* %W~task.artifacts:* %W~task.consumed_waves:* %W~task.consumed_grants:* %W~task.delegation_decisions:*) (+rpush %W~agent.hints.general %W~agent.hints.research %W~agent.hints.analysis %W~agent.tasks.general %W~agent.tasks.research %W~agent.tasks.analysis) (+xadd %W~agent.events)",
+  "default_rule": "user default off resetpass resetkeys resetchannels -@all +select (+set %W~task.registration:* %W~task.status:* %W~task.lineage:* %W~task.input:* %W~task.authority:* %W~task.authority_grant:* %W~task.required_capability:* %W~task.artifact:* %W~task.continuation:* %W~task.continuation_latest:* %W~task.claim:* %W~task.claim_deadline:* %W~task.claim_expiry:* %W~task.fence:* %W~task.delegation_proposal:* %W~task.delegation_wave_proposal:* %W~task.delegation_wave:* %W~task.delegation_wave_resolution:* %W~task.delegation_wave_cancellation:* %W~task.delegation_wave_cancellation_ref:* %W~task.assignment_yield:* %W~task.completion:* %W~task.outcome:* %W~task.result:* %W~task.assignment_completion:* %W~task.child_completion:* %W~task.recovery_decision:*) (+del %W~task.claim:*) (+sadd %W~task.children:* %W~task.artifacts:* %W~task.consumed_waves:* %W~task.consumed_grants:* %W~task.delegation_decisions:* %W~task.recovery_decisions:*) (+rpush %W~agent.hints.general %W~agent.hints.research %W~agent.hints.analysis %W~agent.tasks.general %W~agent.tasks.research %W~agent.tasks.analysis) (+xadd %W~agent.events)",
   "excluded_pairs": [
     {
       "pair": [
@@ -1022,6 +1022,9 @@
         "48": [
           "task.claim_expiry:*"
         ],
+        "49": [
+          "task.delegation_wave_cancellation_ref:*"
+        ],
         "5": [
           "task.continuation:*"
         ],
@@ -1048,6 +1051,15 @@
           ],
           "key": "cancellation_key",
           "keys_index": 1
+        },
+        {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.delegation_wave_cancellation_ref:*"
+          ],
+          "key": "cancellation_ref_key",
+          "keys_index": 49
         },
         {
           "command": "SET",
@@ -1186,7 +1198,7 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 16
+      "worst_case_mutations": 17
     },
     "CLAIM_TASK_LUA": {
       "classification": "multi-effect",
@@ -2777,6 +2789,9 @@
         ],
         "6": [
           "task.outcome:*"
+        ],
+        "7": [
+          "task.recovery_decisions:*"
         ]
       },
       "invoked_in_outer_transaction": false,
@@ -2798,10 +2813,19 @@
           ],
           "key": "status_key",
           "keys_index": 1
+        },
+        {
+          "command": "SADD",
+          "conditional": false,
+          "families": [
+            "task.recovery_decisions:*"
+          ],
+          "key": "index_key",
+          "keys_index": 7
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 2
+      "worst_case_mutations": 3
     },
     "RESOLVE_WAVE_CHILD_EXPIRED_CLAIM_LUA": {
       "classification": "multi-effect",
@@ -2826,6 +2850,9 @@
         ],
         "14": [
           "task.delegation_wave_resolution:*"
+        ],
+        "15": [
+          "task.recovery_decisions:*"
         ],
         "2": [
           "task.claim:*"
@@ -2871,10 +2898,19 @@
           ],
           "key": "status_key",
           "keys_index": 1
+        },
+        {
+          "command": "SADD",
+          "conditional": false,
+          "families": [
+            "task.recovery_decisions:*"
+          ],
+          "key": "index_key",
+          "keys_index": 15
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 2
+      "worst_case_mutations": 3
     },
     "SAVE_AUTHORITY_GRANT_LUA": {
       "classification": "single-effect",
@@ -3238,6 +3274,7 @@
     "SADD:task.consumed_grants:*",
     "SADD:task.consumed_waves:*",
     "SADD:task.delegation_decisions:*",
+    "SADD:task.recovery_decisions:*",
     "SET:task.artifact:*",
     "SET:task.assignment_completion:*",
     "SET:task.assignment_yield:*",
@@ -3253,6 +3290,7 @@
     "SET:task.delegation_proposal:*",
     "SET:task.delegation_wave:*",
     "SET:task.delegation_wave_cancellation:*",
+    "SET:task.delegation_wave_cancellation_ref:*",
     "SET:task.delegation_wave_proposal:*",
     "SET:task.delegation_wave_resolution:*",
     "SET:task.fence:*",
@@ -3285,7 +3323,8 @@
         "task.children:*",
         "task.consumed_grants:*",
         "task.consumed_waves:*",
-        "task.delegation_decisions:*"
+        "task.delegation_decisions:*",
+        "task.recovery_decisions:*"
       ],
       "SET": [
         "task.artifact:*",
@@ -3303,6 +3342,7 @@
         "task.delegation_proposal:*",
         "task.delegation_wave:*",
         "task.delegation_wave_cancellation:*",
+        "task.delegation_wave_cancellation_ref:*",
         "task.delegation_wave_proposal:*",
         "task.delegation_wave_resolution:*",
         "task.fence:*",

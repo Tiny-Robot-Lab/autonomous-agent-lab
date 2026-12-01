@@ -419,6 +419,13 @@ def test_runtime_identities_negative_commands_and_task_isolation(
         ("GET", "task.delegation_wave:t1:w1"),
         ("SET", "task.delegation_wave_resolution:t1:w1", "{}"),
         ("GET", "task.delegation_wave_resolution:t1:w1"),
+        ("SET", "task.delegation_wave_cancellation_ref:t1:w1", "can-1"),
+        ("GET", "task.delegation_wave_cancellation_ref:t1:w1"),
+        ("SADD", "task.recovery_decisions:t1", "rec-1"),
+        ("SMEMBERS", "task.recovery_decisions:t1"),
+        ("SCARD", "task.recovery_decisions:t1"),
+        ("SISMEMBER", "task.recovery_decisions:t1", "rec-1"),
+        ("GET", "task.recovery_decisions:t1"),
         ("SET", "task.routing:t1", "{}"),
         ("RPUSH", "task.children:t1", "c1"),
         ("BLPOP", "task.status:t1", "1"),
@@ -942,6 +949,8 @@ async def main() -> None:
         dec_rec, _ = await gw.resolve_expired_claim(rec_cmd, operator_principal_id="operator-1", now=future_resolve)  # Lua 15
         assert dec_rec.restored_status == "pending"
         assert await gw.get_recovery_decision(t_exp, "rec-dec-1") is not None
+        assert await gw.get_recovery_decision_count(t_exp) == 1
+        assert await gw.get_recovery_decision_ids(t_exp) == ["rec-dec-1"]
         assert await gw.get_status(t_exp) == "pending"
 
         # ------------------------------------------------------------------
@@ -1133,6 +1142,8 @@ async def main() -> None:
             operator_principal_id="operator-1",
             now=future_resolve,
         )
+        assert await gw.get_recovery_decision_count(wtc1) == 1
+        assert await gw.get_recovery_decision_ids(wtc1) == ["rec-acl-wtc1"]
         # Wave child claim timeout (non-decisive) + wave timeout Lua
         await gw.materialize_claim_timeout(wtc2, now=future_now)
         from agent_contracts import WaveCancellationCommand, WaveTimeoutEvaluationCommand
@@ -1214,6 +1225,7 @@ async def main() -> None:
         )
         assert rw_can.resolution == "CANCELLED" and c_rec.terminal_parent_status == "cancelled"
         assert await gw.get_wave_cancellation_record(wcan_parent, "can-acl-1") == c_rec
+        assert await gw.get_cancellation_reference(wcan_parent, "wave-acl-wk") == "can-acl-1"
 
         print("ALL_15_LUA_AND_GATEWAY_OK")
     finally:
