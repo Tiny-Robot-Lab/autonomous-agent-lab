@@ -1,5 +1,6 @@
 from .ports import (
     AuthoritativeTaskStore,
+    AuthoritativeTraceReader,
     CandidateFinder,
     CapabilityRouter,
     EventPublisher,
@@ -8,6 +9,10 @@ from .ports import (
     StateReader,
     TaskDispatcher,
     TaskQueue,
+    discriminate_assignment_yield,
+    validate_assignment_yield_grant_version,
+    validate_cancellation_reference_value,
+    validate_recovery_index_member,
 )
 from .queries import (
     FindCandidatesByCapability,
@@ -33,6 +38,7 @@ __all__ = [
     "AcceptDelegationProposal",
     "AcknowledgeAssignment",
     "AuthoritativeTaskStore",
+    "AuthoritativeTraceReader",
     "CandidateFinder",
     "CapabilityMismatchError",
     "CapabilityRouter",
@@ -54,5 +60,9 @@ __all__ = [
     "TaskDispatcher",
     "TaskQueue",
     "UnauthorizedPrincipalError",
+    "discriminate_assignment_yield",
+    "validate_assignment_yield_grant_version",
+    "validate_cancellation_reference_value",
+    "validate_recovery_index_member",
 ]
 

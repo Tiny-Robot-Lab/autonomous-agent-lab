@@ -83,6 +83,10 @@ from orchestrator.application.ports import (
     WaveBudgetExceededError,
     WaveCancellationConflictError,
     WaveDeadlineNotReachedError,
+    discriminate_assignment_yield,
+    validate_assignment_yield_grant_version,
+    validate_cancellation_reference_value,
+    validate_recovery_index_member,
 )
 from orchestrator.domain.capability import AgentCapability
 from orchestrator.domain.task import (
@@ -3786,6 +3790,7 @@ local fence_key = KEYS[3]
 local expiry_key = KEYS[4]
 local decision_key = KEYS[5]
 local outcome_key = KEYS[6]
+local index_key = KEYS[7]
 
 local task_id = ARGV[1]
 local recovery_decision_id = ARGV[2]
@@ -3808,6 +3813,11 @@ for _, k in ipairs({status_key, claim_key, fence_key, expiry_key, decision_key, 
         return {'WRONG_KEY_TYPE_' .. k, t}
     end
 end
+-- 0b. Recovery-index key type validation (none or SET only; discovery metadata)
+local index_t = redis.call('TYPE', index_key)['ok']
+if index_t ~= 'none' and index_t ~= 'set' then
+    return {'WRONG_KEY_TYPE_' .. index_key, index_t}
+end
 
 -- 1. Check idempotent replay of recovery decision
 if redis.call('EXISTS', decision_key) == 1 then
@@ -3821,6 +3831,13 @@ if redis.call('EXISTS', decision_key) == 1 then
         end
     end
     return {'CORRUPT_DECISION'}
+end
+
+-- 1b. Fresh recovery requires no preexisting index member for this decision ID.
+-- A member without its governing decision record is contradictory discovery
+-- metadata and fails closed without repair or backfill.
+if redis.call('SISMEMBER', index_key, recovery_decision_id) == 1 then
+    return {'RECOVERY_INDEX_CONFLICT'}
 end
 
 -- 2. Status key exists
@@ -3896,6 +3913,9 @@ redis.call('SET', decision_key, decision_record_json)
 
 -- 2. Restore task status to prior_claimable_status
 redis.call('SET', status_key, restored_status_json)
+
+-- 3. Index the fresh decision ID for bounded discovery (metadata only; no authority)
+redis.call('SADD', index_key, recovery_decision_id)
 
 -- NOTE: As required by approved decision 5: DO NOT increment task.fence!
 
@@ -4515,6 +4535,8 @@ local s4_input_key = KEYS[46]
 local s4_marker_key = KEYS[47]
 local s4_expiry_key = KEYS[48]
 
+local cancellation_ref_key = KEYS[49]
+
 local parent_task_id = ARGV[1]
 local wave_id = ARGV[2]
 local cancellation_decision_id = ARGV[3]
@@ -4685,7 +4707,7 @@ if not child_count or math.floor(child_count) ~= child_count or child_count < 2 
     return {'CORRUPT_INPUT'}
 end
 
-for _, k in ipairs({cancellation_key, parent_status_key, parent_lineage_key, continuation_key, continuation_latest_key, wave_key, resolved_wave_key}) do
+for _, k in ipairs({cancellation_key, parent_status_key, parent_lineage_key, continuation_key, continuation_latest_key, wave_key, resolved_wave_key, cancellation_ref_key}) do
     local kt = key_type(k)
     if kt ~= 'none' and kt ~= 'string' then
         return {'WRONG_KEY_TYPE_' .. k, kt}
@@ -4712,6 +4734,20 @@ if is_replay then
        stored_dec['terminal_parent_status'] ~= 'cancelled' then
         return {'CANCELLATION_CONFLICT'}
     end
+    -- Same-ID replay validates reference agreement and writes nothing.
+    -- A legacy CANCELLED replay without the reference is not backfilled.
+    local existing_ref_raw = redis.call('GET', cancellation_ref_key)
+    if existing_ref_raw then
+        if existing_ref_raw ~= cancellation_decision_id then
+            return {'CANCELLATION_CONFLICT'}
+        end
+    end
+end
+
+-- Fresh cancellation requires the reference key to be absent. Any preexisting
+-- reference or wrong-type value fails before any write.
+if not is_replay and redis.call('EXISTS', cancellation_ref_key) == 1 then
+    return {'CANCELLATION_REFERENCE_EXISTS'}
 end
 
 local pre_dec = decode_object(cancellation_record_json)
@@ -5013,6 +5049,7 @@ end
 -- PHASE 2: Prevalidated Atomic Writes Only (Zero Hint, Zero Parent Outcome)
 -- =============================================================================
 redis.call('SET', cancellation_key, cancellation_record_json)
+redis.call('SET', cancellation_ref_key, cancellation_decision_id)
 redis.call('SET', resolved_wave_key, resolved_wave_json)
 redis.call('SET', continuation_key, pre_cont_closed_json)
 redis.call('SET', parent_status_key, parent_cancelled_status_json)
@@ -5889,6 +5926,7 @@ local continuation_key = KEYS[11]
 local continuation_latest_key = KEYS[12]
 local wave_key = KEYS[13]
 local resolved_wave_key = KEYS[14]
+local index_key = KEYS[15]
 
 local task_id = ARGV[1]
 local parent_task_id = ARGV[2]
@@ -5927,6 +5965,10 @@ end
 local pc_t = key_type(parent_children_key)
 if pc_t ~= 'none' and pc_t ~= 'set' then
     return {'WRONG_KEY_TYPE_' .. parent_children_key, pc_t}
+end
+local index_t = key_type(index_key)
+if index_t ~= 'none' and index_t ~= 'set' then
+    return {'WRONG_KEY_TYPE_' .. index_key, index_t}
 end
 
 if redis.call('EXISTS', lineage_key) == 0 then return {'LINEAGE_NOT_FOUND'} end
@@ -5986,6 +6028,13 @@ if redis.call('EXISTS', decision_key) == 1 then
     return {'CORRUPT_DECISION'}
 end
 
+-- Fresh recovery requires no preexisting index member for this decision ID.
+-- A member without its governing decision record is contradictory discovery
+-- metadata and fails closed without repair or backfill.
+if redis.call('SISMEMBER', index_key, recovery_decision_id) == 1 then
+    return {'RECOVERY_INDEX_CONFLICT'}
+end
+
 -- First resolution requires active unresolved wave & recovery_required child
 if redis.call('EXISTS', resolved_wave_key) == 1 then
     return {'WAVE_ALREADY_RESOLVED'}
@@ -6026,6 +6075,8 @@ end
 -- =============================================================================
 redis.call('SET', decision_key, decision_record_json)
 redis.call('SET', status_key, restored_status_json)
+-- Index the fresh decision ID for bounded discovery (metadata only; no authority)
+redis.call('SADD', index_key, recovery_decision_id)
 
 return {'OK', decision_record_json, 'pending'}
 """
@@ -9586,6 +9637,7 @@ class RedisGateway:
             f"task.claim_expiry:{clean_task}",
             f"task.recovery_decision:{clean_task}:{clean_dec_id}",
             f"task.outcome:{clean_task}",
+            f"task.recovery_decisions:{clean_task}",
         ]
         argv = [
             clean_task,
@@ -9618,7 +9670,7 @@ class RedisGateway:
             rec_raw = _s(raw_res[1])
             return (RecoveryDecisionRecord.from_json(rec_raw), code == "IDEMPOTENT")
 
-        if code == "DECISION_CONFLICT":
+        if code in ("DECISION_CONFLICT", "RECOVERY_INDEX_CONFLICT"):
             raise RecoveryConflictError(
                 f"Recovery decision '{clean_dec_id}' on task '{clean_task}' conflicts with existing decision payload"
             )
@@ -9692,6 +9744,7 @@ class RedisGateway:
             f"task.continuation_latest:{clean_parent}",
             f"task.delegation_wave:{clean_parent}:{cont.wave_id}",
             f"task.delegation_wave_resolution:{clean_parent}:{cont.wave_id}",
+            f"task.recovery_decisions:{clean_task}",
         ]
         argv = [
             clean_task,
@@ -9728,7 +9781,7 @@ class RedisGateway:
             rec_raw = _s(raw_res[1])
             return (RecoveryDecisionRecord.from_json(rec_raw), code == "IDEMPOTENT")
 
-        if code == "DECISION_CONFLICT":
+        if code in ("DECISION_CONFLICT", "RECOVERY_INDEX_CONFLICT"):
             raise RecoveryConflictError(
                 f"Recovery decision '{clean_dec_id}' on task '{clean_task}' conflicts with existing decision payload"
             )
@@ -10275,6 +10328,7 @@ class RedisGateway:
             f"task.input:{s4_id}:1",
             f"task.child_completion:{s4_id}",
             f"task.claim_expiry:{s4_id}",
+            f"task.delegation_wave_cancellation_ref:{clean_parent}:{clean_wave}",
         ]
         argv = [
             clean_parent,
@@ -10320,7 +10374,7 @@ class RedisGateway:
                 code == "IDEMPOTENT",
             )
 
-        if code == "CANCELLATION_CONFLICT":
+        if code in ("CANCELLATION_CONFLICT", "CANCELLATION_REFERENCE_EXISTS"):
             raise WaveCancellationConflictError(
                 f"Cancellation decision '{clean_dec_id}' on parent '{clean_parent}' conflicts with existing cancellation"
             )
@@ -10391,6 +10445,313 @@ class RedisGateway:
         except Exception as exc:
             raise CorruptAuthoritativeRecordError(
                 f"Failed to decode RecoveryDecisionRecord at {target_key}"
+            ) from exc
+
+    async def get_stored_status(self, task_id: str) -> str | None:
+        """Read the authoritative stored lifecycle status with no side effects.
+
+        Unlike :meth:`get_status`, this never consults terminal outcomes,
+        never materializes claim timeouts or execution-claim expiry, and never
+        interprets wall-clock deadlines. Missing keys read as ``None``;
+        malformed or wrong-type state raises
+        :class:`CorruptAuthoritativeRecordError`.
+        """
+        clean_task = str(task_id).strip()
+        if not clean_task:
+            return None
+        target_key = f"task.status:{clean_task}"
+        try:
+            raw = await self._client.get(target_key)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(f"Corrupt record at {target_key}") from exc
+        if raw is None:
+            return None
+        try:
+            text = raw if isinstance(raw, str) else raw.decode("utf-8")
+            data = json.loads(text)
+            status = data.get("status") if isinstance(data, dict) else None
+            if not isinstance(status, str) or not status:
+                raise TypeError(
+                    "Status record must be a JSON object containing a non-empty string 'status'"
+                )
+            return status
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Failed to decode stored status at {target_key}"
+            ) from exc
+
+    async def get_optional_fence(self, task_id: str) -> int | None:
+        """Read the authoritative fence epoch, preserving missing versus zero.
+
+        Returns ``None`` when no ``task.fence`` key exists and ``0`` for the
+        legitimate pre-claim ``'0'`` fence. Malformed, negative, or wrong-type
+        data raises :class:`CorruptAuthoritativeRecordError`.
+        """
+        clean_task = str(task_id).strip()
+        if not clean_task:
+            return None
+        target_key = f"task.fence:{clean_task}"
+        try:
+            raw = await self._client.get(target_key)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(f"Corrupt record at {target_key}") from exc
+        if raw is None:
+            return None
+        try:
+            text = raw if isinstance(raw, str) else raw.decode("utf-8")
+            if not text.isdigit():
+                raise ValueError(f"Fencing epoch must be canonical non-negative digits, got {text!r}")
+            return int(text)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt fencing epoch at key '{target_key}': {exc}"
+            ) from exc
+
+    async def get_typed_routing(self, task_id: str) -> RoutingDecision | None:
+        """Read the authoritative routing record with no event-stream fallback.
+
+        Reads ``task.routing:{task}`` only; the ``agent.events`` fallback used
+        by :meth:`routing_decision` is never consulted. Absent keys read as
+        ``None``; malformed or wrong-type payloads raise
+        :class:`CorruptAuthoritativeRecordError` (never coerced to ``None``).
+        """
+        clean_task = str(task_id).strip()
+        if not clean_task:
+            return None
+        target_key = f"task.routing:{clean_task}"
+        try:
+            raw = await self._client.get(target_key)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(f"Corrupt record at {target_key}") from exc
+        if raw is None:
+            return None
+        try:
+            text = raw if isinstance(raw, str) else raw.decode("utf-8")
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise TypeError("Routing payload must be a JSON object")
+            return RoutingDecision.from_dict(data)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Failed to decode RoutingDecision at {target_key}"
+            ) from exc
+
+    async def _read_string_set_members(self, target_key: str) -> list[str]:
+        """Return sorted decoded members of a known per-task string SET.
+
+        Absent keys read as ``[]``; wrong-type keys and undecodable members
+        raise :class:`CorruptAuthoritativeRecordError`.
+        """
+        try:
+            key_type = await self._client.type(target_key)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt record at {target_key}"
+            ) from exc
+        type_str = key_type.decode("utf-8") if isinstance(key_type, bytes) else str(key_type)
+        if type_str == "none":
+            return []
+        if type_str != "set":
+            raise CorruptAuthoritativeRecordError(
+                f"Wrong Redis type '{type_str}' for set at key '{target_key}'"
+            )
+        try:
+            members = await self._client.smembers(target_key)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt set at key '{target_key}'"
+            ) from exc
+        try:
+            decoded = [
+                m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
+                for m in members
+            ]
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt set member at key '{target_key}'"
+            ) from exc
+        return sorted(decoded)
+
+    async def get_consumed_grants(self, parent_task_id: str) -> list[str]:
+        """Return complete sorted membership of task.consumed_grants:{parent}."""
+        clean_parent = str(parent_task_id).strip()
+        if not clean_parent:
+            return []
+        return await self._read_string_set_members(f"task.consumed_grants:{clean_parent}")
+
+    async def get_delegation_decisions(self, parent_task_id: str) -> list[str]:
+        """Return complete sorted membership of task.delegation_decisions:{parent}."""
+        clean_parent = str(parent_task_id).strip()
+        if not clean_parent:
+            return []
+        return await self._read_string_set_members(
+            f"task.delegation_decisions:{clean_parent}"
+        )
+
+    async def get_consumed_waves(self, parent_task_id: str) -> list[str]:
+        """Return complete sorted membership of task.consumed_waves:{parent}."""
+        clean_parent = str(parent_task_id).strip()
+        if not clean_parent:
+            return []
+        return await self._read_string_set_members(f"task.consumed_waves:{clean_parent}")
+
+    async def get_assignment_yield(
+        self,
+        parent_task_id: str,
+        assignment_id: str,
+        expected_grant_version: int | None = None,
+    ) -> AssignmentYieldRecord | WaveYieldRecord | None:
+        """Read the discriminated assignment-yield union at one exact key.
+
+        Parses the stored payload as v1 only when contract version, yield
+        reason, and continuation version consistently identify single
+        delegation, and as v2 only when they consistently identify wave
+        delegation. Unknown, contradictory, malformed, or ambiguous
+        discriminator combinations raise
+        :class:`CorruptAuthoritativeRecordError`; no fallback parsing as the
+        other type is attempted. When ``expected_grant_version`` is given, the
+        discriminated yield type is cross-checked against the governing
+        authority-grant version.
+        """
+        clean_parent = str(parent_task_id).strip()
+        clean_assign = str(assignment_id).strip()
+        if not clean_parent or not clean_assign:
+            return None
+        target_key = f"task.assignment_yield:{clean_parent}:{clean_assign}"
+        try:
+            raw = await self._client.get(target_key)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(f"Corrupt record at {target_key}") from exc
+        if raw is None:
+            return None
+        try:
+            text = raw if isinstance(raw, str) else raw.decode("utf-8")
+            data = json.loads(text)
+            record = discriminate_assignment_yield(data)
+            validate_assignment_yield_grant_version(record, expected_grant_version)
+            return record
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Failed to decode assignment yield at {target_key}"
+            ) from exc
+
+    async def get_recovery_decision_count(self, task_id: str) -> int:
+        """Return SCARD of task.recovery_decisions:{task} (absent reads as 0).
+
+        Wrong-type keys raise :class:`CorruptAuthoritativeRecordError`. This
+        is the read-order pre-check for :meth:`get_recovery_decision_ids`.
+        """
+        clean_task = str(task_id).strip()
+        if not clean_task:
+            return 0
+        target_key = f"task.recovery_decisions:{clean_task}"
+        try:
+            return int(await self._client.scard(target_key))
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(f"Corrupt record at {target_key}") from exc
+
+    async def get_recovery_decision_ids(self, task_id: str) -> list[str]:
+        """Return sorted validated membership of task.recovery_decisions:{task}.
+
+        Every raw member must be valid UTF-8, non-empty, exact unstripped, and
+        within the recovery-ID byte bound before use in a key; violations raise
+        :class:`CorruptAuthoritativeRecordError`. No truncation, pagination,
+        scan, or keyspace listing is performed.
+        """
+        clean_task = str(task_id).strip()
+        if not clean_task:
+            return []
+        target_key = f"task.recovery_decisions:{clean_task}"
+        try:
+            key_type = await self._client.type(target_key)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt record at {target_key}"
+            ) from exc
+        type_str = key_type.decode("utf-8") if isinstance(key_type, bytes) else str(key_type)
+        if type_str == "none":
+            return []
+        if type_str != "set":
+            raise CorruptAuthoritativeRecordError(
+                f"Wrong Redis type '{type_str}' for recovery index at key '{target_key}'"
+            )
+        try:
+            members = await self._client.smembers(target_key)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt recovery index at key '{target_key}'"
+            ) from exc
+        try:
+            validated = [validate_recovery_index_member(m) for m in members]
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt recovery index member at key '{target_key}'"
+            ) from exc
+        return sorted(validated)
+
+    async def get_cancellation_reference(
+        self, parent_task_id: str, wave_id: str
+    ) -> str | None:
+        """Read the deterministic cancellation reference for one resolved wave.
+
+        Absent keys read as ``None``. Present values must be valid UTF-8,
+        non-empty, exact unstripped, and within the cancellation-ID byte bound;
+        wrong-type, whitespace-variant, malformed, or oversized values raise
+        :class:`CorruptAuthoritativeRecordError`. No record lookup is performed
+        with an unvalidated value.
+        """
+        clean_parent = str(parent_task_id).strip()
+        clean_wave = str(wave_id).strip()
+        if not clean_parent or not clean_wave:
+            return None
+        target_key = f"task.delegation_wave_cancellation_ref:{clean_parent}:{clean_wave}"
+        try:
+            raw = await self._client.get(target_key)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(f"Corrupt record at {target_key}") from exc
+        if raw is None:
+            return None
+        try:
+            return validate_cancellation_reference_value(
+                raw if isinstance(raw, (bytes, bytearray)) else str(raw)
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt cancellation reference at {target_key}"
             ) from exc
 
     async def dispatch_hint(

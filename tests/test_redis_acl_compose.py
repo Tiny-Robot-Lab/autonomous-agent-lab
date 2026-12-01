@@ -51,6 +51,8 @@ ORCHESTRATOR_TASK_PATTERNS = {
     "~task.consumed_waves:*",
     "~task.consumed_grants:*",
     "~task.delegation_decisions:*",
+    "~task.delegation_wave_cancellation_ref:*",
+    "~task.recovery_decisions:*",
     "~task.assignment_yield:*",
     "~task.completion:*",
     "~task.outcome:*",

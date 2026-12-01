@@ -32,6 +32,7 @@ from agent_contracts import (
     ResolvedDelegationWave,
     ResumedContinuationContext,
     RootAuthorityRecord,
+    RoutingDecision,
     StageArtifact,
     TaskContinuation,
     TaskContinuationV2,
@@ -74,6 +75,10 @@ from orchestrator.application.ports import (
     WaveBudgetExceededError,
     WaveCancellationConflictError,
     WaveDeadlineNotReachedError,
+    discriminate_assignment_yield,
+    validate_assignment_yield_grant_version,
+    validate_cancellation_reference_value,
+    validate_recovery_index_member,
 )
 from orchestrator.application.use_cases import RegisterChildTask, SubmitTask
 from orchestrator.config import Settings
@@ -133,6 +138,9 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
         self.child_markers: dict[str, dict[str, Any]] = {}
         self.claim_expiries: dict[str, ClaimExpiryRecord] = {}
         self.recovery_decisions: dict[tuple[str, str], RecoveryDecisionRecord] = {}
+        self.recovery_index: dict[str, set[str]] = {}
+        self.cancellation_refs: dict[tuple[str, str], str] = {}
+        self.routing_decisions: dict[str, RoutingDecision] = {}
         self.fail_next_registration: bool = False
         self.root_registrations: list[tuple[TaskRequested, str]] = []
         self.child_registrations: list[tuple[TaskRequested, str]] = []
@@ -2510,6 +2518,20 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
                 return (existing, existing.restored_status)
             raise RecoveryConflictError(f"Conflicting recovery decision '{command.recovery_decision_id}'")
 
+        # Fresh recovery requires no preexisting index member for this decision
+        # ID and a well-typed index. A member without its governing decision
+        # record fails closed without repair. Replay above never backfills.
+        preexisting_index = self.recovery_index.get(clean_task)
+        if preexisting_index is not None:
+            if not isinstance(preexisting_index, set):
+                raise CorruptAuthoritativeRecordError(
+                    f"Corrupt recovery index for task '{clean_task}'"
+                )
+            if key[1] in preexisting_index:
+                raise RecoveryConflictError(
+                    f"Conflicting recovery decision '{command.recovery_decision_id}'"
+                )
+
         cur_status = self.statuses.get(clean_task)
         if not cur_status:
             raise ParentTaskNotFoundError(f"Task '{clean_task}' not found")
@@ -2575,6 +2597,7 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
         )
         self.recovery_decisions[key] = record
         self.statuses[clean_task] = restored_status
+        self.recovery_index.setdefault(clean_task, set()).add(key[1])
         return (record, restored_status)
 
     async def get_claim_expiry(self, task_id: str) -> ClaimExpiryRecord | None:
@@ -2586,6 +2609,166 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
         recovery_decision_id: str,
     ) -> RecoveryDecisionRecord | None:
         return self.recovery_decisions.get((task_id.strip(), recovery_decision_id.strip()))
+
+    async def get_stored_status(self, task_id: str) -> str | None:
+        """Pure stored-status read: no timeout materialization, no expiry."""
+        stored = self.statuses.get(str(task_id).strip())
+        if stored is None:
+            return None
+        if not isinstance(stored, str) or not stored:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt stored status for task '{str(task_id).strip()}'"
+            )
+        return stored
+
+    async def get_optional_fence(self, task_id: str) -> int | None:
+        """Optional fence read preserving missing versus legitimate zero."""
+        clean_task = str(task_id).strip()
+        if not clean_task:
+            return None
+        if clean_task not in self.fences:
+            return None
+        stored = self.fences[clean_task]
+        if type(stored) is bool or not isinstance(stored, int) or stored < 0:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt fencing epoch for task '{clean_task}'"
+            )
+        return stored
+
+    async def get_typed_routing(self, task_id: str) -> RoutingDecision | None:
+        """Typed authoritative routing read with no event-stream fallback."""
+        clean_task = str(task_id).strip()
+        if not clean_task:
+            return None
+        if clean_task not in self.routing_decisions:
+            return None
+        stored = self.routing_decisions[clean_task]
+        if not isinstance(stored, RoutingDecision):
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt RoutingDecision for task '{clean_task}'"
+            )
+        return stored
+
+    async def get_consumed_grants(self, parent_task_id: str) -> list[str]:
+        members = self.consumed_grants.get(str(parent_task_id).strip())
+        if members is None:
+            return []
+        if not isinstance(members, set):
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt consumed-grants set for parent '{str(parent_task_id).strip()}'"
+            )
+        try:
+            return sorted(members)
+        except TypeError as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt consumed-grants member for parent '{str(parent_task_id).strip()}'"
+            ) from exc
+
+    async def get_delegation_decisions(self, parent_task_id: str) -> list[str]:
+        members = self.delegation_decisions.get(str(parent_task_id).strip())
+        if members is None:
+            return []
+        if not isinstance(members, set):
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt delegation-decisions set for parent '{str(parent_task_id).strip()}'"
+            )
+        try:
+            return sorted(members)
+        except TypeError as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt delegation-decisions member for parent '{str(parent_task_id).strip()}'"
+            ) from exc
+
+    async def get_consumed_waves(self, parent_task_id: str) -> list[str]:
+        members = self.consumed_waves.get(str(parent_task_id).strip())
+        if members is None:
+            return []
+        if not isinstance(members, set):
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt consumed-waves set for parent '{str(parent_task_id).strip()}'"
+            )
+        try:
+            return sorted(members)
+        except TypeError as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt consumed-waves member for parent '{str(parent_task_id).strip()}'"
+            ) from exc
+
+    async def get_assignment_yield(
+        self,
+        parent_task_id: str,
+        assignment_id: str,
+        expected_grant_version: int | None = None,
+    ) -> AssignmentYieldRecord | WaveYieldRecord | None:
+        """Discriminated assignment-yield union read with shared discriminator."""
+        clean_parent = str(parent_task_id).strip()
+        clean_assign = str(assignment_id).strip()
+        if not clean_parent or not clean_assign:
+            return None
+        stored = self.yield_records.get((clean_parent, clean_assign))
+        if stored is None:
+            return None
+        try:
+            if not isinstance(stored, (AssignmentYieldRecord, WaveYieldRecord)):
+                raise TypeError(
+                    f"Stored yield must be an assignment-yield record, got {type(stored).__name__}"
+                )
+            record = discriminate_assignment_yield(stored.to_dict())
+            validate_assignment_yield_grant_version(record, expected_grant_version)
+            return record
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Failed to decode assignment yield for parent '{clean_parent}'"
+            ) from exc
+
+    async def get_recovery_decision_count(self, task_id: str) -> int:
+        clean_task = str(task_id).strip()
+        if not clean_task:
+            return 0
+        members = self.recovery_index.get(clean_task)
+        if members is None:
+            return 0
+        if not isinstance(members, set):
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt recovery index for task '{clean_task}'"
+            )
+        return len(members)
+
+    async def get_recovery_decision_ids(self, task_id: str) -> list[str]:
+        clean_task = str(task_id).strip()
+        if not clean_task:
+            return []
+        members = self.recovery_index.get(clean_task)
+        if members is None:
+            return []
+        if not isinstance(members, set):
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt recovery index for task '{clean_task}'"
+            )
+        try:
+            validated = [validate_recovery_index_member(m) for m in members]
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt recovery index member for task '{clean_task}'"
+            ) from exc
+        return sorted(validated)
+
+    async def get_cancellation_reference(
+        self, parent_task_id: str, wave_id: str
+    ) -> str | None:
+        clean_parent = str(parent_task_id).strip()
+        clean_wave = str(wave_id).strip()
+        if not clean_parent or not clean_wave:
+            return None
+        stored = self.cancellation_refs.get((clean_parent, clean_wave))
+        if stored is None:
+            return None
+        try:
+            return validate_cancellation_reference_value(stored)
+        except Exception as exc:
+            raise CorruptAuthoritativeRecordError(
+                f"Corrupt cancellation reference for parent '{clean_parent}'"
+            ) from exc
 
     async def get_wave_cancellation_record(
         self,
@@ -2779,12 +2962,30 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
                 or self.statuses.get(clean_parent) != "cancelled"
             ):
                 raise CorruptAuthoritativeRecordError("Corrupt cancelled state on replay")
+            # Same-ID replay validates reference agreement and writes nothing.
+            # A legacy CANCELLED replay without the reference is not backfilled.
+            existing_ref = self.cancellation_refs.get((clean_parent, clean_wave))
+            if existing_ref is not None and existing_ref != clean_dec_id:
+                raise WaveCancellationConflictError("Conflicting cancellation reference on replay")
             return (existing_dec, existing_rw, True)
 
         existing_rw = self.resolved_waves.get((clean_parent, clean_wave))
         if existing_rw is not None:
             raise WaveAlreadyResolvedError(
                 f"Delegation wave '{clean_wave}' already resolved ({existing_rw.resolution})"
+            )
+
+        # Fresh cancellation requires the reference key to be absent. Any
+        # preexisting reference fails before any write; a wrong-type value
+        # fails closed as corruption.
+        preexisting_ref = self.cancellation_refs.get((clean_parent, clean_wave))
+        if preexisting_ref is not None:
+            if not isinstance(preexisting_ref, str):
+                raise CorruptAuthoritativeRecordError(
+                    f"Corrupt cancellation reference for parent '{clean_parent}' wave '{clean_wave}'"
+                )
+            raise WaveCancellationConflictError(
+                f"Preexisting cancellation reference blocks fresh cancellation on parent '{clean_parent}'"
             )
 
         if self.statuses.get(clean_parent) != "waiting_for_children":
@@ -2861,6 +3062,7 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
             deadline_policy_version=sw.deadline_derivation.policy_version,
         )
         self.wave_cancellations[(clean_parent, clean_dec_id)] = dec_rec
+        self.cancellation_refs[(clean_parent, clean_wave)] = clean_dec_id
         self.resolved_waves[(clean_parent, clean_wave)] = rw
         self.continuations[(clean_parent, 2)] = TaskContinuationV2(
             parent_task_id=cont_v2.parent_task_id,
