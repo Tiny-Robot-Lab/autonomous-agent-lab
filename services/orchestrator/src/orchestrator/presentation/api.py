@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from orchestrator.application.ports import (
     AuthoritativeTaskStore,
+    AuthoritativeTraceReader,
     CandidateFinder,
     CapabilityMismatchError,
     CapabilityRouter,
@@ -45,6 +46,7 @@ from orchestrator.application.ports import (
     TaskNotClaimableError,
     TaskQueue,
     TelemetryStorageError,
+    TraceTelemetryReader,
     TurnCompletionStore,
     WaveAlreadyResolvedError,
     WaveBudgetExceededError,
@@ -60,6 +62,14 @@ from orchestrator.application.queries import (
     GetTaskCollaboration,
     GetTaskInferenceTelemetry,
     GetTaskResult,
+)
+from orchestrator.application.trace_assembly import (
+    AssembleAuthoritativeTrace,
+    TraceNotRootError,
+)
+from orchestrator.application.trace_query import GetTaskTrace
+from orchestrator.application.trace_with_telemetry import (
+    AssembleTraceWithTelemetry,
 )
 from orchestrator.application.use_cases import (
     AcceptDelegationProposal,
@@ -396,6 +406,60 @@ def get_current_runtime_principal(request: Request) -> RuntimePrincipal:
             )
 
     raise HTTPException(status_code=401, detail="Invalid runtime credentials")
+
+
+async def task_trace_endpoint(
+    root_task_id: str,
+    request: Request,
+    principal: Annotated[RuntimePrincipal, Depends(get_current_runtime_principal)],
+) -> dict[str, Any]:
+    get_task_trace: GetTaskTrace | None = getattr(
+        request.app.state, "get_task_trace", None
+    )
+    if get_task_trace is None:
+        raise HTTPException(
+            status_code=503, detail="Task trace service is not enabled"
+        )
+    clean_id = str(root_task_id).strip()
+    if not clean_id:
+        raise HTTPException(
+            status_code=400, detail="Root task identifier required"
+        )
+    try:
+        projection = await get_task_trace.execute(
+            principal=principal, root_task_id=clean_id
+        )
+    except CapabilityMismatchError as exc:
+        raise HTTPException(
+            status_code=403, detail="Trace reader capability required"
+        ) from exc
+    except UnauthorizedPrincipalError as exc:
+        raise HTTPException(
+            status_code=401, detail="Invalid runtime credentials"
+        ) from exc
+    except TraceNotRootError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Trace endpoint accepts only a root task identifier",
+        ) from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=400, detail="Root task identifier required"
+        ) from exc
+    except CorruptAuthoritativeRecordError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Authoritative record corruption detected",
+        ) from exc
+    except TelemetryStorageError as exc:
+        raise HTTPException(
+            status_code=503, detail="Task telemetry storage unavailable"
+        ) from exc
+    if projection is None:
+        raise HTTPException(
+            status_code=404, detail=f"Task '{clean_id}' not found"
+        )
+    return projection.to_dict()
 
 
 async def claim_task_endpoint(
@@ -1019,6 +1083,7 @@ def create_app(
     selection_policy: CandidateSelectionPolicy | None = None,
     routing_recorder: RoutingRecorder | None = None,
     task_store: AuthoritativeTaskStore | None = None,
+    get_task_trace: GetTaskTrace | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings.from_env()
 
@@ -1122,6 +1187,23 @@ def create_app(
         task_store=resolved_task_store,
         completion_store=completion_store_reader,
     )
+    if get_task_trace is not None:
+        resolved_task_trace: GetTaskTrace | None = get_task_trace
+    elif (
+        isinstance(resolved_task_store, AuthoritativeTraceReader)
+        and isinstance(resolved_task_store, TurnCompletionStore)
+        and isinstance(resolved_task_store, TraceTelemetryReader)
+    ):
+        resolved_task_trace = GetTaskTrace(
+            AssembleTraceWithTelemetry(
+                AssembleAuthoritativeTrace(
+                    resolved_task_store, resolved_task_store
+                ),
+                resolved_task_store,
+            )
+        )
+    else:
+        resolved_task_trace = None
     claim_task: ClaimTask | None = None
     acknowledge_assignment: AcknowledgeAssignment | None = None
     stage_artifact: StageArtifactUseCase | None = None
@@ -1236,6 +1318,7 @@ def create_app(
     app.state.get_task_inference_telemetry = get_task_inference_telemetry
     app.state.get_task_children = get_task_children
     app.state.get_task_collaboration = get_task_collaboration
+    app.state.get_task_trace = resolved_task_trace
     app.state.claim_task = claim_task
     app.state.acknowledge_assignment = acknowledge_assignment
     app.state.stage_artifact = stage_artifact
@@ -1275,6 +1358,11 @@ def create_app(
     app.add_api_route("/api/tasks/{task_id}/children", task_children, methods=["GET"])
     app.add_api_route(
         "/api/tasks/{task_id}/collaboration", task_collaboration, methods=["GET"]
+    )
+    app.add_api_route(
+        "/api/tasks/{root_task_id}/trace",
+        task_trace_endpoint,
+        methods=["GET"],
     )
     app.add_api_route("/api/candidates", candidates, methods=["GET"])
     app.add_api_route("/api/tasks/claim", claim_task_endpoint, methods=["POST"])
