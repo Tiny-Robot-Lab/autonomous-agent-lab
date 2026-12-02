@@ -1,6 +1,7 @@
 import json
 import logging
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -79,6 +80,8 @@ from orchestrator.application.ports import (
     TaskAlreadyClaimedError,
     TaskNotClaimableError,
     TelemetryStorageError,
+    TraceTelemetryObservation,
+    TraceTelemetryRead,
     WaveAlreadyResolvedError,
     WaveBudgetExceededError,
     WaveCancellationConflictError,
@@ -88,6 +91,7 @@ from orchestrator.application.ports import (
     validate_cancellation_reference_value,
     validate_recovery_index_member,
 )
+from orchestrator.application.trace_telemetry import TRACE_TELEMETRY_READ_LIMIT
 from orchestrator.domain.capability import AgentCapability
 from orchestrator.domain.task import (
     ConflictingAuthorityGrantError,
@@ -113,6 +117,215 @@ def _parse_redis_stream_id(event_id: str) -> tuple[int, int]:
         return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
     except (AttributeError, ValueError):
         return (0, 0)
+
+
+_TRACE_STREAM_ID_PATTERN = re.compile(r"\d+-\d+")
+
+
+def _decode_trace_text(raw: Any) -> tuple[str | None, bool]:
+    """Strictly decode one optional trace correlation scalar.
+
+    Returns ``(clean value or None, is_invalid)``. ``None``/``""``
+    (including whitespace-only) means absent. A non-empty string
+    cleans to its stripped form. Bytes decode as strict UTF-8;
+    undecodable bytes and non-string scalars are invalid and never
+    coerced.
+    """
+    if raw is None:
+        return None, False
+    if isinstance(raw, str):
+        clean = raw.strip()
+        return (clean, False) if clean else (None, False)
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            clean = bytes(raw).decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return None, True
+        return (clean, False) if clean else (None, False)
+    return None, True
+
+
+def _decode_trace_version(raw: Any) -> tuple[int | None, bool]:
+    """Strictly decode one optional trace continuation version.
+
+    Accepts genuine ints and the digit strings produced when Redis
+    stringifies ints on write. Anything else is invalid and never
+    coerced.
+    """
+    if raw is None:
+        return None, False
+    if isinstance(raw, bool):
+        return None, True
+    if isinstance(raw, int):
+        return (raw, False) if raw >= 1 else (None, True)
+    if isinstance(raw, str):
+        clean = raw.strip()
+        if not clean:
+            return None, False
+        if clean.isdigit():
+            number = int(clean)
+            return (number, False) if number >= 1 else (None, True)
+        return None, True
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            return _decode_trace_version(bytes(raw).decode("utf-8"))
+        except UnicodeDecodeError:
+            return None, True
+    return None, True
+
+
+def _decode_trace_json_dict(raw: Any) -> tuple[dict[str, Any] | None, bool]:
+    """Strictly decode one optional nested telemetry JSON object.
+
+    Returns ``(dict or None, is_malformed)``. Absent/blank means no
+    content. Present content must decode to a JSON object; wrong-type
+    payloads and undecodable input are malformed and never coerced.
+    Plain dicts are tolerated for in-memory fakes.
+    """
+    if raw is None:
+        return None, False
+    if isinstance(raw, str):
+        if not raw.strip():
+            return None, False
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return None, True
+        return (data, False) if isinstance(data, dict) else (None, True)
+    if isinstance(raw, dict):
+        return raw, False
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            return _decode_trace_json_dict(bytes(raw).decode("utf-8"))
+        except UnicodeDecodeError:
+            return None, True
+    return None, True
+
+
+def _trace_nested_correlation_valid(record: Any) -> bool:
+    """Check nested correlation types on a typed operational record.
+
+    The operational ``from_dict`` constructors do not constrain the
+    correlation extras, so the trace boundary enforces them: nested
+    ``turn_id``/``assignment_id``/``execution_kind`` must be
+    ``None`` or strings and nested ``continuation_version`` must be
+    ``None`` or an int ``>= 1``. Violations make the record malformed;
+    they are never coerced.
+    """
+    for field_name in ("assignment_id", "turn_id", "execution_kind"):
+        value = getattr(record, field_name, None)
+        if value is not None and not isinstance(value, str):
+            return False
+    version = getattr(record, "continuation_version", None)
+    return not (
+        version is not None
+        and (type(version) is bool or not isinstance(version, int) or version < 1)
+    )
+
+
+def _normalize_trace_observation(
+    raw_event_id: Any, raw_fields: Any, stream_order: int
+) -> TraceTelemetryObservation | None:
+    """Normalize one raw stream entry or return ``None`` to ignore it.
+
+    Ignored: undecodable event IDs, non-mapping payloads, entries
+    without a recoverable task ID, and entries carrying no inference
+    or fallback content (tool-only, routing-only, lifecycle-only).
+    ``AgentEvent.detail``, routing dictionaries, and tool telemetry
+    are never read here and never cross into the observation.
+    Malformed in-scope evidence is flagged via ``is_malformed`` with
+    recoverable identifiers preserved; nothing is coerced.
+    """
+    if isinstance(raw_event_id, (bytes, bytearray)):
+        try:
+            event_id = bytes(raw_event_id).decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(raw_event_id, str):
+        event_id = raw_event_id.strip()
+    else:
+        return None
+    if not event_id:
+        return None
+    stream_id_malformed = _TRACE_STREAM_ID_PATTERN.fullmatch(event_id) is None
+    if not isinstance(raw_fields, Mapping):
+        return None
+    fields: dict[str, Any] = {}
+    for raw_key, raw_value in raw_fields.items():
+        if isinstance(raw_key, (bytes, bytearray)):
+            try:
+                key = bytes(raw_key).decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        elif isinstance(raw_key, str):
+            key = raw_key
+        else:
+            continue
+        fields[key] = raw_value
+
+    task_id, task_invalid = _decode_trace_text(fields.get("task_id"))
+    if task_invalid or task_id is None:
+        return None
+
+    malformed = stream_id_malformed
+    envelope_assignment_id, invalid = _decode_trace_text(fields.get("assignment_id"))
+    malformed = malformed or invalid
+    envelope_turn_id, invalid = _decode_trace_text(fields.get("turn_id"))
+    malformed = malformed or invalid
+    envelope_execution_kind, invalid = _decode_trace_text(fields.get("execution_kind"))
+    malformed = malformed or invalid
+    envelope_continuation_version, invalid = _decode_trace_version(
+        fields.get("continuation_version")
+    )
+    malformed = malformed or invalid
+
+    attempt: InferenceExecutionTelemetry | None = None
+    attempt_data, attempt_bad = _decode_trace_json_dict(
+        fields.get("inference_telemetry")
+    )
+    malformed = malformed or attempt_bad
+    if attempt_data is not None:
+        try:
+            candidate_attempt = InferenceExecutionTelemetry.from_dict(attempt_data)
+        except (TypeError, ValueError):
+            malformed = True
+        else:
+            if _trace_nested_correlation_valid(candidate_attempt):
+                attempt = candidate_attempt
+            else:
+                malformed = True
+
+    transition: FallbackTransition | None = None
+    transition_data, transition_bad = _decode_trace_json_dict(
+        fields.get("fallback_transition")
+    )
+    malformed = malformed or transition_bad
+    if transition_data is not None:
+        try:
+            candidate_transition = FallbackTransition.from_dict(transition_data)
+        except (TypeError, ValueError):
+            malformed = True
+        else:
+            if _trace_nested_correlation_valid(candidate_transition):
+                transition = candidate_transition
+            else:
+                malformed = True
+
+    if attempt is None and transition is None and not malformed:
+        return None
+    return TraceTelemetryObservation(
+        event_id=event_id,
+        stream_position=_parse_redis_stream_id(event_id),
+        stream_order=stream_order,
+        task_id=task_id,
+        envelope_assignment_id=envelope_assignment_id,
+        envelope_turn_id=envelope_turn_id,
+        envelope_execution_kind=envelope_execution_kind,
+        envelope_continuation_version=envelope_continuation_version,
+        attempt=attempt,
+        transition=transition,
+        is_malformed=malformed,
+    )
 
 LOCAL_COMPOSE_CAPABILITY_QUEUE_MAP: dict[str, str] = {
     "general": "agent.tasks.general",
@@ -11211,6 +11424,83 @@ class RedisGateway:
             task_exists_durable=task_exists_durable,
             task_completed=task_completed,
             task_failed=task_failed,
+        )
+
+    async def read_trace_telemetry(
+        self, task_ids: Collection[str]
+    ) -> TraceTelemetryRead:
+        """Read one bounded observation window of telemetry for traced tasks.
+
+        Narrow Increment 3B read-only seam implementing
+        :class:`TraceTelemetryReader`. Reads only the existing
+        ``agent.events`` stream with the existing ``XREVRANGE``
+        authority, inspecting at most ``TRACE_TELEMETRY_READ_LIMIT``
+        of the newest retained entries (the trace observation-window
+        limit) in a single call, filters to the supplied authoritative
+        task-ID scope, and returns an immutable normalized
+        :class:`TraceTelemetryRead` in deterministic oldest-first
+        order.
+
+        One additional entry is requested on the same single call
+        only to detect truncation and is never retained: when more
+        entries are returned than the window holds, the oldest excess
+        is dropped, only the newest window entries are normalized, and
+        ``window_truncated`` is ``True``. The approximate writer
+        trimming means the stream itself may retain more than the
+        window limit, so truncation only reports that more retained
+        entries existed than the window inspected. Requires no new
+        key, command, ACL, replay, lock, transaction, generation
+        counter, snapshot, or durable store.
+
+        Normalizes immediately and never returns an ``AgentEvent``,
+        raw event or raw telemetry dictionaries, ``AgentEvent.detail``,
+        routing dictionaries, or ``ToolExecutionTelemetry``. Consumes
+        only ``task_id``, envelope correlation, and the validated
+        ``inference_telemetry`` / ``fallback_transition`` payloads;
+        tool-only, routing-only, and lifecycle-only entries produce no
+        observation. Malformed in-scope evidence is flagged, never
+        coerced.
+        """
+        if isinstance(task_ids, (str, bytes)):
+            raise TypeError("task_ids must be a collection of task ID strings")
+        try:
+            candidates = list(task_ids)
+        except TypeError as exc:
+            raise TypeError(
+                "task_ids must be a collection of task ID strings"
+            ) from exc
+        scope: set[str] = set()
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate.strip():
+                scope.add(candidate.strip())
+        if not scope:
+            return TraceTelemetryRead(observations=(), window_truncated=False)
+        try:
+            rows = await self._client.xrevrange(
+                "agent.events", count=TRACE_TELEMETRY_READ_LIMIT + 1
+            )
+        except (redis.RedisError, ConnectionError, OSError) as exc:
+            logger.error(
+                "Failed querying agent.events stream for trace: %s",
+                exc.__class__.__name__,
+            )
+            raise TelemetryStorageError(
+                f"Event stream storage unavailable: {exc.__class__.__name__}"
+            ) from exc
+        window_truncated = len(rows) > TRACE_TELEMETRY_READ_LIMIT
+        window = rows[:TRACE_TELEMETRY_READ_LIMIT]
+        normalized: list[TraceTelemetryObservation] = []
+        for stream_order, (raw_event_id, raw_fields) in enumerate(reversed(window)):
+            observation = _normalize_trace_observation(
+                raw_event_id, raw_fields, stream_order
+            )
+            if observation is None:
+                continue
+            if observation.task_id not in scope:
+                continue
+            normalized.append(observation)
+        return TraceTelemetryRead(
+            observations=tuple(normalized), window_truncated=window_truncated
         )
 
     async def publish(self, event: AgentEvent) -> None:
