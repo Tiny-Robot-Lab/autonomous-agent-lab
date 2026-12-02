@@ -703,9 +703,13 @@ def test_nested_forbidden_field_rejection() -> None:
     in_list = [{"detail": "raw event text"}]
     with pytest.raises(ValueError, match="Denylisted trace field"):
         reject_forbidden_trace_fields(in_list, "telemetry list")
+    # Increment 3A raises the bounded depth to 8 for per-turn telemetry
+    # nesting (tasks -> turns -> telemetry -> attempts -> leaf); depth must
+    # still fail closed beyond that bound.
     with pytest.raises(ValueError, match="maximum structural nesting depth"):
         reject_forbidden_trace_fields(
-            {"a": {"b": {"c": {"d": {"e": {"f": {"detail": 1}}}}}}}, "depth"
+            {"a": {"b": {"c": {"d": {"e": {"f": {"g": {"h": {"i": {"detail": 1}}}}}}}}}},
+            "depth",
         )
 
 
