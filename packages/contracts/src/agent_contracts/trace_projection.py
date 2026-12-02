@@ -28,11 +28,14 @@ a test-detectable contract.
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .active_claim import ALLOWED_CLAIM_EXECUTION_KINDS, ALLOWED_PRIOR_CLAIMABLE_STATUSES
+from .messages import VALID_INFERENCE_EXECUTION_STATUSES
 from .recovery import ALLOWED_RECOVERY_DISPOSITIONS
 from .serialization import (
     canonical_json_dumps,
@@ -88,6 +91,40 @@ ALLOWED_UNATTACHED_TELEMETRY_REASONS: frozenset[str] = frozenset({
     "assignment_ambiguous",
 })
 
+# Increment 3A: bounded per-turn telemetry history completeness (exact).
+# ``complete`` requires contiguous attempts beginning at 0 with every
+# transition endpoint matched; ``partial`` retains only safe
+# non-conflicting projected records while signalling a gap, conflict,
+# malformed discarded record, duplicate disagreement, or missing endpoint
+# in the observed evidence. ``aged_out``/``not_recorded`` never appear at
+# the individual telemetry-object level; they belong to the enclosing
+# root telemetry status.
+TRACE_TURN_TELEMETRY_HISTORY_STATUSES: frozenset[str] = frozenset({
+    "complete",
+    "partial",
+})
+
+# Increment 3A: closed per-turn coverage classification for the pure root
+# aggregation helper. ``complete``/``partial`` describe attached history;
+# ``aged_out`` means no attached telemetry but durable terminal evidence
+# proves a telemetry-applicable turn existed; ``not_recorded`` means no
+# attached telemetry and available evidence cannot prove emission or
+# retention; ``no_inference_path`` marks a legitimate path known not to
+# emit inference telemetry (never forces partial, never aged_out).
+TRACE_TURN_TELEMETRY_COVERAGES: frozenset[str] = frozenset({
+    "complete",
+    "partial",
+    "aged_out",
+    "not_recorded",
+    "no_inference_path",
+})
+
+# Constrained trace-safe reason vocabulary for fallback transitions.
+# The operational FallbackTransition accepts arbitrary non-empty text;
+# trace v1 requires the closed ``[a-z0-9_]+`` form and never silently
+# sanitizes free text into it.
+TRACE_CONSTRAINED_REASON_PATTERN: str = r"[a-z0-9_]+"
+
 TRACE_RESPONSE_ALLOWLIST: frozenset[str] = frozenset({
     # Envelope and assembly structure (projection-derived).
     "version",
@@ -132,8 +169,22 @@ TRACE_RESPONSE_ALLOWLIST: frozenset[str] = frozenset({
     "selected_agent_id",
     "dispatch_target",
     # Task-level unattached telemetry classification (``assignment_id``
-    # above is reused here; ``reason`` classifies why it stays unattached).
+    # above is reused here; ``reason`` classifies why it stays unattached
+    # and also carries the constrained fallback-transition reason).
     "reason",
+    # Bounded safe per-turn telemetry projection (trace-specific types only;
+    # raw operational dictionaries never cross).
+    "telemetry",
+    "history_status",
+    "attempts",
+    "fallback_transitions",
+    "attempt_index",
+    "provider_name",
+    "status",
+    "latency_ms",
+    "failure_reason",
+    "failed_provider",
+    "target_provider",
 })
 
 
@@ -297,16 +348,23 @@ def _check_denylist_key(key: str, context: str) -> None:
         raise ValueError(f"Denylisted trace field '{key.strip()}' is forbidden in {context}")
 
 
+TRACE_MAX_NESTING_DEPTH: int = 8
+
+
 def reject_forbidden_trace_fields(value: Any, context: str, _depth: int = 0) -> None:
     """Recursively reject denylisted keys at any nesting level.
 
     Pure, deterministic, and inert: inspects key names only (never values),
     uses exact normalized enumeration without substring matching, and
-    fails closed on the first denylisted hit. Depth-bounded like the
-    existing credential-bearing-key scan.
+    fails closed on the first denylisted hit. Depth-bounded at
+    ``TRACE_MAX_NESTING_DEPTH`` (8) to accommodate the bounded per-turn
+    telemetry nesting ``tasks -> turns -> telemetry -> attempts`` while
+    remaining fail-closed beyond that bound.
     """
-    if _depth > 5:
-        raise ValueError(f"{context} exceeds maximum structural nesting depth of 5")
+    if _depth > TRACE_MAX_NESTING_DEPTH:
+        raise ValueError(
+            f"{context} exceeds maximum structural nesting depth of {TRACE_MAX_NESTING_DEPTH}"
+        )
     if isinstance(value, Mapping):
         for k, v in value.items():
             if not isinstance(k, str):
@@ -355,6 +413,183 @@ def trace_telemetry_to_history_status(telemetry_status: str) -> str | None:
     if clean == "not_recorded":
         return INFERENCE_HISTORY_NO_RECORD_STATUS
     return None
+
+
+def validate_turn_telemetry_history_status(status: str) -> str:
+    """Validate a per-turn telemetry history completeness value (exact)."""
+    if not isinstance(status, str):
+        raise TypeError(f"history_status must be a string, got {type(status).__name__}")
+    clean = status.strip()
+    if clean not in TRACE_TURN_TELEMETRY_HISTORY_STATUSES:
+        raise ValueError(
+            f"Unsupported history_status '{status}'. Allowed: {sorted(TRACE_TURN_TELEMETRY_HISTORY_STATUSES)}"
+        )
+    return clean
+
+
+def validate_turn_telemetry_coverage(coverage: str) -> str:
+    """Validate a per-turn coverage classification for root aggregation."""
+    if not isinstance(coverage, str):
+        raise TypeError(f"turn coverage must be a string, got {type(coverage).__name__}")
+    clean = coverage.strip()
+    if clean not in TRACE_TURN_TELEMETRY_COVERAGES:
+        raise ValueError(
+            f"Unsupported turn coverage '{coverage}'. Allowed: {sorted(TRACE_TURN_TELEMETRY_COVERAGES)}"
+        )
+    return clean
+
+
+def compute_root_telemetry_status(
+    turn_coverages: Collection[str],
+    has_unattached_telemetry: bool = False,
+) -> str:
+    """Compute only the root telemetry status from classified turn observations.
+
+    Pure, deterministic, and inert: reads no events and changes no
+    structure. Each entry of ``turn_coverages`` is one already-classified
+    authoritative turn (``complete``, ``partial``, ``aged_out``,
+    ``not_recorded``, or ``no_inference_path``). ``has_unattached_telemetry``
+    signals task-level unattached telemetry observed anywhere in the root.
+
+    Aggregation semantics (Increment 3A):
+
+    - any unattached telemetry => ``partial``;
+    - any ``partial`` turn => ``partial``;
+    - every applicable turn ``complete`` with no unattached => ``complete``;
+    - no retained telemetry but durable terminal evidence proves one or more
+      applicable turns existed => ``aged_out``;
+    - no retained telemetry and evidence cannot prove emission => ``not_recorded``;
+    - ``no_inference_path`` never forces ``partial`` and is never ``aged_out``;
+    - mixed ``complete`` with ``aged_out``/``not_recorded`` => ``partial``;
+    - an active applicable turn with no telemetry and no proof is
+      ``not_recorded`` only when every applicable turn is in that state;
+      otherwise mixed coverage is ``partial``.
+    - structural status is not an input; ``unavailable`` is never returned.
+    """
+    if type(has_unattached_telemetry) is not bool:
+        raise TypeError(
+            "has_unattached_telemetry must be a bool, "
+            f"got {type(has_unattached_telemetry).__name__}"
+        )
+    if isinstance(turn_coverages, (str, bytes)):
+        raise TypeError("turn_coverages must be a collection of strings, not a string")
+    try:
+        coverages = list(turn_coverages)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise TypeError("turn_coverages must be a collection of strings") from exc
+    clean: list[str] = [validate_turn_telemetry_coverage(c) for c in coverages]
+    if has_unattached_telemetry:
+        return validate_telemetry_status("partial")
+    if any(c == "partial" for c in clean):
+        return validate_telemetry_status("partial")
+    has_complete = any(c == "complete" for c in clean)
+    has_aged = any(c == "aged_out" for c in clean)
+    has_unknown = any(c == "not_recorded" for c in clean)
+    applicable = [c for c in clean if c != "no_inference_path"]
+    if has_complete:
+        if has_aged or has_unknown:
+            return validate_telemetry_status("partial")
+        return validate_telemetry_status("complete")
+    if not applicable:
+        return validate_telemetry_status("not_recorded")
+    if has_aged:
+        return validate_telemetry_status("aged_out")
+    return validate_telemetry_status("not_recorded")
+
+
+def trace_attempt_identity_key(
+    task_id: str,
+    assignment_id: str,
+    attempt_index: int,
+) -> tuple[str, str, int]:
+    """Return the duplicate/conflict identity for a trace inference attempt.
+
+    The nested projection omits ``task_id``/``assignment_id`` because the
+    enclosing authoritative turn supplies them; this helper reattaches them
+    to form the Increment 3B identity ``(task_id, assignment_id,
+    attempt_index)`` without reading any event. Different assignments may
+    reuse the same ``attempt_index`` without conflict; ``turn_id``,
+    ``execution_kind``, and ``continuation_version`` are corroboration only
+    and never part of identity.
+    """
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("task_id must be a non-empty string")
+    if not isinstance(assignment_id, str) or not assignment_id.strip():
+        raise ValueError("assignment_id must be a non-empty string")
+    if type(attempt_index) is bool or not isinstance(attempt_index, int):
+        raise TypeError(f"attempt_index must be an int, got {type(attempt_index).__name__}")
+    if attempt_index < 0:
+        raise ValueError(f"attempt_index must be a non-negative integer, got {attempt_index!r}")
+    return (task_id.strip(), assignment_id.strip(), attempt_index)
+
+
+def trace_transition_identity_key(
+    task_id: str,
+    assignment_id: str,
+    attempt_index: int,
+) -> tuple[str, str, int]:
+    """Return the duplicate/conflict identity for a trace fallback transition.
+
+    Same ``(task_id, assignment_id, attempt_index)`` shape as attempts; the
+    nested type omits the enclosing join keys. ``turn_id`` is corroboration
+    only and never part of identity.
+    """
+    return trace_attempt_identity_key(task_id, assignment_id, attempt_index)
+
+
+def validate_turn_id_corroboration(
+    *,
+    authoritative_turn_id: str | None,
+    telemetry_turn_ids: Collection[str | None],
+) -> str | None:
+    """Validate telemetry ``turn_id`` corroboration without attaching anything.
+
+    Pure and inert: assumes the caller already established the exact
+    ``(task_id, assignment_id)`` join; ``turn_id`` alone never authorizes
+    attachment. Rules: if the authoritative turn already has a ``turn_id``,
+    every retained telemetry ``turn_id`` must match it; if the authoritative
+    retired turn has no ``turn_id`` and matched telemetry carries a single
+    unambiguous ``turn_id``, that value is returned as the projectable
+    candidate (this increment does not project it); two different telemetry
+    ``turn_id`` values for the same assignment are ambiguous and raise;
+    absent ``turn_id`` never blocks an otherwise valid assignment join.
+    """
+    if authoritative_turn_id is not None:
+        if not isinstance(authoritative_turn_id, str) or not authoritative_turn_id.strip():
+            raise ValueError("authoritative_turn_id must be a non-empty string or None")
+        clean_authoritative = authoritative_turn_id.strip()
+    else:
+        clean_authoritative = None
+    if isinstance(telemetry_turn_ids, (str, bytes)) or telemetry_turn_ids is None:
+        raise TypeError("telemetry_turn_ids must be a collection of strings and/or None")
+    try:
+        raw_ids = list(telemetry_turn_ids)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise TypeError("telemetry_turn_ids must be a collection of strings and/or None") from exc
+    distinct: set[str] = set()
+    for candidate in raw_ids:
+        if candidate is None:
+            continue
+        if not isinstance(candidate, str) or not candidate.strip():
+            raise ValueError("telemetry turn_id entries must be non-empty strings or None")
+        distinct.add(candidate.strip())
+    if clean_authoritative is not None:
+        for candidate in distinct:
+            if candidate != clean_authoritative:
+                raise ValueError(
+                    "telemetry turn_id conflicts with authoritative turn_id; "
+                    "telemetry stays unattached and never changes authoritative structure"
+                )
+        return clean_authoritative
+    if not distinct:
+        return None
+    if len(distinct) > 1:
+        raise ValueError(
+            "ambiguous telemetry turn_ids for the same authoritative assignment; "
+            "must not choose one"
+        )
+    (only,) = tuple(sorted(distinct))
+    return only
 
 
 @dataclass(frozen=True)
@@ -692,6 +927,94 @@ TRACE_FIELD_SOURCES: dict[str, TraceFieldSource] = {
         cardinality="required",
         restricted=False,
     ),
+    "telemetry": TraceFieldSource(
+        response_field="telemetry",
+        meaning="bounded safe per-turn telemetry history",
+        preferred_source="trace projection after exact authoritative assignment join",
+        activity="projection",
+        cardinality="path_specific",
+        restricted=True,
+    ),
+    "history_status": TraceFieldSource(
+        response_field="history_status",
+        meaning="per-turn telemetry history completeness",
+        preferred_source="trace projection from validated bounded operational evidence",
+        activity="projection",
+        cardinality="required",
+        restricted=True,
+    ),
+    "attempts": TraceFieldSource(
+        response_field="attempts",
+        meaning="safe projected inference attempts in index order",
+        preferred_source="validated InferenceExecutionTelemetry projected through TraceInferenceAttempt",
+        activity="projection",
+        cardinality="required",
+        restricted=True,
+    ),
+    "fallback_transitions": TraceFieldSource(
+        response_field="fallback_transitions",
+        meaning="safe projected fallback transitions in index order",
+        preferred_source="validated FallbackTransition projected through TraceFallbackTransition",
+        activity="projection",
+        cardinality="required",
+        restricted=True,
+    ),
+    "attempt_index": TraceFieldSource(
+        response_field="attempt_index",
+        meaning="join-scoped attempt order within the enclosing assignment",
+        preferred_source="validated InferenceExecutionTelemetry/FallbackTransition projected through safe trace type",
+        activity="projection",
+        cardinality="required",
+        restricted=True,
+    ),
+    "provider_name": TraceFieldSource(
+        response_field="provider_name",
+        meaning="normalized provider identifier for one attempt",
+        preferred_source="validated InferenceExecutionTelemetry projected through TraceInferenceAttempt",
+        activity="projection",
+        cardinality="required",
+        restricted=True,
+    ),
+    "status": TraceFieldSource(
+        response_field="status",
+        meaning="closed inference execution status class for one attempt",
+        preferred_source="validated InferenceExecutionTelemetry projected through TraceInferenceAttempt",
+        activity="projection",
+        cardinality="required",
+        restricted=True,
+    ),
+    "latency_ms": TraceFieldSource(
+        response_field="latency_ms",
+        meaning="finite non-negative attempt latency",
+        preferred_source="validated InferenceExecutionTelemetry projected through TraceInferenceAttempt",
+        activity="projection",
+        cardinality="required",
+        restricted=True,
+    ),
+    "failure_reason": TraceFieldSource(
+        response_field="failure_reason",
+        meaning="constrained failure class for non-success attempts",
+        preferred_source="validated InferenceExecutionTelemetry projected through TraceInferenceAttempt",
+        activity="projection",
+        cardinality="path_specific",
+        restricted=True,
+    ),
+    "failed_provider": TraceFieldSource(
+        response_field="failed_provider",
+        meaning="normalized failed provider for one fallback transition",
+        preferred_source="validated FallbackTransition projected through TraceFallbackTransition",
+        activity="projection",
+        cardinality="required",
+        restricted=True,
+    ),
+    "target_provider": TraceFieldSource(
+        response_field="target_provider",
+        meaning="normalized target provider for one fallback transition",
+        preferred_source="validated FallbackTransition projected through TraceFallbackTransition",
+        activity="projection",
+        cardinality="required",
+        restricted=True,
+    ),
 }
 
 # Records the assembler reads for consistency validation whose payloads
@@ -710,6 +1033,9 @@ TRACE_VALIDATION_ONLY_SOURCES: tuple[str, ...] = (
     "continuation records, context payloads, and continuation-latest pointer beyond version",
     "accepted/resolved wave records and barrier state (membership, policy, resolution)",
     "contribution bundles and aggregation inputs (membership, outcome binding)",
+    "raw InferenceExecutionTelemetry records (parsed and validated but never directly projected)",
+    "raw FallbackTransition records (parsed and validated but never directly projected)",
+    "malformed raw events, unprojected operational fields, and full AgentEvent.detail (excluded)",
 )
 
 TRACE_ALLOWED_ACTIVITIES: frozenset[str] = frozenset({
@@ -855,7 +1181,9 @@ class TraceRoutingSelection:
             data["selected_agent_id"] = self.selected_agent_id
         if self.dispatch_target is not None:
             data["dispatch_target"] = self.dispatch_target
-        check_no_credential_bearing_keys(data, "TraceRoutingSelection.to_dict")
+        check_no_credential_bearing_keys(
+            data, "TraceRoutingSelection.to_dict", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceRoutingSelection.to_dict")
         return data
 
@@ -866,7 +1194,9 @@ class TraceRoutingSelection:
     def from_dict(cls, data: dict[str, Any]) -> TraceRoutingSelection:
         if not isinstance(data, dict):
             raise TypeError("data must be a dict")
-        check_no_credential_bearing_keys(data, "TraceRoutingSelection payload")
+        check_no_credential_bearing_keys(
+            data, "TraceRoutingSelection payload", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceRoutingSelection payload")
         allowed = {
             "prompt_classification",
@@ -889,6 +1219,356 @@ class TraceRoutingSelection:
 
     @classmethod
     def from_json(cls, value: str) -> TraceRoutingSelection:
+        if not isinstance(value, str):
+            raise TypeError(f"value must be a string, got {type(value).__name__}")
+        return cls.from_dict(json.loads(value))
+
+
+TRACE_INFERENCE_ATTEMPT_ALLOWED_FIELDS: frozenset[str] = frozenset({
+    "attempt_index",
+    "provider_name",
+    "status",
+    "latency_ms",
+    "failure_reason",
+})
+
+
+TRACE_FALLBACK_TRANSITION_ALLOWED_FIELDS: frozenset[str] = frozenset({
+    "attempt_index",
+    "failed_provider",
+    "target_provider",
+    "reason",
+})
+
+
+TRACE_TURN_TELEMETRY_ALLOWED_FIELDS: frozenset[str] = frozenset({
+    "attempts",
+    "fallback_transitions",
+    "history_status",
+})
+
+
+@dataclass(frozen=True)
+class TraceInferenceAttempt:
+    """Minimal trace-v1 safe inference-attempt projection.
+
+    Projects only ``attempt_index``, normalized ``provider_name``, closed
+    ``status`` vocabulary, finite non-negative ``latency_ms``, and the
+    constrained ``failure_reason`` class. Omits ``model_name``,
+    ``finish_reason``, ``status_code``, token counts, ``turn_id``,
+    ``assignment_id``, ``execution_kind``, ``continuation_version``, and any
+    free-text reason or error content; turn/task correlation belongs to the
+    enclosing authoritative turn. Frozen, immutable, and version-compatible.
+    """
+
+    attempt_index: int
+    provider_name: str
+    status: str
+    latency_ms: float
+    failure_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.attempt_index) is bool or not isinstance(self.attempt_index, int):
+            raise TypeError(f"attempt_index must be an int, got {type(self.attempt_index).__name__}")
+        if self.attempt_index < 0:
+            raise ValueError(f"attempt_index must be a non-negative integer, got {self.attempt_index!r}")
+        if not isinstance(self.provider_name, str) or not self.provider_name.strip():
+            raise ValueError("provider_name must be a non-empty string")
+        object.__setattr__(self, "provider_name", self.provider_name.strip().lower())
+        if not isinstance(self.status, str) or not self.status.strip():
+            raise ValueError("status must be a non-empty string")
+        norm_status = self.status.strip().lower()
+        if norm_status not in VALID_INFERENCE_EXECUTION_STATUSES:
+            raise ValueError(
+                f"Invalid status: {self.status!r}. Must be one of: {sorted(VALID_INFERENCE_EXECUTION_STATUSES)}"
+            )
+        object.__setattr__(self, "status", norm_status)
+        if type(self.latency_ms) is bool or not isinstance(self.latency_ms, (int, float)):
+            raise ValueError(f"latency_ms must be a non-negative number, got {self.latency_ms!r}")
+        try:
+            is_finite = math.isfinite(self.latency_ms)
+        except (TypeError, OverflowError):
+            is_finite = False
+        if not is_finite or self.latency_ms < 0:
+            raise ValueError(f"latency_ms must be a finite non-negative number, got {self.latency_ms!r}")
+        object.__setattr__(self, "latency_ms", float(self.latency_ms))
+        if norm_status == "succeeded":
+            if self.failure_reason is not None:
+                raise ValueError("succeeded status requires failure_reason to be None")
+        else:
+            if not isinstance(self.failure_reason, str) or not self.failure_reason:
+                raise ValueError(f"{norm_status} status requires a non-empty failure_reason")
+            if not re.fullmatch(TRACE_CONSTRAINED_REASON_PATTERN, self.failure_reason):
+                raise ValueError(
+                    "failure_reason must contain only lowercase letters, digits, and underscores"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "attempt_index": self.attempt_index,
+            "provider_name": self.provider_name,
+            "status": self.status,
+            "latency_ms": self.latency_ms,
+        }
+        if self.failure_reason is not None:
+            data["failure_reason"] = self.failure_reason
+        check_no_credential_bearing_keys(
+            data, "TraceInferenceAttempt.to_dict", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
+        reject_forbidden_trace_fields(data, "TraceInferenceAttempt.to_dict")
+        return data
+
+    def to_json(self) -> str:
+        return canonical_json_dumps(self.to_dict())
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TraceInferenceAttempt:
+        if not isinstance(data, dict):
+            raise TypeError("data must be a dict")
+        check_no_credential_bearing_keys(
+            data, "TraceInferenceAttempt payload", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
+        reject_forbidden_trace_fields(data, "TraceInferenceAttempt payload")
+        unexpected = set(data.keys()) - TRACE_INFERENCE_ATTEMPT_ALLOWED_FIELDS
+        if unexpected:
+            raise TypeError(f"unexpected TraceInferenceAttempt fields: {sorted(unexpected)}")
+        for req in ("attempt_index", "provider_name", "status", "latency_ms"):
+            if req not in data:
+                raise ValueError(f"{req} is required")
+        return cls(
+            attempt_index=data["attempt_index"],
+            provider_name=data["provider_name"],
+            status=data["status"],
+            latency_ms=data["latency_ms"],
+            failure_reason=data.get("failure_reason"),
+        )
+
+    @classmethod
+    def from_json(cls, value: str) -> TraceInferenceAttempt:
+        if not isinstance(value, str):
+            raise TypeError(f"value must be a string, got {type(value).__name__}")
+        return cls.from_dict(json.loads(value))
+
+
+@dataclass(frozen=True)
+class TraceFallbackTransition:
+    """Minimal trace-v1 safe fallback-transition projection.
+
+    Projects only ``attempt_index``, normalized ``failed_provider`` and
+    ``target_provider``, and the closed ``[a-z0-9_]+`` ``reason`` class.
+    Omits ``turn_id``, ``assignment_id``, ``execution_kind``, and
+    ``continuation_version``; correlation belongs to the enclosing turn.
+    Never silently sanitizes free text into the constrained vocabulary.
+    """
+
+    attempt_index: int
+    failed_provider: str
+    target_provider: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        if type(self.attempt_index) is bool or not isinstance(self.attempt_index, int):
+            raise TypeError(f"attempt_index must be an int, got {type(self.attempt_index).__name__}")
+        if self.attempt_index < 0:
+            raise ValueError(f"attempt_index must be a non-negative integer, got {self.attempt_index!r}")
+        if not isinstance(self.failed_provider, str) or not self.failed_provider.strip():
+            raise ValueError("failed_provider must be a non-empty string")
+        object.__setattr__(self, "failed_provider", self.failed_provider.strip().lower())
+        if not isinstance(self.target_provider, str) or not self.target_provider.strip():
+            raise ValueError("target_provider must be a non-empty string")
+        object.__setattr__(self, "target_provider", self.target_provider.strip().lower())
+        if self.failed_provider == self.target_provider:
+            raise ValueError("failed_provider and target_provider must differ")
+        if not isinstance(self.reason, str) or not re.fullmatch(
+            TRACE_CONSTRAINED_REASON_PATTERN, self.reason
+        ):
+            raise ValueError("reason must match [a-z0-9_]+ exactly; free text is forbidden")
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "attempt_index": self.attempt_index,
+            "failed_provider": self.failed_provider,
+            "target_provider": self.target_provider,
+            "reason": self.reason,
+        }
+        check_no_credential_bearing_keys(
+            data, "TraceFallbackTransition.to_dict", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
+        reject_forbidden_trace_fields(data, "TraceFallbackTransition.to_dict")
+        return data
+
+    def to_json(self) -> str:
+        return canonical_json_dumps(self.to_dict())
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TraceFallbackTransition:
+        if not isinstance(data, dict):
+            raise TypeError("data must be a dict")
+        check_no_credential_bearing_keys(
+            data, "TraceFallbackTransition payload", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
+        reject_forbidden_trace_fields(data, "TraceFallbackTransition payload")
+        unexpected = set(data.keys()) - TRACE_FALLBACK_TRANSITION_ALLOWED_FIELDS
+        if unexpected:
+            raise TypeError(f"unexpected TraceFallbackTransition fields: {sorted(unexpected)}")
+        for req in ("attempt_index", "failed_provider", "target_provider", "reason"):
+            if req not in data:
+                raise ValueError(f"{req} is required")
+        return cls(
+            attempt_index=data["attempt_index"],
+            failed_provider=data["failed_provider"],
+            target_provider=data["target_provider"],
+            reason=data["reason"],
+        )
+
+    @classmethod
+    def from_json(cls, value: str) -> TraceFallbackTransition:
+        if not isinstance(value, str):
+            raise TypeError(f"value must be a string, got {type(value).__name__}")
+        return cls.from_dict(json.loads(value))
+
+
+@dataclass(frozen=True)
+class TraceTurnTelemetry:
+    """One immutable bounded telemetry history belonging to an authoritative turn.
+
+    ``attempts`` are deterministically ordered by ``attempt_index`` with no
+    duplicate indices; the final contract never contains two contradictory
+    records with the same identity. ``history_status`` is ``complete`` only
+    for contiguous attempts beginning at 0 with every transition endpoint
+    matched, otherwise ``partial`` while retaining only safe non-conflicting
+    records. Nested types repeat neither ``task_id`` nor ``assignment_id``.
+    """
+
+    attempts: tuple[TraceInferenceAttempt, ...]
+    fallback_transitions: tuple[TraceFallbackTransition, ...]
+    history_status: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "history_status", validate_turn_telemetry_history_status(self.history_status)
+        )
+        if not isinstance(self.attempts, (list, tuple)):
+            raise TypeError("attempts must be a tuple or list")
+        clean_attempts: list[TraceInferenceAttempt] = []
+        for item in self.attempts:
+            if not isinstance(item, TraceInferenceAttempt):
+                raise TypeError(
+                    f"attempts entries must be TraceInferenceAttempt, got {type(item).__name__}"
+                )
+            clean_attempts.append(item)
+        object.__setattr__(self, "attempts", tuple(clean_attempts))
+        if not isinstance(self.fallback_transitions, (list, tuple)):
+            raise TypeError("fallback_transitions must be a tuple or list")
+        clean_transitions: list[TraceFallbackTransition] = []
+        for item in self.fallback_transitions:
+            if not isinstance(item, TraceFallbackTransition):
+                raise TypeError(
+                    "fallback_transitions entries must be TraceFallbackTransition, "
+                    f"got {type(item).__name__}"
+                )
+            clean_transitions.append(item)
+        object.__setattr__(self, "fallback_transitions", tuple(clean_transitions))
+        if not self.attempts and not self.fallback_transitions:
+            raise ValueError("TraceTurnTelemetry requires at least one attempt or transition")
+        attempt_indices = [a.attempt_index for a in self.attempts]
+        if attempt_indices != sorted(attempt_indices):
+            raise ValueError("attempts must be deterministically ordered by attempt_index")
+        if len(set(attempt_indices)) != len(attempt_indices):
+            raise ValueError(
+                "duplicate attempt_index with identical or conflicting content is invalid; "
+                "exact duplicates must already have been deduplicated by the attachment layer"
+            )
+        if self.history_status == "complete" and (
+            not attempt_indices or attempt_indices != list(range(len(attempt_indices)))
+        ):
+            raise ValueError(
+                "complete history requires contiguous attempt indices beginning at 0"
+            )
+        transition_indices = [t.attempt_index for t in self.fallback_transitions]
+        if transition_indices != sorted(transition_indices):
+            raise ValueError("fallback_transitions must be deterministically ordered by attempt_index")
+        if len(set(transition_indices)) != len(transition_indices):
+            raise ValueError(
+                "multiple transitions for one attempt_index are invalid; "
+                "exact duplicate transitions must already have been deduplicated"
+            )
+        by_index: dict[int, TraceInferenceAttempt] = {a.attempt_index: a for a in self.attempts}
+        for trans in self.fallback_transitions:
+            source = by_index.get(trans.attempt_index)
+            if source is None:
+                raise ValueError(
+                    f"fallback transition for attempt_index {trans.attempt_index} "
+                    "has no source attempt"
+                )
+            target = by_index.get(trans.attempt_index + 1)
+            if target is None:
+                raise ValueError(
+                    f"fallback transition for attempt_index {trans.attempt_index} "
+                    "has no target attempt (missing endpoint or transition after final attempt)"
+                )
+            if trans.failed_provider != source.provider_name:
+                raise ValueError(
+                    f"fallback transition failed_provider must match provider of attempt_index "
+                    f"{trans.attempt_index}"
+                )
+            if trans.target_provider != target.provider_name:
+                raise ValueError(
+                    f"fallback transition target must match provider of attempt_index "
+                    f"{trans.attempt_index + 1}"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "attempts": [a.to_dict() for a in self.attempts],
+            "fallback_transitions": [t.to_dict() for t in self.fallback_transitions],
+            "history_status": self.history_status,
+        }
+        check_no_credential_bearing_keys(
+            data, "TraceTurnTelemetry.to_dict", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
+        reject_forbidden_trace_fields(data, "TraceTurnTelemetry.to_dict")
+        return data
+
+    def to_json(self) -> str:
+        return canonical_json_dumps(self.to_dict())
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TraceTurnTelemetry:
+        if not isinstance(data, dict):
+            raise TypeError("data must be a dict")
+        check_no_credential_bearing_keys(
+            data, "TraceTurnTelemetry payload", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
+        reject_forbidden_trace_fields(data, "TraceTurnTelemetry payload")
+        unexpected = set(data.keys()) - TRACE_TURN_TELEMETRY_ALLOWED_FIELDS
+        if unexpected:
+            raise TypeError(f"unexpected TraceTurnTelemetry fields: {sorted(unexpected)}")
+        for req in ("attempts", "fallback_transitions", "history_status"):
+            if req not in data:
+                raise ValueError(f"{req} is required")
+        raw_attempts = data["attempts"]
+        raw_transitions = data["fallback_transitions"]
+        if not isinstance(raw_attempts, (list, tuple)):
+            raise TypeError("attempts must be a list or tuple")
+        if not isinstance(raw_transitions, (list, tuple)):
+            raise TypeError("fallback_transitions must be a list or tuple")
+        return cls(
+            attempts=tuple(
+                a if isinstance(a, TraceInferenceAttempt) else TraceInferenceAttempt.from_dict(a)
+                for a in raw_attempts
+            ),
+            fallback_transitions=tuple(
+                t
+                if isinstance(t, TraceFallbackTransition)
+                else TraceFallbackTransition.from_dict(t)
+                for t in raw_transitions
+            ),
+            history_status=data["history_status"],
+        )
+
+    @classmethod
+    def from_json(cls, value: str) -> TraceTurnTelemetry:
         if not isinstance(value, str):
             raise TypeError(f"value must be a string, got {type(value).__name__}")
         return cls.from_dict(json.loads(value))
@@ -918,6 +1598,7 @@ TRACE_TURN_ALLOWED_FIELDS: frozenset[str] = frozenset({
     "disposition",
     "restored_status",
     "wave_id",
+    "telemetry",
 })
 
 
@@ -932,10 +1613,14 @@ class TraceTurnProjection:
     ``turn_id`` is unavailable the bounded marker is
     ``turn_identity_status = "not_retained"`` and ``turn_id`` must be
     absent. The ``expired_*`` fields preserve provenance and are never
-    normalized into their non-expired counterparts. Unknown-field
-    rejection keeps fabricated identifiers (``routing_decision_id``,
-    ``contribution_bundle_id``, barrier/wave-resolution identifiers,
-    rejected-proposal identifiers) out of the response.
+    normalized into their non-expired counterparts. ``telemetry`` belongs
+    to the enclosing turn's authoritative ``(task_id, assignment_id)``,
+    grants no authority, and never alters assignment, claim, fence,
+    continuation, terminal, recovery, delegation, or wave fields; absence
+    remains absence. Unknown-field rejection keeps fabricated identifiers
+    (``routing_decision_id``, ``contribution_bundle_id``,
+    barrier/wave-resolution identifiers, rejected-proposal identifiers)
+    out of the response.
     """
 
     task_id: str
@@ -961,6 +1646,7 @@ class TraceTurnProjection:
     disposition: str | None = None
     restored_status: str | None = None
     wave_id: str | None = None
+    telemetry: TraceTurnTelemetry | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "task_id", _require_nonempty_id(self.task_id, "task_id"))
@@ -1069,6 +1755,11 @@ class TraceTurnProjection:
                 )
             object.__setattr__(self, "restored_status", clean_restored)
 
+        if self.telemetry is not None and not isinstance(self.telemetry, TraceTurnTelemetry):
+            raise TypeError(
+                f"telemetry must be a TraceTurnTelemetry or None, got {type(self.telemetry).__name__}"
+            )
+
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
             "task_id": self.task_id,
@@ -1100,7 +1791,11 @@ class TraceTurnProjection:
             value = getattr(self, field_name)
             if value is not None:
                 data[field_name] = value
-        check_no_credential_bearing_keys(data, "TraceTurnProjection.to_dict")
+        if self.telemetry is not None:
+            data["telemetry"] = self.telemetry.to_dict()
+        check_no_credential_bearing_keys(
+            data, "TraceTurnProjection.to_dict", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceTurnProjection.to_dict")
         return data
 
@@ -1111,7 +1806,9 @@ class TraceTurnProjection:
     def from_dict(cls, data: dict[str, Any]) -> TraceTurnProjection:
         if not isinstance(data, dict):
             raise TypeError("data must be a dict")
-        check_no_credential_bearing_keys(data, "TraceTurnProjection payload")
+        check_no_credential_bearing_keys(
+            data, "TraceTurnProjection payload", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceTurnProjection payload")
         unexpected = set(data.keys()) - TRACE_TURN_ALLOWED_FIELDS
         if unexpected:
@@ -1119,7 +1816,10 @@ class TraceTurnProjection:
         for req in ("task_id", "assignment_id"):
             if req not in data:
                 raise ValueError(f"{req} is required")
-        return cls(**{k: data[k] for k in TRACE_TURN_ALLOWED_FIELDS if k in data})
+        kwargs: dict[str, Any] = {k: data[k] for k in TRACE_TURN_ALLOWED_FIELDS if k in data}
+        if isinstance(kwargs.get("telemetry"), dict):
+            kwargs["telemetry"] = TraceTurnTelemetry.from_dict(kwargs["telemetry"])
+        return cls(**kwargs)
 
     @classmethod
     def from_json(cls, value: str) -> TraceTurnProjection:
@@ -1172,7 +1872,9 @@ class TraceUnattachedTelemetry:
         }
         if self.assignment_id is not None:
             data["assignment_id"] = self.assignment_id
-        check_no_credential_bearing_keys(data, "TraceUnattachedTelemetry.to_dict")
+        check_no_credential_bearing_keys(
+            data, "TraceUnattachedTelemetry.to_dict", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceUnattachedTelemetry.to_dict")
         return data
 
@@ -1183,7 +1885,9 @@ class TraceUnattachedTelemetry:
     def from_dict(cls, data: dict[str, Any]) -> TraceUnattachedTelemetry:
         if not isinstance(data, dict):
             raise TypeError("data must be a dict")
-        check_no_credential_bearing_keys(data, "TraceUnattachedTelemetry payload")
+        check_no_credential_bearing_keys(
+            data, "TraceUnattachedTelemetry payload", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceUnattachedTelemetry payload")
         unexpected = set(data.keys()) - TRACE_UNATTACHED_ALLOWED_FIELDS
         if unexpected:
@@ -1307,7 +2011,9 @@ class TraceTaskProjection:
             data["routing"] = self.routing.to_dict()
         if self.unattached_telemetry:
             data["unattached_telemetry"] = [item.to_dict() for item in self.unattached_telemetry]
-        check_no_credential_bearing_keys(data, "TraceTaskProjection.to_dict")
+        check_no_credential_bearing_keys(
+            data, "TraceTaskProjection.to_dict", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceTaskProjection.to_dict")
         return data
 
@@ -1318,7 +2024,9 @@ class TraceTaskProjection:
     def from_dict(cls, data: dict[str, Any]) -> TraceTaskProjection:
         if not isinstance(data, dict):
             raise TypeError("data must be a dict")
-        check_no_credential_bearing_keys(data, "TraceTaskProjection payload")
+        check_no_credential_bearing_keys(
+            data, "TraceTaskProjection payload", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceTaskProjection payload")
         unexpected = set(data.keys()) - TRACE_TASK_ALLOWED_FIELDS
         if unexpected:
@@ -1424,7 +2132,9 @@ class TraceRootProjection:
             "telemetry_status": self.telemetry_status,
             "tasks": [task.to_dict() for task in self.tasks],
         }
-        check_no_credential_bearing_keys(data, "TraceRootProjection.to_dict")
+        check_no_credential_bearing_keys(
+            data, "TraceRootProjection.to_dict", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceRootProjection.to_dict")
         return data
 
@@ -1435,7 +2145,9 @@ class TraceRootProjection:
     def from_dict(cls, data: dict[str, Any]) -> TraceRootProjection:
         if not isinstance(data, dict):
             raise TypeError("data must be a dict")
-        check_no_credential_bearing_keys(data, "TraceRootProjection payload")
+        check_no_credential_bearing_keys(
+            data, "TraceRootProjection payload", max_depth=TRACE_MAX_NESTING_DEPTH
+        )
         reject_forbidden_trace_fields(data, "TraceRootProjection payload")
         unexpected = set(data.keys()) - TRACE_ROOT_ALLOWED_FIELDS
         if unexpected:
