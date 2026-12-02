@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from agent_contracts import (
@@ -21,6 +22,8 @@ from agent_contracts import (
     DelegationGrantV2,
     DelegationProposalRecord,
     DelegationWaveProposalRecord,
+    FallbackTransition,
+    InferenceExecutionTelemetry,
     RecoveryDecisionCommand,
     RecoveryDecisionRecord,
     RequiredCapabilityRecord,
@@ -722,6 +725,185 @@ class AuthoritativeTraceReader(Protocol):
         self, child_task_id: str
     ) -> dict[str, Any] | None: ...
     async def get_child_claim_deadline(self, child_task_id: str) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class TraceTelemetryObservation:
+    """Immutable normalized operational observation for trace telemetry attachment.
+
+    Issue #36 Increment 3B narrow reader seam. One observation is
+    produced per ``agent.events`` stream entry that carries inference
+    or fallback content for a traced task. Frozen, content-minimal,
+    and safe by construction:
+
+    - carries no ``AgentEvent``, ``AgentEvent.detail``, raw event or
+      raw telemetry dictionary, routing dictionary, or
+      ``ToolExecutionTelemetry``;
+    - carries no prompt/output/evidence/source/artifact data, no
+      principal/proof/credential data, no raw exception, no provider
+      body, and no arbitrary metadata;
+    - envelope and nested correlation stay separate here; the pure
+      attachment layer resolves them independently per record
+      (envelope-only, nested-only, agreement, or ambiguity) without
+      ever choosing a winner on disagreement.
+
+    Tool-only, routing-only, and lifecycle-only entries produce no
+    observation. Entries without a recoverable task ID are dropped by
+    the reader and never reach attachment. Out-of-scope tasks are
+    filtered by the reader; attachment ignores untraced tasks again
+    defensively.
+    """
+
+    event_id: str
+    stream_position: tuple[int, int]
+    stream_order: int
+    task_id: str | None
+    envelope_assignment_id: str | None = None
+    envelope_turn_id: str | None = None
+    envelope_execution_kind: str | None = None
+    envelope_continuation_version: int | None = None
+    attempt: InferenceExecutionTelemetry | None = None
+    transition: FallbackTransition | None = None
+    is_malformed: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.event_id, str) or not self.event_id.strip():
+            raise ValueError("event_id must be a non-empty string")
+        object.__setattr__(self, "event_id", self.event_id.strip())
+        if (
+            not isinstance(self.stream_position, tuple)
+            or len(self.stream_position) != 2
+            or type(self.stream_position[0]) is bool
+            or type(self.stream_position[1]) is bool
+            or not isinstance(self.stream_position[0], int)
+            or not isinstance(self.stream_position[1], int)
+            or self.stream_position[0] < 0
+            or self.stream_position[1] < 0
+        ):
+            raise ValueError("stream_position must be a pair of non-negative ints")
+        if (
+            type(self.stream_order) is bool
+            or not isinstance(self.stream_order, int)
+            or self.stream_order < 0
+        ):
+            raise ValueError("stream_order must be a non-negative integer")
+        if self.task_id is not None and (
+            not isinstance(self.task_id, str) or not self.task_id.strip()
+        ):
+            raise ValueError("task_id must be a non-empty string or None")
+        if self.task_id is not None:
+            object.__setattr__(self, "task_id", self.task_id.strip())
+        for field_name in (
+            "envelope_assignment_id",
+            "envelope_turn_id",
+            "envelope_execution_kind",
+        ):
+            value = getattr(self, field_name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{field_name} must be a non-empty string or None")
+            if isinstance(value, str):
+                object.__setattr__(self, field_name, value.strip())
+        version = self.envelope_continuation_version
+        if version is not None and (
+            type(version) is bool or not isinstance(version, int) or version < 1
+        ):
+            raise ValueError("envelope_continuation_version must be an int >= 1 or None")
+        if self.attempt is not None and not isinstance(
+            self.attempt, InferenceExecutionTelemetry
+        ):
+            raise TypeError(
+                "attempt must be an InferenceExecutionTelemetry or None, "
+                f"got {type(self.attempt).__name__}"
+            )
+        if self.transition is not None and not isinstance(
+            self.transition, FallbackTransition
+        ):
+            raise TypeError(
+                "transition must be a FallbackTransition or None, "
+                f"got {type(self.transition).__name__}"
+            )
+        if type(self.is_malformed) is not bool:
+            raise TypeError(
+                "is_malformed must be a bool, "
+                f"got {type(self.is_malformed).__name__}"
+            )
+
+
+@dataclass(frozen=True)
+class TraceTelemetryRead:
+    """Bounded typed result of one trace telemetry observation-window read.
+
+    Issue #36 Increment 3B narrow reader seam. Carries the immutable
+    normalized observations retained within the trace observation
+    window plus a truncation signal:
+
+    - ``observations`` holds only :class:`TraceTelemetryObservation`
+      values in deterministic oldest-first order;
+    - ``window_truncated`` is ``True`` exactly when more retained
+      stream entries existed than the trace observation window could
+      inspect (one additional entry was requested only to detect
+      this). A truncated window never proves completeness: the unread
+      retained prefix may hold matching, conflicting, malformed, or
+      unattached evidence for any traced task.
+
+    Frozen, content-minimal, and safe by construction: carries no
+    ``AgentEvent``, no raw event or raw telemetry dictionary, no
+    ``AgentEvent.detail``, no routing dictionary, no
+    ``ToolExecutionTelemetry``, no stream length, and no arbitrary
+    metadata. Read-only: exposes no publish or mutation capability.
+    """
+
+    observations: tuple[TraceTelemetryObservation, ...] = ()
+    window_truncated: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.observations, tuple):
+            raise TypeError(
+                "observations must be a tuple of TraceTelemetryObservation, "
+                f"got {type(self.observations).__name__}"
+            )
+        for item in self.observations:
+            if not isinstance(item, TraceTelemetryObservation):
+                raise TypeError(
+                    "observations must contain only TraceTelemetryObservation, "
+                    f"got {type(item).__name__}"
+                )
+        if type(self.window_truncated) is not bool:
+            raise TypeError(
+                "window_truncated must be a bool, "
+                f"got {type(self.window_truncated).__name__}"
+            )
+
+
+@runtime_checkable
+class TraceTelemetryReader(Protocol):
+    """Narrow read-only operational telemetry seam for Increment 3B trace attachment.
+
+    Accepts the exact traced task-ID scope collected from a successful
+    authoritative projection, reads one bounded observation window of
+    the existing ``agent.events`` stream in deterministic oldest-first
+    order, filters to the supplied scope, and returns an immutable
+    :class:`TraceTelemetryRead` value.
+
+    The window holds at most ``TRACE_TELEMETRY_READ_LIMIT`` of the
+    newest retained entries; one additional entry is requested on the
+    same single ``XREVRANGE`` call only to detect truncation, never
+    to extend the window. ``window_truncated`` reports whether more
+    retained entries existed than the window inspected.
+
+    Exposes no publish or mutation method, returns no ``AgentEvent``,
+    no raw event dictionary, no ``AgentEvent.detail``, no routing
+    dictionary, and no ``ToolExecutionTelemetry``. Uses the existing
+    ``XREVRANGE`` authority on the existing stream; requires no new
+    Redis key, command, ACL, replay, lock, transaction, generation
+    counter, snapshot, or durable store. ``RedisGateway`` satisfies
+    this protocol structurally, as does the in-memory fake used for
+    Increment 3B tests.
+    """
+
+    async def read_trace_telemetry(
+        self, task_ids: Collection[str]
+    ) -> TraceTelemetryRead: ...
 
 
 class StateReader(Protocol):
