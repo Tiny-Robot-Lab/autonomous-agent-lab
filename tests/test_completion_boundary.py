@@ -1752,3 +1752,60 @@ async def test_completion_rejects_nested_secret_field_in_sources(
         assert res.status_code == 400
         assert snapshot_store(store) == before
         assert await store.get_terminal_outcome("task-nested-2") is None
+
+
+@pytest.mark.anyio
+async def test_composed_provider_exhaustion_to_failed_task_result(
+    test_settings: Settings,
+) -> None:
+    """Composed chain (#270): AllInferenceProvidersFailedError -> PROVIDER_UNAVAILABLE -> failed result."""
+    from agent_contracts import (
+        SAFE_COMPLETION_SUMMARIES,
+        AllInferenceProvidersFailedError,
+        classify_completion_failure,
+    )
+
+    store = InMemoryAuthoritativeTaskStore()
+    await register_pending_root(store, "task-provider-exhausted-1", "general")
+
+    exc = AllInferenceProvidersFailedError(failures=())
+    failure_code = classify_completion_failure(exc)
+    assert failure_code == "PROVIDER_UNAVAILABLE"
+
+    async with make_client(store, test_settings) as client:
+        assignment, proof = await claim_and_acknowledge(
+            client, WORKER_TOKEN, "task-provider-exhausted-1", "general"
+        )
+        command = CompletionCommand(
+            completion_command_id="cmd-provider-exhausted-1",
+            assignment_id=assignment["assignment_id"],
+            execution_kind="initial",
+            failure_code=failure_code,
+        )
+        completion_res = await post_completion(
+            client,
+            WORKER_TOKEN,
+            "task-provider-exhausted-1",
+            {
+                "completion_command_id": command.completion_command_id,
+                "assignment_id": command.assignment_id,
+                "execution_kind": command.execution_kind,
+                "failure_code": command.failure_code,
+            },
+            proof,
+        )
+        assert completion_res.status_code == 200, completion_res.text
+        completion_body = completion_res.json()
+        outcome = completion_body["outcome"]
+        assert outcome["terminal_status"] == "failed"
+        assert outcome["failure_code"] == "PROVIDER_UNAVAILABLE"
+        assert outcome["safe_summary"] == SAFE_COMPLETION_SUMMARIES["PROVIDER_UNAVAILABLE"]
+
+        result_res = await client.get("/api/tasks/task-provider-exhausted-1/result")
+        assert result_res.status_code == 200, result_res.text
+        result_body = result_res.json()
+        assert result_body == {
+            "task_id": "task-provider-exhausted-1",
+            "status": "failed",
+            "output": None,
+        }

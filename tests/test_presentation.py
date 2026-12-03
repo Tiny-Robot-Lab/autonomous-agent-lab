@@ -3182,3 +3182,229 @@ async def test_presentation_task_collaboration_wave_resolutions_pass_through_exa
         assert res["required_success"] == "2/3"
     elif resolution != "CANCELLED":
         assert res["required_success"] is None
+
+
+# --- Issue #270: Authoritative Result Polling & Terminal Failure UI ---
+
+
+def _extract_poll_task_result(html: str) -> str:
+    return html.split("async function pollTaskResult(")[1].split("// --- Task Submission ---")[0]
+
+
+def _extract_update_routing_observation(html: str) -> str:
+    return html.split("function updateRoutingObservation(")[1].split(
+        "// --- Collaboration Lifecycle Presentation"
+    )[0]
+
+
+def _extract_stop_result_polling(html: str) -> str:
+    return html.split("function stopResultPolling(")[1].split("async function pollTaskResult(")[0]
+
+
+def _extract_refresh_system(html: str) -> str:
+    return html.split("async function refreshSystem(")[1].split("function parseInferenceProviders(")[0]
+
+
+@pytest.mark.anyio
+async def test_poll_completed_behavior_unchanged() -> None:
+    html = await dashboard()
+    poll_fn = _extract_poll_task_result(html)
+    completed_block = poll_fn.split("if (data.status === 'completed') {")[1].split(
+        "data.status === 'pending' ||"
+    )[0]
+
+    assert "lastRawResultOutput = data.output || '';" in completed_block
+    assert "resultContentEl.innerHTML = safeFormatResult(data.output);" in completed_block
+    assert "copyResultBtn.disabled = !lastRawResultOutput;" in completed_block
+    assert "stopResultPolling();" in completed_block
+    assert "fetchTaskCollaboration(taskId);" in completed_block
+    assert "fetch(`/api/tasks/${encodeURIComponent(taskId)}/telemetry`)" in completed_block
+    assert "updateRoutingObservation('completed'" in completed_block
+    assert "return;" in completed_block
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "status",
+    ["pending", "working", "resumable", "waiting_for_children"],
+)
+async def test_poll_nonterminal_statuses_continue_polling(status: str) -> None:
+    html = await dashboard()
+    poll_fn = _extract_poll_task_result(html)
+
+    # Extract the nonterminal branch from pollTaskResult
+    nonterminal_section = poll_fn.split("data.status === 'pending' ||")[1].split(
+        "data.status === 'failed'"
+    )[0]
+    if status != "pending":
+        assert f"data.status === '{status}'" in nonterminal_section
+
+    nonterminal_body = nonterminal_section.split(") {", 1)[1]
+    assert "stopResultPolling()" not in nonterminal_body
+    assert "return;" not in nonterminal_body
+    assert "updateRoutingObservation('pending');" in nonterminal_body
+    assert "pollTimer = setTimeout(() => pollTaskResult(taskId), 1500);" in poll_fn
+
+
+@pytest.mark.anyio
+async def test_poll_404_continues_polling_and_timeout_preserved() -> None:
+    html = await dashboard()
+    poll_fn = _extract_poll_task_result(html)
+
+    not_found_block = poll_fn.split("} else if (res.status === 404) {")[1].split(
+        "} else if (res.status >= 500) {"
+    )[0]
+    assert "updateRoutingObservation('pending');" in not_found_block
+    assert "stopResultPolling()" not in not_found_block
+    assert "return;" not in not_found_block
+
+    timeout_block = poll_fn.split("if (pollAttempts > MAX_POLL_ATTEMPTS) {")[1].split(
+        "try {"
+    )[0]
+    assert "Task polling timed out. It may still be finishing in the background." in timeout_block
+    assert "stopResultPolling();" in timeout_block
+    assert "return;" in timeout_block
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "status",
+    ["failed", "error", "claim_timed_out", "dispatch_failed"],
+)
+async def test_poll_failed_statuses_stop_polling_and_render_fixed_message(status: str) -> None:
+    html = await dashboard()
+    poll_fn = _extract_poll_task_result(html)
+    routing_fn = _extract_update_routing_observation(html)
+
+    failed_section = poll_fn.split("data.status === 'failed'")[1].split(
+        "} else if (data.status === 'cancelled') {"
+    )[0]
+    condition_part, body_part = failed_section.split(") {", 1)
+    if status != "failed":
+        assert f"data.status === '{status}'" in condition_part
+
+    assert "stopResultPolling();" in body_part
+    assert "lastRawResultOutput = '';" in body_part
+    assert "copyResultBtn.disabled = true;" in body_part
+    assert "Task failed. No result was produced." in body_part
+    assert "updateRoutingObservation('failed');" in body_part
+    assert "return;" in body_part
+
+    # updateRoutingObservation('failed') hides progress and uses a fixed literal message
+    failed_routing_block = routing_fn.split("if (status === 'failed') {")[1].split("}")[0]
+    assert "progressBarEl.style.display = 'none';" in failed_routing_block
+    assert "Task failed. No result was produced." in failed_routing_block
+
+
+@pytest.mark.anyio
+async def test_poll_cancelled_stops_polling_and_renders_fixed_message() -> None:
+    html = await dashboard()
+    poll_fn = _extract_poll_task_result(html)
+    routing_fn = _extract_update_routing_observation(html)
+
+    cancelled_block = poll_fn.split("} else if (data.status === 'cancelled') {")[1].split(
+        "} else if (data.status === 'recovery_required') {"
+    )[0]
+    assert "stopResultPolling();" in cancelled_block
+    assert "lastRawResultOutput = '';" in cancelled_block
+    assert "copyResultBtn.disabled = true;" in cancelled_block
+    assert "Task cancelled. No result was produced." in cancelled_block
+    assert "updateRoutingObservation('cancelled');" in cancelled_block
+    assert "return;" in cancelled_block
+
+    cancelled_routing_block = routing_fn.split("if (status === 'cancelled') {")[1].split("}")[0]
+    assert "progressBarEl.style.display = 'none';" in cancelled_routing_block
+    assert "Task cancelled. No result was produced." in cancelled_routing_block
+
+
+@pytest.mark.anyio
+async def test_poll_recovery_required_stops_polling_and_renders_fixed_message() -> None:
+    html = await dashboard()
+    poll_fn = _extract_poll_task_result(html)
+    routing_fn = _extract_update_routing_observation(html)
+
+    recovery_block = poll_fn.split("} else if (data.status === 'recovery_required') {")[1].split(
+        "} else if (res.status === 404) {"
+    )[0]
+    assert "stopResultPolling();" in recovery_block
+    assert "lastRawResultOutput = '';" in recovery_block
+    assert "copyResultBtn.disabled = true;" in recovery_block
+    assert "Task requires recovery. No result is currently available." in recovery_block
+    assert "updateRoutingObservation('recovery_required');" in recovery_block
+    assert "return;" in recovery_block
+    assert "completed" not in recovery_block
+    assert "Task failed" not in recovery_block
+
+    recovery_routing_block = routing_fn.split("if (status === 'recovery_required') {")[1].split(
+        "}"
+    )[0]
+    assert "progressBarEl.style.display = 'none';" in recovery_routing_block
+    assert "Task requires recovery. No result is currently available." in recovery_routing_block
+    assert "completed" not in recovery_routing_block
+    assert "Task failed" not in recovery_routing_block
+
+
+@pytest.mark.anyio
+async def test_poll_http_500_stops_polling_and_renders_retrieval_error() -> None:
+    html = await dashboard()
+    poll_fn = _extract_poll_task_result(html)
+    routing_fn = _extract_update_routing_observation(html)
+
+    err_500_block = poll_fn.split("} else if (res.status >= 500) {")[1].split("} else {")[0]
+    assert "stopResultPolling();" in err_500_block
+    assert "lastRawResultOutput = '';" in err_500_block
+    assert "copyResultBtn.disabled = true;" in err_500_block
+    assert "Task status could not be retrieved." in err_500_block
+    assert "updateRoutingObservation('retrieval_error');" in err_500_block
+    assert "return;" in err_500_block
+    assert "res.json()" not in err_500_block
+    assert "res.text()" not in err_500_block
+    assert "Task polling timed out" not in err_500_block
+    assert "Task failed" not in err_500_block
+
+    retrieval_routing_block = routing_fn.split("if (status === 'retrieval_error') {")[1].split(
+        "}"
+    )[0]
+    assert "progressBarEl.style.display = 'none';" in retrieval_routing_block
+    assert "Task status could not be retrieved." in retrieval_routing_block
+
+
+@pytest.mark.anyio
+async def test_poll_terminal_paths_do_not_leak_sensitive_or_detail_fields() -> None:
+    html = await dashboard()
+    poll_fn = _extract_poll_task_result(html)
+    routing_fn = _extract_update_routing_observation(html)
+
+    # Terminal/halted/retrieval-error paths must never read data.detail, AgentEvent.detail,
+    # failure_code, or raw exception/provider/credential/proof/principal/Redis markers.
+    forbidden_markers = [
+        "data.detail",
+        "AgentEvent",
+        "failure_code",
+        "traceback",
+        "provider_response",
+        "assignment_proof",
+        "proof_digest",
+        "redis_url",
+        "principal_id",
+        "token_digest",
+    ]
+    for marker in forbidden_markers:
+        assert marker not in poll_fn
+        assert marker not in routing_fn
+
+    # Non-completed routing observation branches must not interpolate extraNote
+    non_completed_routing = routing_fn.split("if (status === 'failed') {")[1]
+    assert "extraNote" not in non_completed_routing
+
+
+@pytest.mark.anyio
+async def test_stop_result_polling_clears_timer_so_refresh_system_does_not_reset_to_pending() -> None:
+    html = await dashboard()
+    stop_fn = _extract_stop_result_polling(html)
+    refresh_fn = _extract_refresh_system(html)
+
+    assert "clearTimeout(pollTimer);" in stop_fn
+    assert "pollTimer = null;" in stop_fn
+    assert "if (activeTaskId && pollTimer) {" in refresh_fn
+    assert "updateRoutingObservation('pending');" in refresh_fn
