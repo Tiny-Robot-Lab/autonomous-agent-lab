@@ -8,6 +8,9 @@ X-Assignment-Proof header; it is never placed in JSON bodies, logs, or events.
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -42,6 +45,24 @@ class CompletionSubmissionError(RuntimeError):
         super().__init__(message)
 
 
+logger = logging.getLogger(__name__)
+
+_MAX_COMPLETION_SUBMISSION_ATTEMPTS = 3
+
+_COMPLETION_RETRY_BACKOFF_SECONDS = (0.2, 0.4)
+
+_RETRYABLE_COMPLETION_HTTP_STATUSES = frozenset({502, 503, 504})
+
+_RETRYABLE_COMPLETION_TRANSPORT_ERRORS: tuple[type[httpx.HTTPError], ...] = (
+    httpx.TimeoutException,
+    httpx.ConnectError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.CloseError,
+    httpx.RemoteProtocolError,
+)
+
+
 class OrchestratorClient:
     """Minimal httpx client for the authenticated claim/acknowledge/complete flow."""
 
@@ -51,6 +72,7 @@ class OrchestratorClient:
         runtime_token: str,
         timeout_seconds: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         clean_base = str(base_url).strip().rstrip("/")
         if not clean_base:
@@ -64,6 +86,10 @@ class OrchestratorClient:
         self._token = clean_token
         self._timeout = float(timeout_seconds)
         self._transport = transport
+        # Cancellable backoff seam: defaults to asyncio.sleep in production so
+        # retry waits remain interruptible; tests inject a recorder instead of
+        # incurring real delays.
+        self._sleep = sleep if sleep is not None else asyncio.sleep
         self._cached_contexts: dict[str, ResumedContinuationContext] = {}
         self._cached_inputs: dict[str, TaskInput] = {}
         self._cached_artifacts: dict[tuple[str, str, int], StageArtifact] = {}
@@ -73,6 +99,18 @@ class OrchestratorClient:
         if proof is not None:
             headers["X-Assignment-Proof"] = proof
         return headers
+
+    def _completion_submission_budget(self) -> float:
+        """Strict overall wall-clock deadline for one submit_completion call.
+
+        Derived from the actual configured per-request timeout plus the fixed
+        backoff schedule: attempts * timeout + sum(backoff). With the default
+        10.0s timeout this is 3 * 10.0s + 0.6s = 30.6s.
+        """
+        return (
+            self._timeout * _MAX_COMPLETION_SUBMISSION_ATTEMPTS
+            + sum(_COMPLETION_RETRY_BACKOFF_SECONDS)
+        )
 
     async def claim_task(
         self,
@@ -136,24 +174,98 @@ class OrchestratorClient:
         The 200 response carries the canonical outcome, the replayed flag, and
         (for completed turns) the canonical result. Any non-2xx status raises
         CompletionSubmissionError carrying only the status code.
+
+        Ambiguous transport outcomes are retried with the EXACT SAME command
+        object, task_id, and assignment proof through this endpoint only:
+
+        - at most 3 total attempts (the initial attempt plus up to 2 retries);
+        - deterministic backoff of 0.2s before attempt 2 and 0.4s before
+          attempt 3, with no sleep after the final attempt;
+        - retry only on retryable transport failures (timeouts, ConnectError,
+          ReadError, WriteError, CloseError, RemoteProtocolError) or HTTP
+          502/503/504; every other status or local failure fails immediately
+          using existing error semantics.
+
+        The retry loop never rebuilds completion intent: the command is
+        validated and serialized once, so every attempt transmits byte-identical
+        semantics under the same completion_command_id with the same proof.
+        A strict overall wall-clock deadline of
+        (attempts x configured per-request timeout) + scheduled backoff —
+        30.6s by default — is enforced with asyncio.timeout around the whole
+        operation: every request attempt, all backoff sleeps, and client
+        creation/cleanup and response receipt. If it expires, the client
+        raises the safe CompletionSubmissionError(task_id, None) without
+        beginning another attempt or sleeping again; this reports only that
+        the client could not observe success, never that authoritative
+        completion definitely failed. External cancellation still propagates
+        as CancelledError. Backoff waits use the cancellable sleep seam
+        (asyncio.sleep in production), so cancellation during backoff
+        propagates and no further attempt is made.
         """
         if not isinstance(command, CompletionCommand):
             raise TypeError(f"command must be a CompletionCommand, got {type(command).__name__}")
         clean_proof = str(assignment_proof).strip()
         if not clean_proof:
             raise ValueError("assignment_proof must be a non-empty string")
+        # Serialize once so every attempt transmits byte-identical semantics.
+        payload = command.to_dict()
+        url = f"{self._base_url}/api/tasks/{task_id}/completion"
         try:
-            async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
-                response = await client.post(
-                    f"{self._base_url}/api/tasks/{task_id}/completion",
-                    json=command.to_dict(),
-                    headers=self._headers(clean_proof),
-                )
-        except httpx.HTTPError as exc:
+            async with asyncio.timeout(self._completion_submission_budget()):
+                for attempt in range(1, _MAX_COMPLETION_SUBMISSION_ATTEMPTS + 1):
+                    try:
+                        async with httpx.AsyncClient(
+                            timeout=self._timeout, transport=self._transport
+                        ) as client:
+                            response = await client.post(
+                                url,
+                                json=payload,
+                                headers=self._headers(clean_proof),
+                            )
+                    except _RETRYABLE_COMPLETION_TRANSPORT_ERRORS as exc:
+                        if attempt >= _MAX_COMPLETION_SUBMISSION_ATTEMPTS:
+                            raise CompletionSubmissionError(task_id, None) from exc
+                        delay = _COMPLETION_RETRY_BACKOFF_SECONDS[attempt - 1]
+                        logger.info(
+                            "Completion submission attempt %d/%d failed with a retryable "
+                            "transport error; retrying in %.1f seconds (task_id=%s)",
+                            attempt,
+                            _MAX_COMPLETION_SUBMISSION_ATTEMPTS,
+                            delay,
+                            task_id,
+                        )
+                        await self._sleep(delay)
+                        continue
+                    except httpx.HTTPError as exc:
+                        raise CompletionSubmissionError(task_id, None) from exc
+                    if response.status_code == 200:
+                        return response.json()
+                    if (
+                        response.status_code in _RETRYABLE_COMPLETION_HTTP_STATUSES
+                        and attempt < _MAX_COMPLETION_SUBMISSION_ATTEMPTS
+                    ):
+                        delay = _COMPLETION_RETRY_BACKOFF_SECONDS[attempt - 1]
+                        logger.info(
+                            "Completion submission attempt %d/%d received HTTP %d; "
+                            "retrying in %.1f seconds (task_id=%s)",
+                            attempt,
+                            _MAX_COMPLETION_SUBMISSION_ATTEMPTS,
+                            response.status_code,
+                            delay,
+                            task_id,
+                        )
+                        await self._sleep(delay)
+                        continue
+                    raise CompletionSubmissionError(task_id, response.status_code)
+        except TimeoutError as exc:
+            # The strict overall deadline expired: report only that the client
+            # could not observe success. Never expose timeout internals,
+            # transport detail, or completion intent, and never claim the
+            # authoritative commit definitely failed. Server-side replay
+            # remains the protection against duplicate authoritative
+            # completion if a later external retry occurs.
             raise CompletionSubmissionError(task_id, None) from exc
-        if response.status_code != 200:
-            raise CompletionSubmissionError(task_id, response.status_code)
-        return response.json()
+        raise AssertionError("unreachable: retry loop always returns or raises")
 
     async def stage_artifact(
         self,
