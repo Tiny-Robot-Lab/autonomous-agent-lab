@@ -2308,7 +2308,28 @@
       if (status === 'failed') {
         clearInferenceMeta();
         progressBarEl.style.display = 'none';
-        routingStatusEl.innerHTML = `<span style="color: var(--state-error);">✕ Task execution error: ${esc(extraNote || 'Check event log')}</span>`;
+        routingStatusEl.innerHTML = '<span style="color: var(--state-error);">✕ Task failed. No result was produced.</span>';
+        return;
+      }
+
+      if (status === 'cancelled') {
+        clearInferenceMeta();
+        progressBarEl.style.display = 'none';
+        routingStatusEl.innerHTML = '<span style="color: var(--text-muted);">✕ Task cancelled. No result was produced.</span>';
+        return;
+      }
+
+      if (status === 'recovery_required') {
+        clearInferenceMeta();
+        progressBarEl.style.display = 'none';
+        routingStatusEl.innerHTML = '<span style="color: var(--state-fallback);">! Task requires recovery. No result is currently available.</span>';
+        return;
+      }
+
+      if (status === 'retrieval_error') {
+        clearInferenceMeta();
+        progressBarEl.style.display = 'none';
+        routingStatusEl.innerHTML = '<span style="color: var(--state-error);">! Task status could not be retrieved.</span>';
         return;
       }
 
@@ -2704,19 +2725,35 @@
               }
             }
             return;
-          } else if (data.status === 'pending') {
+          } else if (
+            data.status === 'pending' ||
+            data.status === 'working' ||
+            data.status === 'resumable' ||
+            data.status === 'waiting_for_children'
+          ) {
             currentTelemetryEnvelope = null;
             clearInferenceMeta();
             updateRoutingObservation('pending');
-          } else if (data.status === 'error' || data.status === 'failed') {
-            updateRoutingObservation('failed', data.detail || 'Execution failure');
+          } else if (
+            data.status === 'failed' ||
+            data.status === 'error' ||
+            data.status === 'claim_timed_out' ||
+            data.status === 'dispatch_failed'
+          ) {
+            // Canonical failed/error/claim_timed_out/dispatch_failed stops polling
+            // immediately. Observational agent.events ERROR does not establish
+            // authoritative task failure.
+            lastRawResultOutput = '';
+            copyResultBtn.disabled = true;
+            resultContentEl.innerHTML = '<span class="result-placeholder">Task failed. No result was produced.</span>';
+            updateRoutingObservation('failed');
             stopResultPolling();
             fetchTaskCollaboration(taskId);
             try {
               const telemRes = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/telemetry`);
               if (telemRes.ok && activeTaskId === taskId) {
                 const envelope = await telemRes.json();
-                if (envelope && typeof envelope === 'object') {
+                if (envelope && typeof envelope === 'object' && !Array.isArray(envelope)) {
                   currentTelemetryEnvelope = envelope;
                   renderInferenceMeta(envelope.inference_telemetry);
                 } else {
@@ -2732,10 +2769,34 @@
               clearInferenceMeta();
             }
             return;
+          } else if (data.status === 'cancelled') {
+            lastRawResultOutput = '';
+            copyResultBtn.disabled = true;
+            resultContentEl.innerHTML = '<span class="result-placeholder">Task cancelled. No result was produced.</span>';
+            updateRoutingObservation('cancelled');
+            stopResultPolling();
+            fetchTaskCollaboration(taskId);
+            return;
+          } else if (data.status === 'recovery_required') {
+            // Authoritative halted state: stop misleading ordinary-processing poll.
+            lastRawResultOutput = '';
+            copyResultBtn.disabled = true;
+            resultContentEl.innerHTML = '<span class="result-placeholder">Task requires recovery. No result is currently available.</span>';
+            updateRoutingObservation('recovery_required');
+            stopResultPolling();
+            fetchTaskCollaboration(taskId);
+            return;
           }
         } else if (res.status === 404) {
           // If just enqueued, may be brief moment before status is recorded
           updateRoutingObservation('pending');
+        } else if (res.status >= 500) {
+          lastRawResultOutput = '';
+          copyResultBtn.disabled = true;
+          resultContentEl.innerHTML = '<span class="result-placeholder">Task status could not be retrieved.</span>';
+          updateRoutingObservation('retrieval_error');
+          stopResultPolling();
+          return;
         } else {
           console.warn('Unexpected result response code:', res.status);
         }
