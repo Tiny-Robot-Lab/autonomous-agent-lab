@@ -387,7 +387,7 @@ class SubmitTask:
                     )
                     return message
                 except Exception:
-                    await self._task_store.update_status(message.task_id, "dispatch_failed")
+                    await self._task_store.mark_root_dispatch_failed(message.task_id)
                     raise
 
             # Preserve backward compatibility only where required for older isolated test doubles
@@ -396,7 +396,7 @@ class SubmitTask:
                 try:
                     await self._queue.enqueue(message, resolved_capability, target=target)
                 except Exception:
-                    await self._task_store.update_status(message.task_id, "dispatch_failed")
+                    await self._task_store.mark_root_dispatch_failed(message.task_id)
                     raise
                 await self._task_store.update_status(message.task_id, "pending")
                 return message
@@ -438,7 +438,7 @@ class SubmitTask:
                 try:
                     await self._queue.enqueue(message, resolved_capability)
                 except Exception:
-                    await self._task_store.update_status(message.task_id, "dispatch_failed")
+                    await self._task_store.mark_root_dispatch_failed(message.task_id)
                     raise
                 await self._task_store.update_status(message.task_id, "pending")
                 return message
@@ -453,7 +453,7 @@ class SubmitTask:
                     )
                     return message
                 except Exception:
-                    await self._task_store.update_status(message.task_id, "dispatch_failed")
+                    await self._task_store.mark_root_dispatch_failed(message.task_id)
                     raise
 
         raise RuntimeError("No task queue configured for legacy enqueue")

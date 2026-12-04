@@ -481,6 +481,19 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
                 await gw_legacy.dispatch(t_q, f"agent.tasks.{cap}", capability=cap)
                 await gw.dispatch(t_q, f"agent.tasks.{cap}", capability=cap)
 
+            general_hint_task = TaskRequested(
+                task_id="task-env-auth-general",
+                root_task_id="task-env-auth-general",
+                parent_task_id=None,
+                prompt="Envelope authenticated general dispatch",
+                created_at=t0,
+                version=2,
+            )
+            await gw.register_root_task(general_hint_task, required_capability="general")
+            await gw.dispatch(
+                general_hint_task, "agent.tasks.general", capability="general"
+            )
+
             # Register child task on a dedicated root -> SADD task.children:*
             reg_parent_id = "task-env-regparent"
             await gw.register_root_task(
@@ -1133,14 +1146,19 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
             )
 
             candidate, inserted = await gw.add_membership("general", "task-env-claimable")
-            assert inserted and candidate.sequence == 1
+            assert inserted and candidate.sequence == 3
             removed, inserted = await gw.add_membership("general", "task-env-removed")
-            assert inserted and removed.sequence == 2
+            assert inserted and removed.sequence == 4
             assert await gw.remove_membership("general", "task-env-removed")
 
             pending_intent = PendingDispatchIntent(
                 version=1,
                 task_id="task-env-pending-intent",
+                required_capability="research",
+            )
+            pending_registered_root = PendingDispatchIntent(
+                version=1,
+                task_id="task-env-regparent",
                 required_capability="research",
             )
             pending_to_clear = PendingDispatchIntent(
@@ -1152,7 +1170,10 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
             assert not await gw.establish_pending_dispatch(pending_intent)
             assert await gw.establish_pending_dispatch(pending_to_clear)
             assert await gw.clear_pending_dispatch(pending_to_clear)
-            assert await gw.read_pending_dispatch("research") == (pending_intent,)
+            assert await gw.read_pending_dispatch("research") == (
+                pending_intent,
+                pending_registered_root,
+            )
 
             due_delivery = ClaimedUnacknowledgedDelivery(
                 version=1,
@@ -1193,7 +1214,7 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
                 )
                 with pytest.raises(ClaimableWorkIndexWriteError):
                     await restricted.add_membership("general", "task-env-rejected")
-                assert await admin.get("task.claimable_sequence_v1:general") == "3"
+                assert await admin.get("task.claimable_sequence_v1:general") == "5"
                 assert await admin.zscore("task.claimable_v1:general", "task-env-rejected") is None
             finally:
                 await restricted.aclose()
@@ -1495,13 +1516,38 @@ def test_production_envelope_subtraction_matrix() -> None:
                         prior_claimable_status="pending",
                         required_capability="analysis",
                     )
+                    expected_delivery_entries = [
+                        ("task-env-child", "assign-env-child", 1, "2026-11-24T12:05:00.000000Z"),
+                        ("task-env-wave-child-1", "assign-env-wc-1", 1, "2026-11-24T12:05:00.000000Z"),
+                        ("task-env-wave-child-2", "assign-env-wc-2", 1, "2026-11-24T12:05:00.000000Z"),
+                        (
+                            expected_delivery.task_id,
+                            expected_delivery.assignment_id,
+                            expected_delivery.fencing_epoch,
+                            expected_delivery.delivery_expires_at,
+                        ),
+                    ]
+                    expected_delivery_scores = sorted(
+                        [
+                            [
+                                delivery_expiry_member(task_id, assignment_id, epoch),
+                                timestamp_to_epoch_microseconds(expires_at),
+                            ]
+                            for task_id, assignment_id, epoch, expires_at in expected_delivery_entries
+                        ],
+                        key=lambda item: (item[1], item[0]),
+                    )
                     assert _replay_admin_command(
                         cname, cluster.admin_secret, "GET", "task.claimable_sequence_v1:general"
-                    ) == "3"
+                    ) == "5"
                     assert _replay_admin_command(
                         cname, cluster.admin_secret, "ZRANGE", "task.claimable_v1:general",
                         "0", "-1", "WITHSCORES",
-                    ) == [["task-env-claimable", 1]]
+                    ) == [
+                        ["task-env-q-general", 1],
+                        ["task-env-auth-general", 2],
+                        ["task-env-claimable", 3],
+                    ]
                     assert _replay_admin_command(
                         cname,
                         cluster.admin_secret,
@@ -1516,7 +1562,10 @@ def test_production_envelope_subtraction_matrix() -> None:
                         "0",
                         "-1",
                         "WITHSCORES",
-                    ) == [[expected_pending.task_id, 0]]
+                    ) == [
+                        [expected_pending.task_id, 0],
+                        ["task-env-regparent", 0],
+                    ]
                     assert _replay_admin_command(
                         cname,
                         cluster.admin_secret,
@@ -1535,18 +1584,7 @@ def test_production_envelope_subtraction_matrix() -> None:
                         "0",
                         "-1",
                         "WITHSCORES",
-                    ) == [
-                        [
-                            delivery_expiry_member(
-                                expected_delivery.task_id,
-                                expected_delivery.assignment_id,
-                                expected_delivery.fencing_epoch,
-                            ),
-                            timestamp_to_epoch_microseconds(
-                                expected_delivery.delivery_expires_at
-                            ),
-                        ]
-                    ]
+                    ) == expected_delivery_scores
                 else:
                     assert denial_at != -1 and denial_at < ready_at, (
                         f"{case_name}: expected pre-readiness NOPERM/CRITICAL denial:\n{log_text}"

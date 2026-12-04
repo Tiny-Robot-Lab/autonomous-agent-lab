@@ -74,6 +74,10 @@ ORCHESTRATOR_CLAIMABLE_SELECTORS = {
     "(+zrange ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
     "(+zscore ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
 }
+ORCHESTRATOR_DISPATCH_SELECTORS = {
+    "(+type ~agent.tasks.general ~agent.tasks.research ~agent.tasks.analysis)",
+    "(+eval ~agent.tasks.general ~agent.tasks.research ~agent.tasks.analysis)",
+}
 ORCHESTRATOR_REACHABILITY_SELECTORS = {
     "(+zadd ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
     "(+zrem ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
@@ -210,11 +214,26 @@ def test_runtime_acl_selectors_and_orchestrator_policy_match_audit() -> None:
     assert ORCHESTRATOR_COMMANDS <= set(orchestrator.split())
     assert ORCHESTRATOR_TASK_PATTERNS <= set(orchestrator.split())
     assert all(selector in orchestrator for selector in ORCHESTRATOR_CLAIMABLE_SELECTORS)
+    assert all(selector in orchestrator for selector in ORCHESTRATOR_DISPATCH_SELECTORS)
     assert all(selector in orchestrator for selector in ORCHESTRATOR_REACHABILITY_SELECTORS)
+    orchestrator_base = orchestrator.split(" (", maxsplit=1)[0]
+    assert all(
+        queue not in orchestrator_base
+        for queue in (
+            "~agent.hints.general",
+            "~agent.hints.research",
+            "~agent.hints.analysis",
+            "~agent.tasks.general",
+            "~agent.tasks.research",
+            "~agent.tasks.analysis",
+        )
+    )
+    assert "(+eval +type +rpush +exists ~task.registration:*" in orchestrator
     assert "+incr" not in orchestrator and "+decr" not in orchestrator
     default = users["default"]
     assert "%W~task.claimable_sequence_v1:*" in default
     assert "%W~task.claimable_v1:*" in default
+    assert "(+zrem %W~task.claimable_v1:*" in default
     for family in (
         "task.pending_dispatch_v1:*",
         "task.pending_dispatch_record_v1:*",

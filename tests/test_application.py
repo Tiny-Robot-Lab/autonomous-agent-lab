@@ -136,6 +136,12 @@ class FakeTaskQueue(AuthoritativeTaskStore):
     async def update_status(self, task_id: str, status: str) -> None:
         self.statuses[task_id.strip()] = status.strip()
 
+    async def mark_root_dispatch_failed(self, task_id: str) -> None:
+        clean_id = task_id.strip()
+        if self.statuses.get(clean_id) not in {"pending_dispatch", "dispatch_failed"}:
+            raise RuntimeError("Root dispatch failure requires pending_dispatch status")
+        self.statuses[clean_id] = "dispatch_failed"
+
     async def get_status(self, task_id: str, now: str = "") -> str | None:
         return self.statuses.get(task_id.strip())
 

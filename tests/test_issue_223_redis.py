@@ -24,6 +24,7 @@ from agent_contracts import (
     ActiveClaim,
     CompletionCommand,
     RecoveryDecisionCommand,
+    RequiredCapabilityRecord,
     StageArtifact,
     TaskContinuation,
     TaskInput,
@@ -1405,7 +1406,14 @@ async def test_redis_race_pull_claim_vs_child_timeout(
         )
         await gw1._client.set(f"task.status:{child_id}", f'{{"status":"pending","claim_deadline":"{past_iso}"}}')
         await gw1._client.set(f"task.claim_deadline:{child_id}", past_iso)
-        await gw1._client.set(f"task.required_capability:{child_id}", '{"required_capability":"analysis"}')
+        await gw1._client.set(
+            f"task.required_capability:{child_id}",
+            RequiredCapabilityRecord(
+                task_id=child_id,
+                required_capability="analysis",
+                created_at=now_iso,
+            ).to_json(),
+        )
         await gw1._client.set(f"task.fence:{child_id}", "1")
 
         child_claim = ActiveClaim(

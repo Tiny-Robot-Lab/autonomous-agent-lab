@@ -35,6 +35,7 @@ class InMemoryRedis:
 
     def __init__(self) -> None:
         self._sets: dict[str, set[str]] = {}
+        self._zsets: dict[str, dict[str, float]] = {}
         self._hashes: dict[str, dict[str, str]] = {}
         self._lists: dict[str, list[str]] = {}
         self._strings: dict[str, str] = {}
@@ -112,16 +113,35 @@ class InMemoryRedis:
     async def aclose(self) -> None:
         pass
 
-    async def eval(self, script: str, numkeys: int, *keys_and_args: str) -> str:
+    async def eval(
+        self, script: str, numkeys: int, *keys_and_args: str
+    ) -> str | list[str]:
         keys = list(keys_and_args[:numkeys])
         args = list(keys_and_args[numkeys:])
 
         # Register root task
         if len(keys) >= 5 and "task.registration" in keys[0]:
-            marker_key, status_key, lineage_key, input_key, authority_key = keys[:5]
+            (
+                marker_key,
+                status_key,
+                lineage_key,
+                input_key,
+                authority_key,
+                capability_key,
+                intent_index_key,
+                intent_record_key,
+            ) = keys
             marker_json, status_json, lineage_json, input_json, authority_json = args[:5]
             expected_task_id = args[5] if len(args) > 5 else ""
-            all_keys = [marker_key, status_key, lineage_key, input_key, authority_key]
+            capability_json, intent_json = args[6:8]
+            all_keys = [
+                marker_key,
+                status_key,
+                lineage_key,
+                input_key,
+                authority_key,
+                capability_key,
+            ]
             exists_count = sum(1 for k in all_keys if k in self._strings)
             if exists_count == 0:
                 self._strings[marker_key] = marker_json
@@ -129,13 +149,18 @@ class InMemoryRedis:
                 self._strings[lineage_key] = lineage_json
                 self._strings[input_key] = input_json
                 self._strings[authority_key] = authority_json
+                self._strings[capability_key] = capability_json
+                self._strings[intent_record_key] = intent_json
+                self._zsets.setdefault(intent_index_key, {})[expected_task_id] = 0
                 return "OK"
-            if exists_count == 5:
+            if exists_count == len(all_keys):
                 if (
                     self._strings[marker_key] == marker_json
                     and self._strings[lineage_key] == lineage_json
                     and self._strings[input_key] == input_json
                     and self._strings[authority_key] == authority_json
+                    and self._strings[capability_key] == capability_json
+                    and self._strings.get(intent_record_key) == intent_json
                 ):
                     try:
                         cur_status_data = json.loads(self._strings[status_key])
@@ -149,6 +174,55 @@ class InMemoryRedis:
                         return "CONFLICT"
                 return "CONFLICT"
             return "PARTIAL_CONFLICT"
+
+        if len(keys) == 13 and keys[2].startswith("task.pending_dispatch_record_v1:"):
+            status_key, capability_key, intent_record_key = keys[:3]
+            task_id, requested_capability = args[:2]
+            intent_by_capability = dict(zip(("general", "research", "analysis"), args[2:5]))
+            expected_intent = intent_by_capability[requested_capability]
+            status = json.loads(self._strings[status_key])["status"]
+            authoritative_capability = json.loads(self._strings[capability_key])[
+                "required_capability"
+            ]
+            if authoritative_capability != requested_capability:
+                return ["CAPABILITY_MISMATCH"]
+            intent_index_key = keys[9 + ("general", "research", "analysis").index(requested_capability)]
+            claimable_index_key = keys[3 + ("general", "research", "analysis").index(requested_capability)]
+            if status == "pending_dispatch":
+                if (
+                    self._strings.get(intent_record_key) != expected_intent
+                    or self._zsets.get(intent_index_key, {}).get(task_id) != 0
+                ):
+                    return ["CORRUPT_INTENT_INDEX_STATE"]
+                sequence_key = keys[6 + ("general", "research", "analysis").index(requested_capability)]
+                sequence = int(self._strings.get(sequence_key, "0")) + 1
+                self._strings[sequence_key] = str(sequence)
+                self._zsets.setdefault(claimable_index_key, {})[task_id] = float(sequence)
+                self._strings[status_key] = args[-2]
+                self._zsets[intent_index_key].pop(task_id, None)
+                self._lists.setdefault(keys[12], []).append(args[-1])
+                return ["DISPATCHED", str(sequence)]
+            if status == "pending":
+                if (
+                    self._zsets.get(intent_index_key, {}).get(task_id) is not None
+                    or self._zsets.get(claimable_index_key, {}).get(task_id) is None
+                ):
+                    return ["CORRUPT_CLAIMABLE_MEMBERSHIP"]
+                self._lists.setdefault(keys[12], []).append(args[-1])
+                return ["REPLAYED"]
+            return ["INVALID_STATUS"]
+
+        if len(keys) == 9 and keys[2].startswith("task.pending_dispatch_record_v1:"):
+            status_key = keys[0]
+            status = json.loads(self._strings[status_key])["status"]
+            if status == "pending_dispatch":
+                self._strings[status_key] = args[1]
+                for key in (*keys[3:6], *keys[6:9]):
+                    self._zsets.get(key, {}).pop(args[0], None)
+                return ["FAILED"]
+            if status == "dispatch_failed":
+                return ["REPLAYED"]
+            return ["INVALID_STATUS"]
 
         # Task input
         if keys and "task.input" in keys[0]:

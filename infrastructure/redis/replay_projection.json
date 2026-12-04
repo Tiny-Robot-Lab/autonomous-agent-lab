@@ -5,7 +5,7 @@
     "entrypoint_canonical": true,
     "template": true
   },
-  "default_rule": "user default off resetpass resetkeys resetchannels -@all +select (+set %W~task.registration:* %W~task.status:* %W~task.lineage:* %W~task.input:* %W~task.authority:* %W~task.authority_grant:* %W~task.required_capability:* %W~task.artifact:* %W~task.continuation:* %W~task.continuation_latest:* %W~task.claim:* %W~task.claim_deadline:* %W~task.claim_expiry:* %W~task.fence:* %W~task.delegation_proposal:* %W~task.delegation_wave_proposal:* %W~task.delegation_wave:* %W~task.delegation_wave_resolution:* %W~task.delegation_wave_cancellation:* %W~task.delegation_wave_cancellation_ref:* %W~task.assignment_yield:* %W~task.completion:* %W~task.outcome:* %W~task.result:* %W~task.assignment_completion:* %W~task.child_completion:* %W~task.recovery_decision:* %W~task.claimable_sequence_v1:* %W~task.pending_dispatch_record_v1:* %W~task.delivery_expiry_record_v1:*) (+zadd %W~task.claimable_v1:* %W~task.pending_dispatch_v1:* %W~task.delivery_expiry_v1:*) (+del %W~task.claim:*) (+sadd %W~task.children:* %W~task.artifacts:* %W~task.consumed_waves:* %W~task.consumed_grants:* %W~task.delegation_decisions:* %W~task.recovery_decisions:*) (+rpush %W~agent.hints.general %W~agent.hints.research %W~agent.hints.analysis %W~agent.tasks.general %W~agent.tasks.research %W~agent.tasks.analysis) (+xadd %W~agent.events) (+zrem %W~task.pending_dispatch_v1:* %W~task.delivery_expiry_v1:*)",
+  "default_rule": "user default off resetpass resetkeys resetchannels -@all +select (+set %W~task.registration:* %W~task.status:* %W~task.lineage:* %W~task.input:* %W~task.authority:* %W~task.authority_grant:* %W~task.required_capability:* %W~task.artifact:* %W~task.continuation:* %W~task.continuation_latest:* %W~task.claim:* %W~task.claim_deadline:* %W~task.claim_expiry:* %W~task.fence:* %W~task.delegation_proposal:* %W~task.delegation_wave_proposal:* %W~task.delegation_wave:* %W~task.delegation_wave_resolution:* %W~task.delegation_wave_cancellation:* %W~task.delegation_wave_cancellation_ref:* %W~task.assignment_yield:* %W~task.completion:* %W~task.outcome:* %W~task.result:* %W~task.assignment_completion:* %W~task.child_completion:* %W~task.recovery_decision:* %W~task.claimable_sequence_v1:* %W~task.pending_dispatch_record_v1:* %W~task.delivery_expiry_record_v1:*) (+zadd %W~task.claimable_v1:* %W~task.pending_dispatch_v1:* %W~task.delivery_expiry_v1:*) (+del %W~task.claim:*) (+sadd %W~task.children:* %W~task.artifacts:* %W~task.consumed_waves:* %W~task.consumed_grants:* %W~task.delegation_decisions:* %W~task.recovery_decisions:*) (+rpush %W~agent.hints.general %W~agent.hints.research %W~agent.hints.analysis %W~agent.tasks.general %W~agent.tasks.research %W~agent.tasks.analysis) (+xadd %W~agent.events) (+zrem %W~task.claimable_v1:* %W~task.pending_dispatch_v1:* %W~task.delivery_expiry_v1:*)",
   "excluded_pairs": [
     {
       "pair": [
@@ -1263,7 +1263,7 @@
     },
     "CLAIM_TASK_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 1,
+      "conditional_sites": 2,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -1272,6 +1272,21 @@
         ],
         "10": [
           "task.delegation_wave_resolution:*"
+        ],
+        "11": [
+          "task.claimable_v1:*"
+        ],
+        "12": [
+          "task.claimable_v1:*"
+        ],
+        "13": [
+          "task.claimable_v1:*"
+        ],
+        "14": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "15": [
+          "task.delivery_expiry_record_v1:*"
         ],
         "2": [
           "task.claim:*"
@@ -1300,6 +1315,33 @@
       },
       "invoked_in_outer_transaction": false,
       "mutations": [
+        {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_index_key",
+          "keys_index": 14
+        },
+        {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.delivery_expiry_record_v1:*"
+          ],
+          "key": "delivery_expiry_record_key",
+          "keys_index": 15
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_index_key",
+          "keys_index": 14
+        },
         {
           "command": "SET",
           "conditional": false,
@@ -1335,10 +1377,37 @@
           ],
           "key": "grant_key",
           "keys_index": 8
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 11
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 12
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 13
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 4
+      "worst_case_mutations": 9
     },
     "CLEAR_DELIVERY_EXPIRY_LUA": {
       "classification": "single-effect",
@@ -2928,7 +2997,7 @@
     },
     "REGISTER_ROOT_TASK_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 6,
+      "conditional_sites": 9,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -2949,6 +3018,12 @@
         ],
         "6": [
           "task.required_capability:*"
+        ],
+        "7": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "8": [
+          "task.pending_dispatch_record_v1:*"
         ]
       },
       "invoked_in_outer_transaction": false,
@@ -3006,10 +3081,37 @@
           ],
           "key": "capability_key",
           "keys_index": 6
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "intent_index_key",
+          "keys_index": 7
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.pending_dispatch_record_v1:*"
+          ],
+          "key": "intent_record_key",
+          "keys_index": 8
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "intent_index_key",
+          "keys_index": 7
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 6
+      "worst_case_mutations": 9
     },
     "REMOVE_CLAIMABLE_WORK_MEMBERSHIP_LUA": {
       "classification": "single-effect",
@@ -3181,6 +3283,311 @@
       ],
       "path_sensitive": true,
       "worst_case_mutations": 3
+    },
+    "ROOT_DISPATCH_FAILED_LUA": {
+      "classification": "multi-effect",
+      "conditional_sites": 1,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.status:*"
+        ],
+        "2": [
+          "task.required_capability:*"
+        ],
+        "3": [
+          "task.pending_dispatch_record_v1:*"
+        ],
+        "4": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "5": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "6": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "7": [
+          "task.claimable_v1:*"
+        ],
+        "8": [
+          "task.claimable_v1:*"
+        ],
+        "9": [
+          "task.claimable_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.status:*"
+          ],
+          "key": "status_key",
+          "keys_index": 1
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "intent_general_key",
+          "keys_index": 4
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "intent_research_key",
+          "keys_index": 5
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "intent_analysis_key",
+          "keys_index": 6
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 7
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 8
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 9
+        }
+      ],
+      "path_sensitive": true,
+      "worst_case_mutations": 7
+    },
+    "ROOT_DISPATCH_LUA": {
+      "classification": "multi-effect",
+      "conditional_sites": 15,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.status:*"
+        ],
+        "10": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "11": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "12": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "13": [
+          "agent.hints.analysis",
+          "agent.hints.general",
+          "agent.hints.research",
+          "agent.tasks.analysis",
+          "agent.tasks.general",
+          "agent.tasks.research"
+        ],
+        "2": [
+          "task.required_capability:*"
+        ],
+        "3": [
+          "task.pending_dispatch_record_v1:*"
+        ],
+        "4": [
+          "task.claimable_v1:*"
+        ],
+        "5": [
+          "task.claimable_v1:*"
+        ],
+        "6": [
+          "task.claimable_v1:*"
+        ],
+        "7": [
+          "task.claimable_sequence_v1:*"
+        ],
+        "8": [
+          "task.claimable_sequence_v1:*"
+        ],
+        "9": [
+          "task.claimable_sequence_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_general_key",
+          "keys_index": 7
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 4
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_research_key",
+          "keys_index": 8
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 5
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_analysis_key",
+          "keys_index": 9
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 6
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.status:*"
+          ],
+          "key": "status_key",
+          "keys_index": 1
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 4
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 5
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 6
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "intent_general_key",
+          "keys_index": 10
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "intent_research_key",
+          "keys_index": 11
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "intent_analysis_key",
+          "keys_index": 12
+        },
+        {
+          "command": "RPUSH",
+          "conditional": true,
+          "families": [
+            "agent.hints.analysis",
+            "agent.hints.general",
+            "agent.hints.research",
+            "agent.tasks.analysis",
+            "agent.tasks.general",
+            "agent.tasks.research"
+          ],
+          "key": "delivery_key",
+          "keys_index": 13
+        },
+        {
+          "command": "RPUSH",
+          "conditional": true,
+          "families": [
+            "agent.hints.analysis",
+            "agent.hints.general",
+            "agent.hints.research",
+            "agent.tasks.analysis",
+            "agent.tasks.general",
+            "agent.tasks.research"
+          ],
+          "key": "delivery_key",
+          "keys_index": 13
+        }
+      ],
+      "path_sensitive": true,
+      "worst_case_mutations": 5
     },
     "SAVE_AUTHORITY_GRANT_LUA": {
       "classification": "single-effect",
@@ -3522,15 +3929,7 @@
   },
   "notes": "Semantic proof is re-derived from production code on every run; artifact equality only detects drift. worst_case_mutations is the path-sensitive maximum: sequential statements accumulate, each if contributes its largest reachable branch (implicit zero branch without else), and early return terminates its path. mutations is the pair union over every reachable site, so a script can remain single-effect per path while justifying several command/family pairs.",
   "ordinary_dynamic_sites": [],
-  "pipeline_writes": [
-    "RPUSH:agent.hints.analysis",
-    "RPUSH:agent.hints.general",
-    "RPUSH:agent.hints.research",
-    "RPUSH:agent.tasks.analysis",
-    "RPUSH:agent.tasks.general",
-    "RPUSH:agent.tasks.research",
-    "SET:task.status:*"
-  ],
+  "pipeline_writes": [],
   "qualifying_pairs": [
     "DEL:task.claim:*",
     "RPUSH:agent.hints.analysis",
@@ -3579,6 +3978,7 @@
     "ZADD:task.claimable_v1:*",
     "ZADD:task.delivery_expiry_v1:*",
     "ZADD:task.pending_dispatch_v1:*",
+    "ZREM:task.claimable_v1:*",
     "ZREM:task.delivery_expiry_v1:*",
     "ZREM:task.pending_dispatch_v1:*"
   ],
@@ -3645,13 +4045,12 @@
         "task.pending_dispatch_v1:*"
       ],
       "ZREM": [
+        "task.claimable_v1:*",
         "task.delivery_expiry_v1:*",
         "task.pending_dispatch_v1:*"
       ]
     }
   },
   "select_justification": "server-generated SELECT during AOF replay of qualifying transactional and multi-effect Lua writes",
-  "transactional_pipelines": [
-    "dispatch"
-  ]
+  "transactional_pipelines": []
 }

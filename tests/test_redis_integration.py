@@ -59,6 +59,15 @@ from orchestrator.domain.task import (
     TaskLineage,
 )
 from orchestrator.infrastructure.redis_adapter import CLAIM_TASK_LUA, RedisGateway
+from orchestrator.infrastructure.redis_keys import (
+    claimable_work_index_key,
+    claimable_work_sequence_key,
+    delivery_expiry_index_key,
+    delivery_expiry_member,
+    delivery_expiry_record_key,
+    pending_dispatch_index_key,
+    pending_dispatch_record_key,
+)
 from orchestrator.presentation.api import create_app
 from research_agent.domain.evidence import AuthorityTier, EvaluatedEvidence, SourceType
 from worker.infrastructure.redis_bus import RedisBus as WorkerRedisBus
@@ -117,7 +126,9 @@ async def test_redis_task_dispatch_and_consumption_round_trip(clean_redis: str) 
         task = TaskRequested.create("Perform integration analysis on real Redis wire protocol")
         task_id = task.task_id
 
-        # 1. Dispatch through RedisGateway (sets task.status:{task_id} and rpush to queue)
+        await gateway.register_root_task(task, required_capability="general")
+
+        # 1. Dispatch through RedisGateway and commit pending membership.
         await gateway.dispatch(task, target=queue_name, capability="general")
 
         # 2. Verify persisted pending status directly in Redis
@@ -662,6 +673,18 @@ async def test_redis_root_registration_and_atomic_dispatch_lifecycle(
 
         status = await gateway.get_status(root_task.task_id)
         assert status == "pending_dispatch"
+        required_capability = await gateway.get_required_capability(root_task.task_id)
+        assert required_capability is not None
+        assert required_capability.required_capability == "general"
+        intent_record_key = pending_dispatch_record_key(root_task.task_id)
+        intent_index_key = pending_dispatch_index_key("general")
+        intent_record = await gateway._client.get(intent_record_key)
+        assert json.loads(intent_record)["required_capability"] == "general"
+        assert await gateway._client.zscore(intent_index_key, root_task.task_id) == 0
+        for capability in ("general", "research", "analysis"):
+            assert await gateway._client.zscore(
+                claimable_work_index_key(capability), root_task.task_id
+            ) is None
 
         lineage = await gateway.get_lineage(root_task.task_id)
         assert lineage is not None
@@ -695,10 +718,22 @@ async def test_redis_root_registration_and_atomic_dispatch_lifecycle(
 
         dispatched_status = await gateway.get_status(root_task.task_id)
         assert dispatched_status == "pending"
+        candidates = await gateway.read_candidates("general")
+        assert len(candidates) == 1
+        assert candidates[0].task_id == root_task.task_id
+        assert await gateway._client.get(claimable_work_sequence_key("general")) == "1"
+        assert await gateway._client.zscore(intent_index_key, root_task.task_id) is None
+        assert await gateway._client.get(intent_record_key) == intent_record
+
+        # Existing dispatch retry semantics may duplicate the non-authoritative
+        # queue item, but must not allocate or move claimable membership.
+        await gateway.dispatch(root_task, dispatch_target, capability="general")
+        assert await gateway._client.get(claimable_work_sequence_key("general")) == "1"
+        assert await gateway.read_candidates("general") == candidates
 
         # Verify queue content in Redis
         queued_items = await gateway._client.lrange(dispatch_target, 0, -1)
-        assert len(queued_items) == 1
+        assert len(queued_items) == 2
         enqueued_payload = json.loads(queued_items[0])
         assert enqueued_payload["task_id"] == root_task.task_id
         assert enqueued_payload["root_task_id"] == root_task.task_id
@@ -709,6 +744,54 @@ async def test_redis_root_registration_and_atomic_dispatch_lifecycle(
         await gateway.update_status(root_task.task_id, "completed")
         completed_status = await gateway.get_status(root_task.task_id)
         assert completed_status == "completed"
+    finally:
+        await gateway.aclose()
+
+
+async def test_root_dispatch_failure_retires_only_active_reachability(
+    clean_redis: str,
+) -> None:
+    gateway = make_test_gateway(clean_redis)
+    try:
+        failed_root = TaskRequested.create("Root task whose dispatch fails")
+        await gateway.register_root_task(
+            failed_root,
+            required_capability="research",
+        )
+        intent_record_key = pending_dispatch_record_key(failed_root.task_id)
+        retained_intent = await gateway._client.get(intent_record_key)
+        assert retained_intent is not None
+
+        await gateway.mark_root_dispatch_failed(failed_root.task_id)
+        assert await gateway.get_status(failed_root.task_id) == "dispatch_failed"
+        assert await gateway.mark_root_dispatch_failed(failed_root.task_id) is None
+        assert await gateway._client.get(intent_record_key) == retained_intent
+        assert await gateway._client.zscore(
+            pending_dispatch_index_key("research"), failed_root.task_id
+        ) is None
+        for capability in ("general", "research", "analysis"):
+            assert await gateway._client.zscore(
+                claimable_work_index_key(capability), failed_root.task_id
+            ) is None
+            assert await gateway._client.llen(f"agent.tasks.{capability}") == 0
+        assert await gateway._client.zcard(
+            delivery_expiry_index_key("research")
+        ) == 0
+
+        dispatched_root = TaskRequested.create("Root task already dispatched")
+        await gateway.register_root_task(
+            dispatched_root,
+            required_capability="analysis",
+        )
+        await gateway.dispatch(
+            dispatched_root,
+            "agent.tasks.analysis",
+            capability="analysis",
+        )
+        with pytest.raises(RuntimeError, match="transition rejected"):
+            await gateway.mark_root_dispatch_failed(dispatched_root.task_id)
+        assert await gateway.get_status(dispatched_root.task_id) == "pending"
+        assert len(await gateway.read_candidates("analysis")) == 1
     finally:
         await gateway.aclose()
 
@@ -1071,7 +1154,9 @@ async def test_redis_root_registration_marker_concurrency_and_partial_init(clean
         assert persisted_input is not None
         assert persisted_input.prompt in (task_a.prompt, task_b.prompt)
 
-        # 4. Status advancement: status advances to 'running', replay must NOT reset it
+        # 4. Dispatch retires pending intent; later status advancement and
+        # registration replay must not recreate it or reset status.
+        await gateway.dispatch(clean_task, "agent.tasks.general", capability="general")
         await gateway.update_status(clean_task.task_id, "running")
         assert await gateway.get_status(clean_task.task_id) == "running"
 
@@ -1329,8 +1414,13 @@ async def test_redis_atomic_claim_acknowledgement_and_fencing_lifecycle(clean_re
         root = TaskRequested.create("Real Redis claim lifecycle task")
         object.__setattr__(root, "task_id", t_id)
         object.__setattr__(root, "root_task_id", t_id)
-        await gateway.register_root_task(root, initial_status="pending_dispatch", required_capability="research")
-        await gateway.update_status(t_id, "pending")
+        await gateway.register_root_task(
+            root, initial_status="pending", required_capability="research"
+        )
+        for capability in ("general", "research", "analysis"):
+            await gateway.add_membership(capability, t_id)
+        for capability in ("general", "research", "analysis"):
+            await gateway.add_membership(capability, t_id)
 
         grant = DelegationGrant(
             grant_id=f"grant_{uuid.uuid4().hex[:8]}",
@@ -1373,6 +1463,28 @@ async def test_redis_atomic_claim_acknowledgement_and_fencing_lifecycle(clean_re
         assert await gateway.get_status(t_id) == "working"
         assert await gateway.get_fencing_epoch(t_id) == 1
         assert await gateway.get_authority_grant(t_id, grant.grant_id) == grant
+        for capability in ("general", "research", "analysis"):
+            assert await gateway._client.zscore(
+                claimable_work_index_key(capability), t_id
+            ) is None
+            assert await gateway._client.get(
+                claimable_work_sequence_key(capability)
+            ) == "1"
+        delivery_member = delivery_expiry_member(t_id, "assign-001", 1)
+        delivery_record_key = delivery_expiry_record_key(t_id, "assign-001", 1)
+        delivery_index_key = delivery_expiry_index_key("research")
+        assert await gateway._client.zscore(delivery_index_key, delivery_member) is not None
+        delivery_record = json.loads(await gateway._client.get(delivery_record_key))
+        assert delivery_record == {
+            "version": 1,
+            "task_id": t_id,
+            "assignment_id": "assign-001",
+            "fencing_epoch": 1,
+            "delivery_expires_at": normalize_canonical_utc_timestamp(future_expire),
+            "prior_claimable_status": "pending",
+            "required_capability": "research",
+            "continuation_version": None,
+        }
 
         # 2. Idempotent claim replay
         active_replay, is_replay_flag = await gateway.atomic_claim_task(
@@ -1384,6 +1496,8 @@ async def test_redis_atomic_claim_acknowledgement_and_fencing_lifecycle(clean_re
         assert is_replay_flag is True
         assert active_replay.fencing_epoch == 1
         assert active_replay.assignment_id == "assign-001"
+        assert await gateway._client.zscore(delivery_index_key, delivery_member) is not None
+        assert await gateway._client.get(claimable_work_sequence_key("research")) == "1"
 
         # 3. Conflicting claim by another principal fails while active
         other_claim = ActiveClaim(
@@ -1458,6 +1572,11 @@ async def test_redis_atomic_claim_acknowledgement_and_fencing_lifecycle(clean_re
         acked = await gateway.acknowledge_claim(t_id, "assign-003", "principal-research-2", ack_time)
         assert acked.state == "acknowledged"
         assert acked.acknowledged_at == normalize_canonical_utc_timestamp(ack_time)
+        # Increment 2 deliberately leaves acknowledgement clearing to a later increment.
+        current_delivery_member = delivery_expiry_member(t_id, "assign-003", 2)
+        assert await gateway._client.zscore(
+            delivery_expiry_index_key("research"), current_delivery_member
+        ) is not None
 
         # 7. Acknowledge replay is idempotent
         acked_replay = await gateway.acknowledge_claim(t_id, "assign-003", "principal-research-2", ack_time)
@@ -1484,8 +1603,9 @@ async def test_redis_concurrent_claim_attempts_atomicity(redis_url: str) -> None
         # Setup root task in pending status
         root = TaskRequested.create("Concurrent claim target")
         t_id = root.task_id
-        await gateway.register_root_task(root, required_capability="research")
-        await gateway.update_status(t_id, "pending")
+        await gateway.register_root_task(
+            root, initial_status="pending", required_capability="research"
+        )
 
         # 5 competing claims from different principals
         competing_claims = [
@@ -1528,6 +1648,10 @@ async def test_redis_concurrent_claim_attempts_atomicity(redis_url: str) -> None
         assert winner_claim.fencing_epoch == 1
         assert await gateway.get_fencing_epoch(t_id) == 1
         assert await gateway.get_status(t_id) == "working"
+        for capability in ("general", "research", "analysis"):
+            assert await gateway._client.zscore(
+                claimable_work_index_key(capability), t_id
+            ) is None
 
         for f in failures:
             assert isinstance(f, TaskAlreadyClaimedError)
@@ -1711,7 +1835,7 @@ async def test_redis_hint_payload_secrecy(clean_redis: str) -> None:
     try:
         secret_prompt = "TOP_SECRET_PROMPT_DO_NOT_LEAK_IN_HINT_QUEUE"
         root = TaskRequested.create(secret_prompt)
-        await gateway.register_root_task(root)
+        await gateway.register_root_task(root, required_capability="research")
 
         legacy_target = "agent.tasks.research"
         authoritative_hint_queue = "agent.hints.research"
@@ -2421,6 +2545,9 @@ async def test_redis_authenticated_claim_hint_routing_and_legacy_isolation(clean
         task_1 = TaskRequested.create("Hint routing task 1")
         object.__setattr__(task_1, "task_id", t_id_1)
         object.__setattr__(task_1, "root_task_id", t_id_1)
+        await gateway_claim.register_root_task(
+            task_1, required_capability="research"
+        )
 
         # 1. Explicit research capability plus a custom target routes to agent.hints.research
         await gateway_claim.dispatch(task_1, target="agent.tasks.research", capability="research")
@@ -2439,6 +2566,9 @@ async def test_redis_authenticated_claim_hint_routing_and_legacy_isolation(clean
         task_2 = TaskRequested.create("Hint routing task 2")
         object.__setattr__(task_2, "task_id", t_id_2)
         object.__setattr__(task_2, "root_task_id", t_id_2)
+        await gateway_claim.register_root_task(
+            task_2, required_capability="general"
+        )
         await gateway_claim.dispatch(task_2, target="agent.tasks.general", capability="general")
         hints_general = await client.lrange("agent.hints.general", 0, -1)
         assert len(hints_general) == 1
@@ -2474,6 +2604,9 @@ async def test_redis_authenticated_claim_hint_routing_and_legacy_isolation(clean
         task_5 = TaskRequested.create("Legacy push task")
         object.__setattr__(task_5, "task_id", t_id_5)
         object.__setattr__(task_5, "root_task_id", t_id_5)
+        await gateway_legacy.register_root_task(
+            task_5, required_capability="general"
+        )
         await gateway_legacy.dispatch(task_5, target="agent.tasks.general", capability="general")
         legacy_items = await client.lrange("agent.tasks.general", 0, -1)
         assert len(legacy_items) == 1

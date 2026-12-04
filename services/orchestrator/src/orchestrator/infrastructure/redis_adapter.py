@@ -865,6 +865,8 @@ local lineage_key = KEYS[3]
 local input_key = KEYS[4]
 local authority_key = KEYS[5]
 local capability_key = KEYS[6]
+local intent_index_key = KEYS[7]
+local intent_record_key = KEYS[8]
 
 local marker_payload = ARGV[1]
 local initial_status_json = ARGV[2]
@@ -873,6 +875,25 @@ local input_json = ARGV[4]
 local authority_json = ARGV[5]
 local expected_task_id = ARGV[6]
 local capability_json = ARGV[7]
+local intent_payload = ARGV[8]
+
+local record_keys = {
+    marker_key, status_key, lineage_key, input_key, authority_key, capability_key
+}
+for _, key in ipairs(record_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'string' then
+        return 'CORRUPT_RECORD_TYPE'
+    end
+end
+local intent_index_type = redis.call('TYPE', intent_index_key)['ok']
+local intent_record_type = redis.call('TYPE', intent_record_key)['ok']
+if intent_index_type ~= 'none' and intent_index_type ~= 'zset' then
+    return 'CORRUPT_INTENT_INDEX_TYPE'
+end
+if intent_record_type ~= 'none' and intent_record_type ~= 'string' then
+    return 'CORRUPT_INTENT_RECORD_TYPE'
+end
 
 local exists_marker = redis.call('EXISTS', marker_key)
 local exists_status = redis.call('EXISTS', status_key)
@@ -880,14 +901,41 @@ local exists_lineage = redis.call('EXISTS', lineage_key)
 local exists_input = redis.call('EXISTS', input_key)
 local exists_authority = redis.call('EXISTS', authority_key)
 local exists_capability = redis.call('EXISTS', capability_key)
+local intent_score = redis.call('ZSCORE', intent_index_key, expected_task_id)
+local existing_intent = redis.call('GET', intent_record_key)
+
+if intent_score and not existing_intent then
+    return 'CORRUPT_INTENT_INDEX_RECORD_MISMATCH'
+end
+if existing_intent and existing_intent ~= intent_payload then
+    return 'CONFLICT'
+end
 
 if exists_marker == 0 and exists_status == 0 and exists_lineage == 0 and exists_input == 0 and exists_authority == 0 and exists_capability == 0 then
+    if intent_score or existing_intent then
+        return 'CONFLICT'
+    end
     redis.call('SET', marker_key, marker_payload)
     redis.call('SET', status_key, initial_status_json)
     redis.call('SET', lineage_key, lineage_json)
     redis.call('SET', input_key, input_json)
     redis.call('SET', authority_key, authority_json)
     redis.call('SET', capability_key, capability_json)
+    local status_ok, initial_status = pcall(cjson.decode, initial_status_json)
+    if status_ok and type(initial_status) == 'table' and initial_status['status'] == 'pending_dispatch' then
+        local added = redis.pcall('ZADD', intent_index_key, 'NX', '0', expected_task_id)
+        if type(added) == 'table' and added.err then
+            return 'INTENT_WRITE_FAILED'
+        end
+        if added ~= 1 then
+            return 'CORRUPT_INTENT_INDEX_STATE'
+        end
+        local set_result = redis.pcall('SET', intent_record_key, intent_payload)
+        if type(set_result) == 'table' and set_result.err then
+            redis.pcall('ZREM', intent_index_key, expected_task_id)
+            return 'INTENT_WRITE_FAILED'
+        end
+    end
     return 'OK'
 end
 
@@ -901,6 +949,19 @@ if exists_marker == 1 and exists_status == 1 and exists_lineage == 1 and exists_
         local cur_status = redis.call('GET', status_key)
         local ok, status_tbl = pcall(cjson.decode, cur_status)
         if ok and type(status_tbl) == 'table' and status_tbl['task_id'] == expected_task_id and type(status_tbl['status']) == 'string' then
+            if existing_intent and existing_intent ~= intent_payload then
+                return 'CONFLICT'
+            end
+            if intent_score and (tonumber(intent_score) ~= 0 or existing_intent ~= intent_payload) then
+                return 'CORRUPT_INTENT_INDEX_STATE'
+            end
+            if status_tbl['status'] == 'pending_dispatch' then
+                if not intent_score or existing_intent ~= intent_payload then
+                    return 'CORRUPT_INTENT_INDEX_STATE'
+                end
+            elseif intent_score then
+                return 'CORRUPT_INTENT_INDEX_STATE'
+            end
             return 'IDEMPOTENT'
         end
     end
@@ -908,6 +969,345 @@ if exists_marker == 1 and exists_status == 1 and exists_lineage == 1 and exists_
 end
 
 return 'PARTIAL_CONFLICT'
+"""
+
+ROOT_DISPATCH_LUA = """
+local status_key = KEYS[1]
+local capability_key = KEYS[2]
+local intent_record_key = KEYS[3]
+local claimable_general_key = KEYS[4]
+local claimable_research_key = KEYS[5]
+local claimable_analysis_key = KEYS[6]
+local sequence_general_key = KEYS[7]
+local sequence_research_key = KEYS[8]
+local sequence_analysis_key = KEYS[9]
+local intent_general_key = KEYS[10]
+local intent_research_key = KEYS[11]
+local intent_analysis_key = KEYS[12]
+local delivery_key = KEYS[13]
+
+local task_id = ARGV[1]
+local requested_capability = ARGV[2]
+local intent_general = ARGV[3]
+local intent_research = ARGV[4]
+local intent_analysis = ARGV[5]
+local max_sequence = tonumber(ARGV[6])
+local status_payload = ARGV[7]
+local queue_payload = ARGV[8]
+
+local status_type = redis.call('TYPE', status_key)['ok']
+local capability_type = redis.call('TYPE', capability_key)['ok']
+local intent_record_type = redis.call('TYPE', intent_record_key)['ok']
+if status_type ~= 'string' or capability_type ~= 'string' or intent_record_type ~= 'string' then
+    return {'CORRUPT_REQUIRED_RECORD'}
+end
+
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(claimable_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+
+local status_ok, status_tbl = pcall(cjson.decode, redis.call('GET', status_key))
+if not status_ok or type(status_tbl) ~= 'table' or status_tbl['task_id'] ~= task_id or
+   type(status_tbl['status']) ~= 'string' then
+    return {'CORRUPT_STATUS'}
+end
+local capability_ok, capability_tbl = pcall(cjson.decode, redis.call('GET', capability_key))
+if not capability_ok or type(capability_tbl) ~= 'table' or
+   capability_tbl['version'] ~= 1 or capability_tbl['task_id'] ~= task_id then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+local capability = capability_tbl['required_capability']
+if capability ~= 'general' and capability ~= 'research' and capability ~= 'analysis' then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+if capability ~= requested_capability then
+    return {'CAPABILITY_MISMATCH'}
+end
+
+local claimable_index_key = claimable_general_key
+local sequence_key = sequence_general_key
+local intent_index_key = intent_general_key
+local expected_intent = intent_general
+local other_claimable_keys = {claimable_research_key, claimable_analysis_key}
+if capability == 'research' then
+    claimable_index_key = claimable_research_key
+    sequence_key = sequence_research_key
+    intent_index_key = intent_research_key
+    expected_intent = intent_research
+    other_claimable_keys = {claimable_general_key, claimable_analysis_key}
+elseif capability == 'analysis' then
+    claimable_index_key = claimable_analysis_key
+    sequence_key = sequence_analysis_key
+    intent_index_key = intent_analysis_key
+    expected_intent = intent_analysis
+    other_claimable_keys = {claimable_general_key, claimable_research_key}
+end
+
+local intent_index_type = redis.call('TYPE', intent_index_key)['ok']
+if intent_index_type ~= 'none' and intent_index_type ~= 'zset' then
+    return {'CORRUPT_INTENT_INDEX_TYPE'}
+end
+local intent_score = redis.call('ZSCORE', intent_index_key, task_id)
+local intent_raw = redis.call('GET', intent_record_key)
+if intent_raw ~= expected_intent then
+    return {'CORRUPT_INTENT_RECORD'}
+end
+if status_tbl['status'] == 'pending_dispatch' then
+    if not intent_score or tonumber(intent_score) ~= 0 then
+        return {'CORRUPT_INTENT_INDEX_STATE'}
+    end
+    for _, key in ipairs(claimable_keys) do
+        if redis.call('ZSCORE', key, task_id) then
+            return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+        end
+    end
+    local sequence_type = redis.call('TYPE', sequence_key)['ok']
+    if sequence_type ~= 'none' and sequence_type ~= 'string' then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+    end
+    local sequence_raw = redis.call('GET', sequence_key)
+    local current_sequence = 0
+    if sequence_raw then
+        if not string.match(sequence_raw, '^%d+$') or
+           (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+        current_sequence = tonumber(sequence_raw)
+        if not current_sequence or current_sequence < 0 or current_sequence > max_sequence or
+           math.floor(current_sequence) ~= current_sequence then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+    end
+    if current_sequence >= max_sequence then
+        return {'SEQUENCE_OVERFLOW'}
+    end
+    local delivery_type = redis.call('TYPE', delivery_key)['ok']
+    if delivery_type ~= 'none' and delivery_type ~= 'list' then
+        return {'CORRUPT_DELIVERY_QUEUE_TYPE'}
+    end
+    local next_sequence = string.format('%.0f', current_sequence + 1)
+    local sequence_result
+    local added
+    if capability == 'general' then
+        sequence_result = redis.pcall('SET', sequence_general_key, next_sequence)
+        if type(sequence_result) == 'table' and sequence_result.err then
+            return {'SEQUENCE_WRITE_FAILED'}
+        end
+        added = redis.pcall(
+            'ZADD', claimable_general_key, 'NX', next_sequence, task_id
+        )
+    elseif capability == 'research' then
+        sequence_result = redis.pcall('SET', sequence_research_key, next_sequence)
+        if type(sequence_result) == 'table' and sequence_result.err then
+            return {'SEQUENCE_WRITE_FAILED'}
+        end
+        added = redis.pcall(
+            'ZADD', claimable_research_key, 'NX', next_sequence, task_id
+        )
+    else
+        sequence_result = redis.pcall('SET', sequence_analysis_key, next_sequence)
+        if type(sequence_result) == 'table' and sequence_result.err then
+            return {'SEQUENCE_WRITE_FAILED'}
+        end
+        added = redis.pcall(
+            'ZADD', claimable_analysis_key, 'NX', next_sequence, task_id
+        )
+    end
+    if type(sequence_result) == 'table' and sequence_result.err then
+        return {'SEQUENCE_WRITE_FAILED'}
+    end
+    if type(added) == 'table' and added.err then
+        return {'MEMBERSHIP_WRITE_FAILED'}
+    end
+    if added ~= 1 then
+        return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+    end
+    local status_result = redis.pcall('SET', status_key, status_payload)
+    if type(status_result) == 'table' and status_result.err then
+        if capability == 'general' then
+            redis.pcall('ZREM', claimable_general_key, task_id)
+        elseif capability == 'research' then
+            redis.pcall('ZREM', claimable_research_key, task_id)
+        else
+            redis.pcall('ZREM', claimable_analysis_key, task_id)
+        end
+        return {'STATUS_WRITE_FAILED'}
+    end
+    local removed_intent
+    if capability == 'general' then
+        removed_intent = redis.pcall('ZREM', intent_general_key, task_id)
+    elseif capability == 'research' then
+        removed_intent = redis.pcall('ZREM', intent_research_key, task_id)
+    else
+        removed_intent = redis.pcall('ZREM', intent_analysis_key, task_id)
+    end
+    if type(removed_intent) == 'table' and removed_intent.err then
+        return {'INTENT_CLEAR_FAILED'}
+    end
+    if removed_intent ~= 1 then
+        return {'CORRUPT_INTENT_INDEX_STATE'}
+    end
+    local pushed = redis.pcall('RPUSH', delivery_key, queue_payload)
+    if type(pushed) == 'table' and pushed.err then
+        return {'DELIVERY_WRITE_FAILED'}
+    end
+    return {'DISPATCHED', next_sequence}
+elseif status_tbl['status'] == 'pending' then
+    if intent_score then
+        return {'CORRUPT_INTENT_INDEX_STATE'}
+    end
+    local sequence_type = redis.call('TYPE', sequence_key)['ok']
+    if sequence_type ~= 'none' and sequence_type ~= 'string' then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+    end
+    local membership_score = redis.call('ZSCORE', claimable_index_key, task_id)
+    if not membership_score then
+        return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+    end
+    local numeric_score = tonumber(membership_score)
+    if not numeric_score or numeric_score < 1 or numeric_score > max_sequence or
+       math.floor(numeric_score) ~= numeric_score then
+        return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+    end
+    for _, key in ipairs(other_claimable_keys) do
+        if redis.call('ZSCORE', key, task_id) then
+            return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+        end
+    end
+    local delivery_type = redis.call('TYPE', delivery_key)['ok']
+    if delivery_type ~= 'none' and delivery_type ~= 'list' then
+        return {'CORRUPT_DELIVERY_QUEUE_TYPE'}
+    end
+    local pushed = redis.pcall('RPUSH', delivery_key, queue_payload)
+    if type(pushed) == 'table' and pushed.err then
+        return {'DELIVERY_WRITE_FAILED'}
+    end
+    return {'REPLAYED'}
+end
+return {'INVALID_STATUS'}
+"""
+
+ROOT_DISPATCH_FAILED_LUA = """
+local status_key = KEYS[1]
+local capability_key = KEYS[2]
+local intent_record_key = KEYS[3]
+local intent_general_key = KEYS[4]
+local intent_research_key = KEYS[5]
+local intent_analysis_key = KEYS[6]
+local claimable_general_key = KEYS[7]
+local claimable_research_key = KEYS[8]
+local claimable_analysis_key = KEYS[9]
+
+local task_id = ARGV[1]
+local failed_status = ARGV[2]
+
+if redis.call('TYPE', status_key)['ok'] ~= 'string' or
+   redis.call('TYPE', capability_key)['ok'] ~= 'string' or
+   redis.call('TYPE', intent_record_key)['ok'] ~= 'string' then
+    return {'CORRUPT_REQUIRED_RECORD'}
+end
+local intent_keys = {intent_general_key, intent_research_key, intent_analysis_key}
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(intent_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'zset' then
+        return {'CORRUPT_INTENT_INDEX_TYPE'}
+    end
+end
+for _, key in ipairs(claimable_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+
+local status_ok, status_tbl = pcall(cjson.decode, redis.call('GET', status_key))
+if not status_ok or type(status_tbl) ~= 'table' or status_tbl['task_id'] ~= task_id or
+   type(status_tbl['status']) ~= 'string' then
+    return {'CORRUPT_STATUS'}
+end
+local capability_ok, capability_tbl = pcall(cjson.decode, redis.call('GET', capability_key))
+if not capability_ok or type(capability_tbl) ~= 'table' or
+   capability_tbl['version'] ~= 1 or capability_tbl['task_id'] ~= task_id then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+local capability = capability_tbl['required_capability']
+local intent_index_key = nil
+if capability == 'general' then
+    intent_index_key = intent_general_key
+elseif capability == 'research' then
+    intent_index_key = intent_research_key
+elseif capability == 'analysis' then
+    intent_index_key = intent_analysis_key
+else
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+
+local intent_ok, intent_tbl = pcall(cjson.decode, redis.call('GET', intent_record_key))
+if not intent_ok or type(intent_tbl) ~= 'table' or intent_tbl['version'] ~= 1 or
+   intent_tbl['task_id'] ~= task_id or intent_tbl['required_capability'] ~= capability then
+    return {'CORRUPT_INTENT_RECORD'}
+end
+local active_score = redis.call('ZSCORE', intent_index_key, task_id)
+if active_score and tonumber(active_score) ~= 0 then
+    return {'CORRUPT_INTENT_INDEX_STATE'}
+end
+if status_tbl['status'] == 'pending_dispatch' and not active_score then
+    return {'CORRUPT_INTENT_INDEX_STATE'}
+end
+if status_tbl['status'] ~= 'pending_dispatch' and status_tbl['status'] ~= 'dispatch_failed' then
+    return {'INVALID_STATUS'}
+end
+
+local changed = status_tbl['status'] == 'pending_dispatch'
+if changed then
+    local status_result = redis.pcall('SET', status_key, failed_status)
+    if type(status_result) == 'table' and status_result.err then
+        return {'STATUS_WRITE_FAILED'}
+    end
+end
+local removed_intent_general = redis.pcall('ZREM', intent_general_key, task_id)
+if type(removed_intent_general) == 'table' and removed_intent_general.err then
+    return {'INTENT_CLEAR_FAILED'}
+end
+local removed_intent_research = redis.pcall('ZREM', intent_research_key, task_id)
+if type(removed_intent_research) == 'table' and removed_intent_research.err then
+    return {'INTENT_CLEAR_FAILED'}
+end
+local removed_intent_analysis = redis.pcall('ZREM', intent_analysis_key, task_id)
+if type(removed_intent_analysis) == 'table' and removed_intent_analysis.err then
+    return {'INTENT_CLEAR_FAILED'}
+end
+local removed_claimable_general = redis.pcall(
+    'ZREM', claimable_general_key, task_id
+)
+if type(removed_claimable_general) == 'table' and removed_claimable_general.err then
+    return {'MEMBERSHIP_CLEAR_FAILED'}
+end
+local removed_claimable_research = redis.pcall(
+    'ZREM', claimable_research_key, task_id
+)
+if type(removed_claimable_research) == 'table' and removed_claimable_research.err then
+    return {'MEMBERSHIP_CLEAR_FAILED'}
+end
+local removed_claimable_analysis = redis.pcall(
+    'ZREM', claimable_analysis_key, task_id
+)
+if type(removed_claimable_analysis) == 'table' and removed_claimable_analysis.err then
+    return {'MEMBERSHIP_CLEAR_FAILED'}
+end
+if changed then
+    return {'FAILED'}
+end
+return {'REPLAYED'}
 """
 
 REGISTER_CHILD_TASK_LUA = """
@@ -1169,6 +1569,11 @@ local deadline_key = KEYS[7]
 local grant_key = KEYS[8]
 local continuation_key = KEYS[9]
 local wave_resolution_key = KEYS[10]
+local claimable_general_key = KEYS[11]
+local claimable_research_key = KEYS[12]
+local claimable_analysis_key = KEYS[13]
+local delivery_expiry_index_key = KEYS[14]
+local delivery_expiry_record_key = KEYS[15]
 
 local task_id = ARGV[1]
 local now_iso = ARGV[2]
@@ -1182,6 +1587,10 @@ local requested_capability = ARGV[9]
 local execution_kind = ARGV[10]
 local is_root = ARGV[11]
 local exp_cont_ver = tonumber(ARGV[12])
+local delivery_expiry_payload = ARGV[13]
+local delivery_expiry_member = ARGV[14]
+local delivery_expiry_score = tonumber(ARGV[15])
+local grant_expected = ARGV[16]
 
 -- =============================================================================
 -- PHASE 1: Reads and Validations (Strictly Read-Only, Zero Mutations)
@@ -1209,11 +1618,14 @@ if redis.call('EXISTS', capability_key) == 0 then
 end
 local cur_cap_raw = redis.call('GET', capability_key)
 local ok_cap, cap_tbl = pcall(cjson.decode, cur_cap_raw)
-if not ok_cap or type(cap_tbl) ~= 'table' then
+if not ok_cap or type(cap_tbl) ~= 'table' or cap_tbl['version'] ~= 1 or
+   cap_tbl['task_id'] ~= task_id then
     return {'CORRUPT_REQUIRED_CAPABILITY'}
 end
 local task_required_cap = cap_tbl['required_capability']
-if type(task_required_cap) ~= 'string' or task_required_cap == '' then
+if type(task_required_cap) ~= 'string' or
+   (task_required_cap ~= 'general' and task_required_cap ~= 'research' and
+    task_required_cap ~= 'analysis') then
     return {'CORRUPT_REQUIRED_CAPABILITY'}
 end
 if task_required_cap ~= requested_capability then
@@ -1435,9 +1847,12 @@ if cur_fence + 1 ~= expected_epoch then
 end
 
 -- 9. Grant key and payload pairing: both absent/empty or both present/nonempty
-local has_grant_key = (type(grant_key) == "string" and grant_key ~= "")
+local has_grant_key = grant_expected == '1'
 local has_grant_payload = (grant_payload ~= nil and grant_payload ~= '')
 
+if grant_expected ~= '0' and grant_expected ~= '1' then
+    return {'CORRUPT_GRANT_INPUT'}
+end
 if execution_kind == 'resumed_continuation' then
     if has_grant_payload then
         return {'CORRUPT_GRANT_INPUT'}
@@ -1563,9 +1978,97 @@ if type(working_status_json) ~= 'string' or working_status_json == '' then
     return {'CORRUPT_STATUS_INPUT'}
 end
 
+-- Reachability metadata is preflighted after canonical claim replay so replay
+-- returns remain read-only and never become a repair operation.
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(claimable_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+local delivery_index_type = redis.call('TYPE', delivery_expiry_index_key)['ok']
+local delivery_record_type = redis.call('TYPE', delivery_expiry_record_key)['ok']
+if delivery_index_type ~= 'none' and delivery_index_type ~= 'zset' then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_TYPE'}
+end
+if delivery_record_type ~= 'none' and delivery_record_type ~= 'string' then
+    return {'CORRUPT_DELIVERY_EXPIRY_RECORD_TYPE'}
+end
+if type(delivery_expiry_payload) ~= 'string' or delivery_expiry_payload == '' or
+   type(delivery_expiry_member) ~= 'string' or delivery_expiry_member == '' or
+   not delivery_expiry_score or delivery_expiry_score < 1 or
+   math.floor(delivery_expiry_score) ~= delivery_expiry_score then
+    return {'CORRUPT_DELIVERY_EXPIRY_INPUT'}
+end
+local delivery_score = redis.call('ZSCORE', delivery_expiry_index_key, delivery_expiry_member)
+local existing_delivery_raw = redis.call('GET', delivery_expiry_record_key)
+if delivery_score and not existing_delivery_raw then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_RECORD_MISMATCH'}
+end
+if existing_delivery_raw then
+    local ok_delivery, existing_delivery = pcall(cjson.decode, existing_delivery_raw)
+    if not ok_delivery or type(existing_delivery) ~= 'table' or
+       existing_delivery['version'] ~= 1 or existing_delivery['task_id'] ~= task_id or
+       type(existing_delivery['assignment_id']) ~= 'string' or
+       type(existing_delivery['fencing_epoch']) ~= 'number' or
+       type(existing_delivery['delivery_expires_at']) ~= 'string' or
+       type(existing_delivery['prior_claimable_status']) ~= 'string' or
+       type(existing_delivery['required_capability']) ~= 'string' then
+        return {'CORRUPT_DELIVERY_EXPIRY_RECORD'}
+    end
+    if existing_delivery_raw ~= delivery_expiry_payload then
+        return {'CONFLICTING_DELIVERY_EXPIRY_INCARNATION'}
+    end
+    if not delivery_score or tonumber(delivery_score) ~= delivery_expiry_score then
+        return {'CORRUPT_DELIVERY_EXPIRY_INDEX_STATE'}
+    end
+    return {'CONFLICTING_DELIVERY_EXPIRY_INCARNATION'}
+end
+if delivery_score then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_RECORD_MISMATCH'}
+end
+local delivery_ok, delivery_tbl = pcall(cjson.decode, delivery_expiry_payload)
+if not delivery_ok or type(delivery_tbl) ~= 'table' or
+   delivery_tbl['version'] ~= 1 or delivery_tbl['task_id'] ~= task_id or
+   delivery_tbl['assignment_id'] ~= cand_claim['assignment_id'] or
+   delivery_tbl['fencing_epoch'] ~= expected_epoch or
+   delivery_tbl['delivery_expires_at'] ~= cand_claim['delivery_expires_at'] or
+   delivery_tbl['prior_claimable_status'] ~= effective_status or
+   delivery_tbl['required_capability'] ~= task_required_cap then
+    return {'CORRUPT_DELIVERY_EXPIRY_INPUT'}
+end
+if effective_status == 'resumable' then
+    if delivery_tbl['continuation_version'] ~= exp_cont_ver then
+        return {'CORRUPT_DELIVERY_EXPIRY_INPUT'}
+    end
+elseif delivery_tbl['continuation_version'] ~= cjson.null then
+    return {'CORRUPT_DELIVERY_EXPIRY_INPUT'}
+end
+
 -- =============================================================================
 -- PHASE 2: State Commit (Atomic Mutations; No Failures Permitted After First Mutation)
 -- =============================================================================
+
+-- Establish delivery-expiry tracking before authoritative mutation so an
+-- expected tracker write rejection cannot leave a successful-looking claim.
+local delivery_added = redis.pcall(
+    'ZADD', delivery_expiry_index_key, 'NX', tostring(delivery_expiry_score),
+    delivery_expiry_member
+)
+if type(delivery_added) == 'table' and delivery_added.err then
+    return {'DELIVERY_EXPIRY_WRITE_FAILED'}
+end
+if delivery_added ~= 1 then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_STATE'}
+end
+local delivery_set = redis.pcall('SET', delivery_expiry_record_key, delivery_expiry_payload)
+if type(delivery_set) == 'table' and delivery_set.err then
+    redis.pcall('ZREM', delivery_expiry_index_key, delivery_expiry_member)
+    return {'DELIVERY_EXPIRY_WRITE_FAILED'}
+end
 
 -- 1. Advance fencing epoch (First mutating command in successful path)
 redis.call('SET', fence_key, tostring(expected_epoch))
@@ -1580,6 +2083,12 @@ redis.call('SET', claim_key, claim_payload)
 if has_grant then
     redis.call('SET', grant_key, grant_payload)
 end
+
+-- Membership is derived only: missing removals are expected and all three
+-- fixed partitions are cleaned without reading candidates or sequence keys.
+redis.call('ZREM', claimable_general_key, task_id)
+redis.call('ZREM', claimable_research_key, task_id)
+redis.call('ZREM', claimable_analysis_key, task_id)
 
 return {'OK', tostring(expected_epoch)}
 """
@@ -7544,17 +8053,29 @@ class RedisGateway:
         input_json = task_input.to_json()
         authority_json = root_authority.to_json()
         capability_json = required_cap_record.to_json()
+        intent = PendingDispatchIntent(
+            version=1,
+            task_id=task.task_id,
+            required_capability=required_cap_record.required_capability,
+        )
+        intent_json = intent.to_json()
+        intent_index_key = pending_dispatch_index_key(
+            required_cap_record.required_capability
+        )
+        intent_record_key = pending_dispatch_record_key(task.task_id)
 
         try:
             raw_result = await self._client.eval(
                 REGISTER_ROOT_TASK_LUA,
-                6,
+                8,
                 marker_key,
                 status_key,
                 lineage_key,
                 input_key,
                 authority_key,
                 capability_key,
+                intent_index_key,
+                intent_record_key,
                 marker_json,
                 status_json,
                 lineage_json,
@@ -7562,6 +8083,7 @@ class RedisGateway:
                 authority_json,
                 task.task_id,
                 capability_json,
+                intent_json,
             )
         except (NoPermissionError, AuthenticationError):
             raise
@@ -7583,6 +8105,14 @@ class RedisGateway:
         if result == "PARTIAL_CONFLICT":
             raise ConflictingRootTaskRegistrationError(
                 f"Root task '{task.task_id}' has inconsistent or partial authoritative state in storage"
+            )
+        if result.startswith("CORRUPT_"):
+            raise ReachabilityRecordCorruptionError(
+                f"Root registration reachability metadata is corrupt ({result})"
+            )
+        if result == "INTENT_WRITE_FAILED":
+            raise ReachabilityRecordWriteError(
+                "Root registration could not atomically establish pending-dispatch intent"
             )
         raise RuntimeError(f"Unexpected Redis register_root_task result: {result}")
 
@@ -7717,6 +8247,51 @@ class RedisGateway:
             f"task.status:{clean_task_id}",
             canonical_json_dumps({"status": clean_status, "task_id": clean_task_id}),
         )
+
+    async def mark_root_dispatch_failed(self, task_id: str) -> None:
+        clean_task_id = validate_claimable_task_id(task_id)
+        intent_record_key = pending_dispatch_record_key(clean_task_id)
+        general_intent_index_key = pending_dispatch_index_key("general")
+        research_intent_index_key = pending_dispatch_index_key("research")
+        analysis_intent_index_key = pending_dispatch_index_key("analysis")
+        general_claimable_index_key = claimable_work_index_key("general")
+        research_claimable_index_key = claimable_work_index_key("research")
+        analysis_claimable_index_key = claimable_work_index_key("analysis")
+        keys = [
+            f"task.status:{clean_task_id}",
+            f"task.required_capability:{clean_task_id}",
+            intent_record_key,
+            general_intent_index_key,
+            research_intent_index_key,
+            analysis_intent_index_key,
+            general_claimable_index_key,
+            research_claimable_index_key,
+            analysis_claimable_index_key,
+        ]
+        failed_status = canonical_json_dumps(
+            {"status": "dispatch_failed", "task_id": clean_task_id}
+        )
+        try:
+            raw_result = await self._client.eval(
+                ROOT_DISPATCH_FAILED_LUA,
+                len(keys),
+                *keys,
+                clean_task_id,
+                failed_status,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                "Redis command failed during root dispatch failure transition"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"FAILED", "REPLAYED"}:
+            if code.startswith("CORRUPT_"):
+                raise ReachabilityRecordCorruptionError(
+                    f"Root dispatch failure metadata is corrupt ({code})"
+                )
+            raise RuntimeError(f"Root dispatch failure transition rejected ({code})")
 
     async def get_status(self, task_id: str, now: str = "") -> str | None:
         clean_task_id = str(task_id).strip()
@@ -8316,8 +8891,20 @@ class RedisGateway:
         claim_payload: str,
         expected_continuation_version: int,
         is_root: bool,
+        delivery: ClaimedUnacknowledgedDelivery,
+        delivery_member: str,
+        delivery_score: int,
     ) -> Any:
         wave_id = await self._peek_wave_id_for_resumed_claim(clean_task_id)
+        general_claimable_key = claimable_work_index_key("general")
+        research_claimable_key = claimable_work_index_key("research")
+        analysis_claimable_key = claimable_work_index_key("analysis")
+        delivery_expiry_index = delivery_expiry_index_key(
+            delivery.required_capability
+        )
+        delivery_expiry_record = delivery_expiry_record_key(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
         v2_keys = [
             f"task.status:{clean_task_id}",
             f"task.claim:{clean_task_id}",
@@ -8329,6 +8916,11 @@ class RedisGateway:
             f"task.authority_grant:{claim.root_task_id}:unused",
             f"task.continuation:{clean_task_id}:2",
             f"task.delegation_wave_resolution:{clean_task_id}:{wave_id}",
+            general_claimable_key,
+            research_claimable_key,
+            analysis_claimable_key,
+            delivery_expiry_index,
+            delivery_expiry_record,
         ]
         try:
             return await self._client.eval(
@@ -8347,6 +8939,10 @@ class RedisGateway:
                 claim.execution_kind,
                 "1" if is_root else "0",
                 str(expected_continuation_version),
+                delivery.to_json(),
+                delivery_member,
+                str(delivery_score),
+                "0",
             )
         except (NoPermissionError, AuthenticationError):
             raise
@@ -8387,9 +8983,41 @@ class RedisGateway:
             "status": "working",
             "task_id": clean_task_id,
         })
+        delivery = ClaimedUnacknowledgedDelivery(
+            version=1,
+            task_id=clean_task_id,
+            assignment_id=claim.assignment_id,
+            fencing_epoch=claim.fencing_epoch,
+            delivery_expires_at=claim.delivery_expires_at,
+            prior_claimable_status=claim.prior_claimable_status,
+            required_capability=claim.assigned_capability,
+            continuation_version=claim.continuation_version,
+        )
+        delivery_member_value = delivery_expiry_member(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        delivery_score = timestamp_to_epoch_microseconds(
+            delivery.delivery_expires_at
+        )
+        if grant is not None:
+            claim_grant_key = (
+                f"task.authority_grant:{claim.root_task_id}:{grant.grant_id}"
+            )
+        else:
+            claim_grant_key = f"task.authority_grant:{claim.root_task_id}:unused"
+        general_claimable_key = claimable_work_index_key("general")
+        research_claimable_key = claimable_work_index_key("research")
+        analysis_claimable_key = claimable_work_index_key("analysis")
+        delivery_expiry_index = delivery_expiry_index_key(
+            delivery.required_capability
+        )
+        delivery_expiry_record = delivery_expiry_record_key(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
 
         # Keep the seven always-required keys at KEYS[1..7]; append the
-        # authority grant key as KEYS[8] only when a grant is supplied.
+        # grant and continuation keys at KEYS[8..10], then fixed reachability
+        # keys at KEYS[11..15].
         keys = [
             status_key,
             claim_key,
@@ -8398,9 +9026,15 @@ class RedisGateway:
             continuation_latest_key,
             authority_key,
             deadline_key,
+            claim_grant_key,
+            f"task.continuation:{clean_task_id}:_unused",
+            f"task.delegation_wave_resolution:{clean_task_id}:_unused",
+            general_claimable_key,
+            research_claimable_key,
+            analysis_claimable_key,
+            delivery_expiry_index,
+            delivery_expiry_record,
         ]
-        if grant is not None:
-            keys.append(f"task.authority_grant:{claim.root_task_id}:{grant.grant_id}")
 
         try:
             if (
@@ -8416,6 +9050,9 @@ class RedisGateway:
                     claim_payload=claim_payload,
                     expected_continuation_version=expected_continuation_version,
                     is_root=is_root,
+                    delivery=delivery,
+                    delivery_member=delivery_member_value,
+                    delivery_score=delivery_score,
                 )
             else:
                 raw_res = await self._client.eval(
@@ -8434,6 +9071,10 @@ class RedisGateway:
                     claim.execution_kind,
                     "1" if is_root else "0",
                     str(expected_continuation_version),
+                    delivery.to_json(),
+                    delivery_member_value,
+                    str(delivery_score),
+                    "1" if grant is not None else "0",
                 )
         except (NoPermissionError, AuthenticationError):
             raise
@@ -8454,6 +9095,15 @@ class RedisGateway:
             replay_raw = raw_res[1] if isinstance(raw_res[1], str) else raw_res[1].decode("utf-8")
             existing_claim = ActiveClaim.from_json(replay_raw)
             return (existing_claim, True)
+
+        if code == "CONFLICTING_DELIVERY_EXPIRY_INCARNATION":
+            raise ReachabilityRecordConflictError(
+                "Delivery-expiry record conflicts with the new claim incarnation"
+            )
+        if code == "DELIVERY_EXPIRY_WRITE_FAILED":
+            raise ReachabilityRecordWriteError(
+                "Delivery-expiry tracking could not be established for the claim"
+            )
 
         if code == "ALREADY_ACKNOWLEDGED":
             raise TaskAlreadyClaimedError(f"Task '{clean_task_id}' assignment is already acknowledged")
@@ -8590,6 +9240,19 @@ class RedisGateway:
 
         if code in ("CORRUPT_CLAIM", "CORRUPT_FENCE", "CORRUPT_STATUS"):
             raise CorruptAuthoritativeRecordError(f"Corrupt authoritative record found on task '{clean_task_id}': {code}")
+
+        if code.startswith("CORRUPT_"):
+            if "CLAIMABLE" in code:
+                raise ClaimableWorkIndexCorruptionError(
+                    f"Claimable-work membership is corrupt ({code})"
+                )
+            if "DELIVERY_EXPIRY" in code:
+                raise ReachabilityRecordCorruptionError(
+                    f"Delivery-expiry tracking is corrupt ({code})"
+                )
+            raise CorruptAuthoritativeRecordError(
+                f"Authoritative claim state is corrupt ({code})"
+            )
 
         raise RuntimeError(f"Unexpected claim result code: {code}")
 
@@ -11977,7 +12640,7 @@ class RedisGateway:
         In accordance with ADR-0006 and ADR-0007:
         - In authenticated_claim mode, publishes exactly one WakeUpHint to agent.hints.{canonical_capability}.
         - In legacy_push mode, RPUSH of TaskRequested and transition of task.status to 'pending' commit together
-          in an atomic transaction pipeline (transaction=True).
+          with pending membership in the atomic root-dispatch Lua script.
         """
         if capability is None or not isinstance(capability, str):
             raise ValueError("Authoritative dispatch capability is required")
@@ -12001,21 +12664,93 @@ class RedisGateway:
                 execution_kind="initial",
                 task_id=task.task_id,
             )
-            async with self._client.pipeline(transaction=True) as pipe:
-                pipe.rpush(hint_target, hint.to_json())
-                pipe.set(
-                    f"task.status:{task.task_id}",
-                    json.dumps({"task_id": task.task_id, "status": "pending"}),
-                )
-                await pipe.execute()
+            delivery_target = hint_target
+            delivery_payload = hint.to_json()
         else:
-            async with self._client.pipeline(transaction=True) as pipe:
-                pipe.rpush(approved_target, task.to_json())
-                pipe.set(
-                    f"task.status:{task.task_id}",
-                    json.dumps({"task_id": task.task_id, "status": "pending"}),
+            delivery_target = approved_target
+            delivery_payload = task.to_json()
+
+        clean_task_id = validate_claimable_task_id(task.task_id)
+        capability_key = f"task.required_capability:{clean_task_id}"
+        intent_record_key = pending_dispatch_record_key(clean_task_id)
+        general_claimable_key = claimable_work_index_key("general")
+        research_claimable_key = claimable_work_index_key("research")
+        analysis_claimable_key = claimable_work_index_key("analysis")
+        general_sequence_key = claimable_work_sequence_key("general")
+        research_sequence_key = claimable_work_sequence_key("research")
+        analysis_sequence_key = claimable_work_sequence_key("analysis")
+        general_intent_index_key = pending_dispatch_index_key("general")
+        research_intent_index_key = pending_dispatch_index_key("research")
+        analysis_intent_index_key = pending_dispatch_index_key("analysis")
+        keys = [
+            f"task.status:{clean_task_id}",
+            capability_key,
+            intent_record_key,
+            general_claimable_key,
+            research_claimable_key,
+            analysis_claimable_key,
+            general_sequence_key,
+            research_sequence_key,
+            analysis_sequence_key,
+            general_intent_index_key,
+            research_intent_index_key,
+            analysis_intent_index_key,
+            delivery_target,
+        ]
+        intent_json = {
+            name: PendingDispatchIntent(
+                version=1,
+                task_id=clean_task_id,
+                required_capability=name,
+            ).to_json()
+            for name in ("general", "research", "analysis")
+        }
+        status_payload = canonical_json_dumps(
+            {"status": "pending", "task_id": clean_task_id}
+        )
+        try:
+            raw_result = await self._client.eval(
+                ROOT_DISPATCH_LUA,
+                len(keys),
+                *keys,
+                clean_task_id,
+                capability,
+                intent_json["general"],
+                intent_json["research"],
+                intent_json["analysis"],
+                str(MAX_CLAIMABLE_SEQUENCE),
+                status_payload,
+                delivery_payload,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                "Redis command failed during atomic root dispatch"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if code in {"DISPATCHED", "REPLAYED"}:
+            if code == "DISPATCHED" and len(result) != 1:
+                raise ReachabilityRecordCorruptionError(
+                    "Root dispatch script returned an invalid sequence result"
                 )
-                await pipe.execute()
+            return
+        if code == "SEQUENCE_OVERFLOW":
+            raise OverflowError(
+                f"Claimable-work insertion sequence reached {MAX_CLAIMABLE_SEQUENCE}"
+            )
+        if code.startswith("CORRUPT_"):
+            error = (
+                ClaimableWorkIndexCorruptionError
+                if "CLAIMABLE" in code or "SEQUENCE" in code
+                else ReachabilityRecordCorruptionError
+            )
+            raise error(f"Root dispatch state is corrupt ({code})")
+        if code == "CAPABILITY_MISMATCH":
+            raise CorruptAuthoritativeRecordError(
+                "Dispatch capability does not match the authoritative required capability"
+            )
+        raise RuntimeError(f"Root dispatch transition rejected ({code})")
 
     async def enqueue(
         self,

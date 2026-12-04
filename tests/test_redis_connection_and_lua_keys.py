@@ -428,9 +428,9 @@ async def test_atomic_claim_task_never_passes_empty_lua_keys() -> None:
 
     call_args = gateway._client.eval.call_args.args
     assert call_args[0] == CLAIM_TASK_LUA
-    assert call_args[1] == 7
-    keys_no_grant = list(call_args[2 : 2 + 7])
-    assert keys_no_grant == [
+    assert call_args[1] == 15
+    keys_no_grant = list(call_args[2 : 2 + 15])
+    assert keys_no_grant[:7] == [
         "task.status:task-1",
         "task.claim:task-1",
         "task.fence:task-1",
@@ -439,6 +439,18 @@ async def test_atomic_claim_task_never_passes_empty_lua_keys() -> None:
         "task.authority:task-1",
         "task.claim_deadline:task-1",
     ]
+    assert keys_no_grant[7:10] == [
+        "task.authority_grant:task-1:unused",
+        "task.continuation:task-1:_unused",
+        "task.delegation_wave_resolution:task-1:_unused",
+    ]
+    assert keys_no_grant[10:13] == [
+        "task.claimable_v1:general",
+        "task.claimable_v1:research",
+        "task.claimable_v1:analysis",
+    ]
+    assert keys_no_grant[13] == "task.delivery_expiry_v1:general"
+    assert keys_no_grant[14].startswith("task.delivery_expiry_record_v1:")
     assert "" not in keys_no_grant
 
     grant = DelegationGrant(
@@ -472,18 +484,13 @@ async def test_atomic_claim_task_never_passes_empty_lua_keys() -> None:
     await gateway.atomic_claim_task("task-1", claim_with_grant, grant=grant, now=now)
 
     call_args_grant = gateway._client.eval.call_args.args
-    assert call_args_grant[1] == 8
-    keys_with_grant = list(call_args_grant[2 : 2 + 8])
-    assert keys_with_grant == [
-        "task.status:task-1",
-        "task.claim:task-1",
-        "task.fence:task-1",
-        "task.required_capability:task-1",
-        "task.continuation_latest:task-1",
-        "task.authority:task-1",
-        "task.claim_deadline:task-1",
-        "task.authority_grant:task-1:grant-1",
-    ]
+    assert call_args_grant[1] == 15
+    keys_with_grant = list(call_args_grant[2 : 2 + 15])
+    assert keys_with_grant[:7] == keys_no_grant[:7]
+    assert keys_with_grant[7] == "task.authority_grant:task-1:grant-1"
+    assert keys_with_grant[8:13] == keys_no_grant[8:13]
+    assert keys_with_grant[13] == "task.delivery_expiry_v1:research"
+    assert keys_with_grant[14] == keys_no_grant[14]
     assert "" not in keys_with_grant
 
 
@@ -759,11 +766,9 @@ def test_create_app_fails_closed_for_unauthenticated_test_config() -> None:
 
 
 def test_claim_task_lua_grant_key_uses_explicit_type_check() -> None:
-    assert (
-        'local has_grant_key = (type(grant_key) == "string" and grant_key ~= "")'
-        in CLAIM_TASK_LUA
-    )
-    assert "grant_key ~= nil" not in CLAIM_TASK_LUA
+    assert "local grant_expected = ARGV[16]" in CLAIM_TASK_LUA
+    assert "local has_grant_key = grant_expected == '1'" in CLAIM_TASK_LUA
+    assert "grant_expected ~= '0' and grant_expected ~= '1'" in CLAIM_TASK_LUA
 
 
 def test_api_module_import_has_no_redis_side_effect(
