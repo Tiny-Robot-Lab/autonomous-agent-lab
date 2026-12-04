@@ -169,6 +169,16 @@ def test_read_selector_instead_of_write_only_fails() -> None:
         )
 
 
+@pytest.mark.parametrize("command", ["INCR", "DECR"])
+def test_unapproved_sequence_mutation_fails_closed(command: str) -> None:
+    with pytest.raises(ReplayAuditError):
+        classify_lua_script(
+            "UNAPPROVED",
+            f"redis.call('{command}', KEYS[1])\nreturn 'OK'\n",
+            invocation_families={1: ["task.claimable_sequence_v1:*"]},
+        )
+
+
 def test_no_cross_product_of_command_and_key_variables() -> None:
     lua = """local status_key = KEYS[1]
 local children_key = KEYS[2]

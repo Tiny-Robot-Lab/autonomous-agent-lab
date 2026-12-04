@@ -43,6 +43,7 @@ PIPELINE_MUTATING_METHODS = {
     "rpush": "RPUSH",
     "sadd": "SADD",
     "delete": "DEL",
+    "zrem": "ZREM",
     "xadd": "XADD",
     "hset": "HSET",
     "lpush": "LPUSH",
@@ -77,13 +78,22 @@ LUA_READ_COMMANDS = {
     "SCARD",
     "SMEMBERS",
     "HGETALL",
+    "ZSCORE",
 }
 
 # Mutating Lua commands the replay envelope may legitimately contain. Any
 # other mutating command inside a qualifying script fails the gate so TTL,
 # UNLINK, and similar authority can only arrive through a deliberate,
 # ADR-governed policy update.
-LUA_ENVELOPE_COMMANDS = {"SET", "DEL", "SADD", "RPUSH", "XADD"}
+LUA_ENVELOPE_COMMANDS = {
+    "SET",
+    "DEL",
+    "SADD",
+    "RPUSH",
+    "XADD",
+    "ZADD",
+    "ZREM",
+}
 
 EVAL_METHODS = {"eval", "evalsha"}
 SCRIPT_METHODS = {"register_script", "script"}
@@ -106,7 +116,7 @@ FORBIDDEN_DEFAULT_TOKENS = (
     " nopass",
 )
 
-SELECT_COMMANDS = {"SET", "DEL", "SADD", "RPUSH", "XADD"}
+SELECT_COMMANDS = {"SET", "DEL", "SADD", "RPUSH", "XADD", "ZADD"}
 SELECTOR_FAMILY_RE = re.compile(r"^task\.[A-Za-z0-9_]+:\*$|^agent\.[A-Za-z0-9_.]+$")
 
 # Names that always denote the authoritative dispatch capability inside key
@@ -189,9 +199,9 @@ class _KeyEvaluator:
     """Resolve Redis key argument expressions to rendered key templates.
 
     Understands string constants, f-strings, local name assignments (unions
-    over every static assignment, so if/else variants are all covered), and
-    the governed capability-to-destination contract for parameter-derived
-    indices and interpolations. Anything else fails closed.
+    over every static assignment, so if/else variants are all covered), the
+    governed capability-to-destination contract, and the two fixed
+    claimable-work key builders. Anything else fails closed.
     """
 
     def __init__(
@@ -252,6 +262,23 @@ class _KeyEvaluator:
                 rendered.extend(self._render_joined(assignment, seen))
             elif isinstance(assignment, ast.Name):
                 rendered.extend(self._render_name(assignment.id, seen))
+            elif (
+                isinstance(assignment, ast.Call)
+                and isinstance(assignment.func, ast.Name)
+                and assignment.func.id == "claimable_work_index_key"
+            ):
+                rendered.extend(
+                    f"task.claimable_v1:{capability}" for capability in sorted(self._contract_map)
+                )
+            elif (
+                isinstance(assignment, ast.Call)
+                and isinstance(assignment.func, ast.Name)
+                and assignment.func.id == "claimable_work_sequence_key"
+            ):
+                rendered.extend(
+                    f"task.claimable_sequence_v1:{capability}"
+                    for capability in sorted(self._contract_map)
+                )
             else:
                 raise ReplayAuditError(f"key assignment is not a static string: {name!r}")
         if not rendered:

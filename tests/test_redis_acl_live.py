@@ -494,6 +494,14 @@ def test_runtime_identities_negative_commands_and_task_isolation(
         ("SCAN", "0"),
         ("SET", "out.of.namespace:1", "val"),
         ("GET", "out.of.namespace:1"),
+        ("ZRANGE", "task.claimable_v1:general", "0", "0"),
+        ("ZSCORE", "task.claimable_v1:general", "task-1"),
+        ("ZADD", "task.claimable_v1:general", "1", "task-1"),
+        ("ZREM", "task.claimable_v1:general", "task-1"),
+        ("GET", "task.claimable_sequence_v1:general"),
+        ("SET", "task.claimable_sequence_v1:general", "1"),
+        ("INCR", "task.claimable_sequence_v1:general"),
+        ("DECR", "task.claimable_sequence_v1:general"),
     ]
 
     for cmd in denied_cases:

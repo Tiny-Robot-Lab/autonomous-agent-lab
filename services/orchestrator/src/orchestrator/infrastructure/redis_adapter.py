@@ -3,13 +3,17 @@ import logging
 import re
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import uuid4
 
 import redis.asyncio as redis
 from agent_contracts import (
+    CLAIMABLE_WORK_CONTRACT_VERSION,
     CONTINUATION_V2_STATE_CLOSED,
     CONTINUATION_V2_STATE_RELEASED,
+    MAX_CLAIMABLE_READ_LIMIT,
+    MAX_CLAIMABLE_SEQUENCE,
     MAX_WAVE_CHILDREN,
     MIN_WAVE_CHILDREN,
     AcceptedDelegationWave,
@@ -17,6 +21,7 @@ from agent_contracts import (
     AgentEvent,
     AssignmentCompletionRecord,
     AssignmentYieldRecord,
+    ClaimableWorkCandidate,
     ClaimExpiryRecord,
     CompletionCommand,
     CompletionRecord,
@@ -55,7 +60,10 @@ from agent_contracts import (
     deserialize_continuation,
     deserialize_delegation_grant,
     normalize_canonical_utc_timestamp,
+    normalize_required_capability,
     resolve_client_connection_kwargs,
+    validate_claimable_read_limit,
+    validate_claimable_task_id,
 )
 from redis.exceptions import AuthenticationError, NoPermissionError, ResponseError
 
@@ -66,6 +74,8 @@ from orchestrator.application.inference_history import (
 from orchestrator.application.ports import (
     CapabilityMismatchError,
     ChildClaimDeadlineExpiredError,
+    ClaimableWorkIndexCorruptionError,
+    ClaimableWorkIndexWriteError,
     ClaimDeadlineNotExpiredError,
     ClaimDeliveryLeaseExpiredError,
     ClaimNotFoundError,
@@ -106,6 +116,10 @@ from orchestrator.domain.task import (
     ParentTaskNotFoundError,
     TaskLineage,
 )
+from orchestrator.infrastructure.redis_keys import (
+    claimable_work_index_key,
+    claimable_work_sequence_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +131,84 @@ def _parse_redis_stream_id(event_id: str) -> tuple[int, int]:
         return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
     except (AttributeError, ValueError):
         return (0, 0)
+
+
+def _decode_claimable_member(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        try:
+            member = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work index member is not valid UTF-8"
+            ) from exc
+    elif isinstance(raw, str):
+        member = raw
+    else:
+        raise ClaimableWorkIndexCorruptionError(
+            f"Claimable-work index member has invalid type {type(raw).__name__}"
+        )
+    try:
+        task_id = validate_claimable_task_id(member)
+    except (TypeError, ValueError) as exc:
+        raise ClaimableWorkIndexCorruptionError(
+            "Claimable-work index contains an invalid task ID"
+        ) from exc
+    if task_id != member:
+        raise ClaimableWorkIndexCorruptionError(
+            "Claimable-work index member is not a canonical task ID"
+        )
+    return task_id
+
+
+def _parse_claimable_sequence(raw: Any) -> int:
+    if isinstance(raw, bytes):
+        try:
+            value = raw.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work index score is not ASCII"
+            ) from exc
+    elif isinstance(raw, str):
+        value = raw
+    elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        value = str(raw)
+    else:
+        raise ClaimableWorkIndexCorruptionError(
+            f"Claimable-work index score has invalid type {type(raw).__name__}"
+        )
+    try:
+        score = Decimal(value)
+    except InvalidOperation as exc:
+        raise ClaimableWorkIndexCorruptionError(
+            "Claimable-work index score is not numeric"
+        ) from exc
+    if (
+        not score.is_finite()
+        or score != score.to_integral_value()
+        or score < 1
+        or score > MAX_CLAIMABLE_SEQUENCE
+    ):
+        raise ClaimableWorkIndexCorruptionError(
+            "Claimable-work index score is outside the supported integer range"
+        )
+    return int(score)
+
+
+def _decode_claimable_script_value(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work Redis script returned invalid UTF-8"
+            ) from exc
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    raise ClaimableWorkIndexCorruptionError(
+        "Claimable-work Redis script returned an invalid response"
+    )
 
 
 _TRACE_STREAM_ID_PATTERN = re.compile(r"\d+-\d+")
@@ -363,6 +455,67 @@ def _validate_capability_contract(contract: dict[str, str], *, kind: str) -> dic
         if any(glob_character in queue for glob_character in "*?[\\"):
             raise ValueError("Capability contract destinations must be exact queue names")
     return contract
+
+ADD_CLAIMABLE_WORK_MEMBERSHIP_LUA = """
+local index_key = KEYS[1]
+local sequence_key = KEYS[2]
+local task_id = ARGV[1]
+local max_sequence = tonumber(ARGV[2])
+
+local index_type = redis.call('TYPE', index_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE', index_type}
+end
+local sequence_type = redis.call('TYPE', sequence_key)['ok']
+if sequence_type ~= 'none' and sequence_type ~= 'string' then
+    return {'CORRUPT_SEQUENCE_TYPE', sequence_type}
+end
+
+local existing_score = redis.call('ZSCORE', index_key, task_id)
+if existing_score then
+    return {'EXISTS', existing_score}
+end
+
+local sequence_raw = redis.call('GET', sequence_key)
+local current_sequence = 0
+if sequence_raw then
+    if not string.match(sequence_raw, '^%d+$') or
+       (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+        return {'CORRUPT_SEQUENCE_VALUE'}
+    end
+    current_sequence = tonumber(sequence_raw)
+    if not current_sequence or current_sequence < 0 or
+       current_sequence > max_sequence or math.floor(current_sequence) ~= current_sequence then
+        return {'CORRUPT_SEQUENCE_VALUE'}
+    end
+end
+if current_sequence >= max_sequence then
+    return {'SEQUENCE_OVERFLOW'}
+end
+
+-- The sequence is an ordering token; failed insertions may leave durable gaps.
+local next_sequence = string.format('%.0f', current_sequence + 1)
+redis.call('SET', sequence_key, next_sequence)
+local added = redis.pcall('ZADD', index_key, next_sequence, task_id)
+if type(added) == 'table' and added.err then
+    return {'INDEX_WRITE_FAILED'}
+end
+if added ~= 1 then
+    return {'CORRUPT_INDEX_STATE'}
+end
+return {'ADDED', next_sequence}
+"""
+
+
+REMOVE_CLAIMABLE_WORK_MEMBERSHIP_LUA = """
+local index_key = KEYS[1]
+local index_type = redis.call('TYPE', index_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE', index_type}
+end
+return {'REMOVED', redis.call('ZREM', index_key, ARGV[1])}
+"""
+
 
 REGISTER_ROOT_TASK_LUA = """
 local marker_key = KEYS[1]
@@ -6522,6 +6675,140 @@ class RedisGateway:
         self._capability_hint_contract = _validate_capability_contract(
             hint_contract, kind="hint-destination"
         )
+
+    async def add_membership(
+        self, capability: str, task_id: str
+    ) -> tuple[ClaimableWorkCandidate, bool]:
+        clean_capability = normalize_required_capability(capability)
+        clean_task_id = validate_claimable_task_id(task_id)
+        index_key = claimable_work_index_key(clean_capability)
+        sequence_key = claimable_work_sequence_key(clean_capability)
+        try:
+            raw_result = await self._client.eval(
+                ADD_CLAIMABLE_WORK_MEMBERSHIP_LUA,
+                2,
+                index_key,
+                sequence_key,
+                clean_task_id,
+                str(MAX_CLAIMABLE_SEQUENCE),
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work index contains a member that is not valid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                "Redis command failed during claimable-work membership add"
+            ) from exc
+        if not isinstance(raw_result, (list, tuple)) or len(raw_result) < 1:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work add script returned an invalid response"
+            )
+        code = _decode_claimable_script_value(raw_result[0])
+        if code.startswith("CORRUPT_"):
+            raise ClaimableWorkIndexCorruptionError(
+                f"Claimable-work index corruption detected ({code})"
+            )
+        if code == "INDEX_WRITE_FAILED":
+            raise ClaimableWorkIndexWriteError(
+                "Claimable-work index write failed; its sequence allocation remains unused"
+            )
+        if code == "SEQUENCE_OVERFLOW":
+            raise OverflowError(
+                f"Claimable-work insertion sequence reached {MAX_CLAIMABLE_SEQUENCE}"
+            )
+        if code not in {"ADDED", "EXISTS"} or len(raw_result) != 2:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work add script returned an unexpected result"
+            )
+        sequence = _parse_claimable_sequence(raw_result[1])
+        return (
+            ClaimableWorkCandidate(
+                version=CLAIMABLE_WORK_CONTRACT_VERSION,
+                capability=clean_capability,
+                task_id=clean_task_id,
+                sequence=sequence,
+            ),
+            code == "ADDED",
+        )
+
+    async def remove_membership(self, capability: str, task_id: str) -> bool:
+        clean_capability = normalize_required_capability(capability)
+        clean_task_id = validate_claimable_task_id(task_id)
+        index_key = claimable_work_index_key(clean_capability)
+        try:
+            raw_result = await self._client.eval(
+                REMOVE_CLAIMABLE_WORK_MEMBERSHIP_LUA,
+                1,
+                index_key,
+                clean_task_id,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work index contains a member that is not valid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                "Redis command failed during claimable-work membership removal"
+            ) from exc
+        if not isinstance(raw_result, (list, tuple)) or len(raw_result) != 2:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work remove script returned an invalid response"
+            )
+        code = _decode_claimable_script_value(raw_result[0])
+        removed = _decode_claimable_script_value(raw_result[1])
+        if code.startswith("CORRUPT_"):
+            raise ClaimableWorkIndexCorruptionError(
+                f"Claimable-work index corruption detected ({code})"
+            )
+        if code != "REMOVED" or removed not in {"0", "1"}:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work remove script returned an unexpected result"
+            )
+        return removed == "1"
+
+    async def read_candidates(
+        self, capability: str, limit: int = MAX_CLAIMABLE_READ_LIMIT
+    ) -> tuple[ClaimableWorkCandidate, ...]:
+        clean_capability = normalize_required_capability(capability)
+        bounded_limit = validate_claimable_read_limit(limit)
+        index_key = claimable_work_index_key(clean_capability)
+        try:
+            rows = await self._client.zrange(index_key, 0, bounded_limit - 1, withscores=True)
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ClaimableWorkIndexCorruptionError(
+                "Claimable-work index contains a member that is not valid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            if "WRONGTYPE" in str(exc).upper():
+                raise ClaimableWorkIndexCorruptionError(
+                    "Claimable-work index has an incompatible Redis key type"
+                ) from exc
+            raise
+        candidates: list[ClaimableWorkCandidate] = []
+        for row in rows:
+            if not isinstance(row, (tuple, list)) or len(row) != 2:
+                raise ClaimableWorkIndexCorruptionError(
+                    "Claimable-work index returned a malformed sorted-set entry"
+                )
+            member, raw_score = row
+            task_id = _decode_claimable_member(member)
+            sequence = _parse_claimable_sequence(raw_score)
+            candidates.append(
+                ClaimableWorkCandidate(
+                    version=CLAIMABLE_WORK_CONTRACT_VERSION,
+                    capability=clean_capability,
+                    task_id=task_id,
+                    sequence=sequence,
+                )
+            )
+        return tuple(candidates)
 
     async def register_root_task(
         self,

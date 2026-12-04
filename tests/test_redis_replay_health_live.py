@@ -14,9 +14,11 @@ startup verdict and health unchanged.
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import hashlib
 import json
 import re
+import secrets
 import shutil
 import stat
 import time
@@ -33,6 +35,7 @@ from scripts.redis_acl_live_harness import (
     redis_replay_log_prep,
 )
 from scripts.redis_test_support import (
+    fixture_admin_client,
     make_test_gateway,
     register_cluster,
     unregister_cluster,
@@ -417,6 +420,7 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
         compute_wave_proposal_fingerprint,
         derive_wave_deadline,
     )
+    from orchestrator.application.ports import ClaimableWorkIndexWriteError
     from orchestrator.infrastructure.redis_adapter import RedisGateway
 
     async def main() -> None:
@@ -1116,6 +1120,31 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
                 operator_principal_id="operator-cancel-env",
                 now=t0,
             )
+
+            candidate, inserted = await gw.add_membership("general", "task-env-claimable")
+            assert inserted and candidate.sequence == 1
+            removed, inserted = await gw.add_membership("general", "task-env-removed")
+            assert inserted and removed.sequence == 2
+            assert await gw.remove_membership("general", "task-env-removed")
+
+            admin = fixture_admin_client(cluster.redis_url)
+            username = "fixture-claimable-no-zadd"
+            password = secrets.token_urlsafe(24)
+            restricted = RedisGateway(cluster.redis_url, username=username, password=password)
+            try:
+                await admin.execute_command(
+                    "ACL", "SETUSER", username, "on", f">{password}", "resetkeys",
+                    "resetchannels", "-@all", "+eval", "+type", "+zscore", "+get",
+                    "+set", "~task.claimable_v1:*", "~task.claimable_sequence_v1:*",
+                )
+                with pytest.raises(ClaimableWorkIndexWriteError):
+                    await restricted.add_membership("general", "task-env-rejected")
+                assert await admin.get("task.claimable_sequence_v1:general") == "3"
+                assert await admin.zscore("task.claimable_v1:general", "task-env-rejected") is None
+            finally:
+                await restricted.aclose()
+                assert await admin.execute_command("ACL", "DELUSER", username) == 1
+                await admin.aclose()
         finally:
             await gw_legacy.aclose()
             await gw.aclose()
@@ -1170,6 +1199,24 @@ def _subtract_from_default_line(
         mutated = True
     assert mutated, "user default line not found"
     return "\n".join(out_lines) + "\n"
+
+
+def _replay_admin_command(name: str, password: str, *args: str) -> object:
+    result = _run_docker(
+        [
+            "docker", "exec", "-i", name, "/bin/sh", "-c",
+            (
+                'IFS= read -r pw; REDISCLI_AUTH="$pw" REDISCLI_HISTFILE=/dev/null '
+                'exec redis-cli --json --user fixture-admin "$@"'
+            ),
+            "sh", *args,
+        ],
+        stdin_text=password + "\n",
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.combined
+    return json.loads(result.stdout)
 
 
 def test_production_envelope_subtraction_matrix() -> None:
@@ -1229,14 +1276,17 @@ def test_production_envelope_subtraction_matrix() -> None:
         )
 
         # Build the complete subtraction matrix directly from replay_projection.json
-        cases: list[tuple[str, str]] = [
-            ("drop_select", _subtract_from_default_line(full_acl, drop_select=True))
+        cases: list[tuple[str, str, str | None, str | None]] = [
+            ("full_acl", full_acl, None, None),
+            ("drop_select", _subtract_from_default_line(full_acl, drop_select=True), "SELECT", None),
         ]
         for cmd in sorted(selectors):
             cases.append(
                 (
                     f"drop_cmd_{cmd}",
                     _subtract_from_default_line(full_acl, drop_command=cmd),
+                    cmd,
+                    None,
                 )
             )
             for family in sorted(selectors[cmd]):
@@ -1244,13 +1294,15 @@ def test_production_envelope_subtraction_matrix() -> None:
                     (
                         f"drop_pair_{cmd}_{family}",
                         _subtract_from_default_line(full_acl, drop_pair=(cmd, family)),
+                        cmd,
+                        family,
                     )
                 )
 
         # Verify 100% coverage of projection selectors + commands + select
-        assert len(cases) == 1 + len(selectors) + sum(len(v) for v in selectors.values())
+        assert len(cases) == 2 + len(selectors) + sum(len(v) for v in selectors.values())
 
-        for idx, (case_name, narrowed_acl) in enumerate(cases):
+        for idx, (case_name, narrowed_acl, command, family) in enumerate(cases):
             evidence = cluster.temp_dir / f"sub-{idx}"
             _prepare_replay_evidence_dir(
                 evidence, narrowed_acl, generation_text, password_text
@@ -1303,13 +1355,34 @@ def test_production_envelope_subtraction_matrix() -> None:
                 denial_at = log_text.find("NOPERM")
                 if denial_at == -1:
                     denial_at = log_text.find("CRITICAL")
-                assert denial_at != -1 and denial_at < ready_at, (
-                    f"{case_name}: expected pre-readiness NOPERM/CRITICAL denial:\n{log_text}"
-                )
                 hc_res = _run_evidence_health(cname)
-                assert hc_res.returncode != 0, (
-                    f"{case_name}: healthcheck unexpectedly passed on subtracted rule"
-                )
+                if command is None:
+                    assert denial_at == -1, f"full ACL replay denied:\n{log_text}"
+                    assert hc_res.returncode == 0, hc_res.combined
+                    assert _replay_admin_command(
+                        cname, cluster.admin_secret, "GET", "task.claimable_sequence_v1:general"
+                    ) == "3"
+                    assert _replay_admin_command(
+                        cname, cluster.admin_secret, "ZRANGE", "task.claimable_v1:general",
+                        "0", "-1", "WITHSCORES",
+                    ) == [["task-env-claimable", 1]]
+                else:
+                    assert denial_at != -1 and denial_at < ready_at, (
+                        f"{case_name}: expected pre-readiness NOPERM/CRITICAL denial:\n{log_text}"
+                    )
+                    assert hc_res.returncode != 0, (
+                        f"{case_name}: healthcheck unexpectedly passed on subtracted rule"
+                    )
+                    entries = _replay_admin_command(cname, cluster.admin_secret, "ACL", "LOG", "128")
+                    assert isinstance(entries, list) and entries, f"{case_name}: empty ACL LOG"
+                    for entry in entries:
+                        assert entry["username"] == "default", (case_name, entry)
+                        if family is None or len(selectors[command]) == 1:
+                            assert entry["reason"] == "command", (case_name, entry)
+                            assert entry["object"].lower() == command.lower(), (case_name, entry)
+                        else:
+                            assert entry["reason"] == "key", (case_name, entry)
+                            assert fnmatch.fnmatchcase(entry["object"], family), (case_name, entry)
             finally:
                 _run_docker(["docker", "container", "rm", "--force", cname], check=False, timeout=30)
                 shutil.rmtree(evidence, ignore_errors=True)

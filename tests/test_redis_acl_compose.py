@@ -61,6 +61,14 @@ ORCHESTRATOR_TASK_PATTERNS = {
     "~task.child_completion:*",
     "~task.recovery_decision:*",
     "~task.routing:*",
+    "~task.claimable_v1:*",
+    "~task.claimable_sequence_v1:*",
+}
+ORCHESTRATOR_CLAIMABLE_SELECTORS = {
+    "(+zadd ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
+    "(+zrem ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
+    "(+zrange ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
+    "(+zscore ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
 }
 ORCHESTRATOR_COMMANDS = {
     "+eval",
@@ -181,11 +189,19 @@ def test_runtime_acl_selectors_and_orchestrator_policy_match_audit() -> None:
         assert "(+sadd ~agent.ids)" in line
         assert "(+xadd ~agent.events)" in line
         assert "~task." not in line
+        assert "claimable" not in line
         assert line.count("(+") == 4
 
     orchestrator = users["orchestrator"]
     assert ORCHESTRATOR_COMMANDS <= set(orchestrator.split())
     assert ORCHESTRATOR_TASK_PATTERNS <= set(orchestrator.split())
+    assert all(selector in orchestrator for selector in ORCHESTRATOR_CLAIMABLE_SELECTORS)
+    assert "+incr" not in orchestrator and "+decr" not in orchestrator
+    default = users["default"]
+    assert "%W~task.claimable_sequence_v1:*" in default
+    assert "%W~task.claimable_v1:*" in default
+    assert "%R~task.claimable" not in default and "%RW~task.claimable" not in default
+    assert "+incr" not in default and "+decr" not in default
     assert "%R~agent.ids" in orchestrator
     assert "%R~agent.state:*" in orchestrator
     assert "(+rpush ~agent.tasks.general ~agent.tasks.research ~agent.tasks.analysis)" in orchestrator
