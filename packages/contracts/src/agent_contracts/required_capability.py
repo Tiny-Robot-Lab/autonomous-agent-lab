@@ -16,6 +16,18 @@ ALLOWED_REQUIRED_CAPABILITIES: frozenset[str] = frozenset({
 })
 
 
+def normalize_required_capability(value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("required_capability must be a non-empty string")
+    capability = value.strip()
+    if capability not in ALLOWED_REQUIRED_CAPABILITIES:
+        raise ValueError(
+            f"Unrecognized required_capability '{capability}'; "
+            f"must be one of {sorted(ALLOWED_REQUIRED_CAPABILITIES)}"
+        )
+    return capability
+
+
 @dataclass(frozen=True)
 class RequiredCapabilityRecord:
     """Immutable authoritative record of a task's required capability.
@@ -43,14 +55,11 @@ class RequiredCapabilityRecord:
             raise ValueError("task_id must be a non-empty string")
         object.__setattr__(self, "task_id", self.task_id.strip())
 
-        if not isinstance(self.required_capability, str) or not self.required_capability.strip():
-            raise ValueError("required_capability must be a non-empty string")
-        clean_cap = self.required_capability.strip()
-        if clean_cap not in ALLOWED_REQUIRED_CAPABILITIES:
-            raise ValueError(
-                f"Unrecognized required_capability '{clean_cap}'; must be one of {sorted(ALLOWED_REQUIRED_CAPABILITIES)}"
-            )
-        object.__setattr__(self, "required_capability", clean_cap)
+        object.__setattr__(
+            self,
+            "required_capability",
+            normalize_required_capability(self.required_capability),
+        )
 
         if not isinstance(self.created_at, str) or not self.created_at.strip():
             raise ValueError("created_at must be a non-empty string")

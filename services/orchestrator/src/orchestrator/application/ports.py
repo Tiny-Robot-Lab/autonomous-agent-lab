@@ -6,6 +6,7 @@ from agent_contracts import (
     ASSIGNMENT_YIELD_CONTRACT_VERSION,
     DELEGATION_GRANT_CONTRACT_VERSION,
     DELEGATION_GRANT_V2_CONTRACT_VERSION,
+    MAX_CLAIMABLE_READ_LIMIT,
     MAX_RECOVERY_DECISION_ID_BYTES,
     MAX_WAVE_IDENTIFIER_BYTES,
     WAVE_YIELD_CONTRACT_VERSION,
@@ -15,6 +16,7 @@ from agent_contracts import (
     AgentEvent,
     AssignmentCompletionRecord,
     AssignmentYieldRecord,
+    ClaimableWorkCandidate,
     ClaimExpiryRecord,
     CompletionCommand,
     CompletionRecord,
@@ -142,6 +144,35 @@ class WaveAlreadyResolvedError(DelegationConflictError):
 
 class WaveCancellationConflictError(DelegationConflictError):
     """Raised when a wave cancellation command conflicts with an existing cancellation decision."""
+
+
+class ClaimableWorkIndexCorruptionError(RuntimeError):
+    """Raised when a derived claimable-work index entry is structurally corrupt."""
+
+
+class ClaimableWorkIndexWriteError(RuntimeError):
+    """Raised when an index write fails after its sequence allocation is rolled back."""
+
+
+@runtime_checkable
+class ClaimableWorkIndex(Protocol):
+    """Narrow port for non-authoritative, capability-indexed task candidates."""
+
+    async def add_membership(
+        self, capability: str, task_id: str
+    ) -> tuple[ClaimableWorkCandidate, bool]:
+        """Add a candidate atomically; the boolean is true only for a new member."""
+        ...
+
+    async def remove_membership(self, capability: str, task_id: str) -> bool:
+        """Remove a candidate idempotently; return whether it was present."""
+        ...
+
+    async def read_candidates(
+        self, capability: str, limit: int = MAX_CLAIMABLE_READ_LIMIT
+    ) -> tuple[ClaimableWorkCandidate, ...]:
+        """Read a bounded ordered page without authoritative reads or mutations."""
+        ...
 
 
 @runtime_checkable

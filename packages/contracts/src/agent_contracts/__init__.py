@@ -22,6 +22,15 @@ from .claim_expiry import (
     CLAIM_EXPIRY_CONTRACT_VERSION,
     ClaimExpiryRecord,
 )
+from .claimable_work import (
+    CLAIMABLE_WORK_CONTRACT_VERSION,
+    MAX_CLAIMABLE_READ_LIMIT,
+    MAX_CLAIMABLE_SEQUENCE,
+    MAX_CLAIMABLE_TASK_ID_BYTES,
+    ClaimableWorkCandidate,
+    validate_claimable_read_limit,
+    validate_claimable_task_id,
+)
 from .continuation_context import (
     ALLOWED_V2_CONTEXT_WAVE_RESOLUTIONS,
     CONTINUATION_CONTEXT_CONTRACT_VERSION,
@@ -172,6 +181,7 @@ from .required_capability import (
     ALLOWED_REQUIRED_CAPABILITIES,
     REQUIRED_CAPABILITY_CONTRACT_VERSION,
     RequiredCapabilityRecord,
+    normalize_required_capability,
 )
 from .results import InferenceResponse, TaskResult
 from .root_authority import RootAuthorityRecord
@@ -363,6 +373,7 @@ __all__ = [
     "ASSIGNMENT_YIELD_CONTRACT_VERSION",
     "CANONICAL_TERMINAL_BARRIER_CHILD_STATES",
     "CHILD_LIFECYCLE_STATUSES",
+    "CLAIMABLE_WORK_CONTRACT_VERSION",
     "CLAIM_EXPIRY_CONTRACT_VERSION",
     "CLAIM_TIMED_OUT_SAFE_SUMMARY",
     "COMPLETION_FORBIDDEN_AUTHORITY_FIELDS",
@@ -389,6 +400,9 @@ __all__ = [
     "LOCAL_UNAUTHENTICATED_HOSTS",
     "MAX_ACCEPTED_WAVE_BYTES",
     "MAX_CHILD_INTENT_BYTES",
+    "MAX_CLAIMABLE_READ_LIMIT",
+    "MAX_CLAIMABLE_SEQUENCE",
+    "MAX_CLAIMABLE_TASK_ID_BYTES",
     "MAX_COMPLETION_COMMAND_ID_LENGTH",
     "MAX_COMPLETION_RESULT_BYTES",
     "MAX_CONTINUATION_BYTES",
@@ -481,6 +495,7 @@ __all__ = [
     "ChildTaskExecutionMaterial",
     "ClaimExpiryRecord",
     "ClaimTaskResponse",
+    "ClaimableWorkCandidate",
     "CompletionCommand",
     "CompletionRecord",
     "CompletionResponse",
@@ -596,6 +611,7 @@ __all__ = [
     "freeze_value",
     "is_credential_bearing_key",
     "normalize_canonical_utc_timestamp",
+    "normalize_required_capability",
     "normalize_trace_field_key",
     "parse_health_probe_timeout",
     "parse_heartbeat_interval",
@@ -609,6 +625,8 @@ __all__ = [
     "trace_attempt_identity_key",
     "trace_telemetry_to_history_status",
     "trace_transition_identity_key",
+    "validate_claimable_read_limit",
+    "validate_claimable_task_id",
     "validate_lifecycle_status",
     "validate_redis_password",
     "validate_redis_url",

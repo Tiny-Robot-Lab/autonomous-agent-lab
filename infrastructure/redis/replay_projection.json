@@ -5,7 +5,7 @@
     "entrypoint_canonical": true,
     "template": true
   },
-  "default_rule": "user default off resetpass resetkeys resetchannels -@all +select (+set %W~task.registration:* %W~task.status:* %W~task.lineage:* %W~task.input:* %W~task.authority:* %W~task.authority_grant:* %W~task.required_capability:* %W~task.artifact:* %W~task.continuation:* %W~task.continuation_latest:* %W~task.claim:* %W~task.claim_deadline:* %W~task.claim_expiry:* %W~task.fence:* %W~task.delegation_proposal:* %W~task.delegation_wave_proposal:* %W~task.delegation_wave:* %W~task.delegation_wave_resolution:* %W~task.delegation_wave_cancellation:* %W~task.delegation_wave_cancellation_ref:* %W~task.assignment_yield:* %W~task.completion:* %W~task.outcome:* %W~task.result:* %W~task.assignment_completion:* %W~task.child_completion:* %W~task.recovery_decision:*) (+del %W~task.claim:*) (+sadd %W~task.children:* %W~task.artifacts:* %W~task.consumed_waves:* %W~task.consumed_grants:* %W~task.delegation_decisions:* %W~task.recovery_decisions:*) (+rpush %W~agent.hints.general %W~agent.hints.research %W~agent.hints.analysis %W~agent.tasks.general %W~agent.tasks.research %W~agent.tasks.analysis) (+xadd %W~agent.events)",
+  "default_rule": "user default off resetpass resetkeys resetchannels -@all +select (+set %W~task.registration:* %W~task.status:* %W~task.lineage:* %W~task.input:* %W~task.authority:* %W~task.authority_grant:* %W~task.required_capability:* %W~task.artifact:* %W~task.continuation:* %W~task.continuation_latest:* %W~task.claim:* %W~task.claim_deadline:* %W~task.claim_expiry:* %W~task.fence:* %W~task.delegation_proposal:* %W~task.delegation_wave_proposal:* %W~task.delegation_wave:* %W~task.delegation_wave_resolution:* %W~task.delegation_wave_cancellation:* %W~task.delegation_wave_cancellation_ref:* %W~task.assignment_yield:* %W~task.completion:* %W~task.outcome:* %W~task.result:* %W~task.assignment_completion:* %W~task.child_completion:* %W~task.recovery_decision:* %W~task.claimable_sequence_v1:*) (+zadd %W~task.claimable_v1:*) (+del %W~task.claim:*) (+sadd %W~task.children:* %W~task.artifacts:* %W~task.consumed_waves:* %W~task.consumed_grants:* %W~task.delegation_decisions:* %W~task.recovery_decisions:*) (+rpush %W~agent.hints.general %W~agent.hints.research %W~agent.hints.analysis %W~agent.tasks.general %W~agent.tasks.research %W~agent.tasks.analysis) (+xadd %W~agent.events)",
   "excluded_pairs": [
     {
       "pair": [
@@ -87,6 +87,14 @@
       ],
       "reason": "single-effect Lua",
       "script": "SAVE_TASK_INPUT_LUA"
+    },
+    {
+      "pair": [
+        "ZREM",
+        "task.claimable_v1:*"
+      ],
+      "reason": "single-effect Lua",
+      "script": "REMOVE_CLAIMABLE_WORK_MEMBERSHIP_LUA"
     }
   ],
   "governed_contract": {
@@ -886,6 +894,43 @@
       ],
       "path_sensitive": true,
       "worst_case_mutations": 1
+    },
+    "ADD_CLAIMABLE_WORK_MEMBERSHIP_LUA": {
+      "classification": "multi-effect",
+      "conditional_sites": 0,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.claimable_v1:*"
+        ],
+        "2": [
+          "task.claimable_sequence_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [
+        {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_key",
+          "keys_index": 2
+        },
+        {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "index_key",
+          "keys_index": 1
+        }
+      ],
+      "path_sensitive": true,
+      "worst_case_mutations": 2
     },
     "CANCEL_DELEGATION_WAVE_LUA": {
       "classification": "multi-effect",
@@ -2766,6 +2811,31 @@
       "path_sensitive": true,
       "worst_case_mutations": 6
     },
+    "REMOVE_CLAIMABLE_WORK_MEMBERSHIP_LUA": {
+      "classification": "single-effect",
+      "conditional_sites": 0,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.claimable_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "index_key",
+          "keys_index": 1
+        }
+      ],
+      "path_sensitive": true,
+      "worst_case_mutations": 0
+    },
     "RESOLVE_EXPIRED_CLAIM_LUA": {
       "classification": "multi-effect",
       "conditional_sites": 0,
@@ -3284,6 +3354,7 @@
     "SET:task.claim:*",
     "SET:task.claim_deadline:*",
     "SET:task.claim_expiry:*",
+    "SET:task.claimable_sequence_v1:*",
     "SET:task.completion:*",
     "SET:task.continuation:*",
     "SET:task.continuation_latest:*",
@@ -3302,7 +3373,8 @@
     "SET:task.required_capability:*",
     "SET:task.result:*",
     "SET:task.status:*",
-    "XADD:agent.events"
+    "XADD:agent.events",
+    "ZADD:task.claimable_v1:*"
   ],
   "rule_model": {
     "has_select": true,
@@ -3336,6 +3408,7 @@
         "task.claim:*",
         "task.claim_deadline:*",
         "task.claim_expiry:*",
+        "task.claimable_sequence_v1:*",
         "task.completion:*",
         "task.continuation:*",
         "task.continuation_latest:*",
@@ -3357,6 +3430,9 @@
       ],
       "XADD": [
         "agent.events"
+      ],
+      "ZADD": [
+        "task.claimable_v1:*"
       ]
     }
   },
