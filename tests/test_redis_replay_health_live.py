@@ -399,6 +399,7 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
         ActiveClaim,
         ArtifactReference,
         AssignmentYieldRecord,
+        ClaimedUnacknowledgedDelivery,
         CompletionCommand,
         DelegationGrant,
         DelegationGrantV2,
@@ -406,6 +407,7 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
         DelegationWaveProposalItem,
         DelegationWaveProposalRecord,
         DelegationWaveProposalRequest,
+        PendingDispatchIntent,
         RecoveryDecisionCommand,
         RootAuthorityRecord,
         StageArtifact,
@@ -420,8 +422,17 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
         compute_wave_proposal_fingerprint,
         derive_wave_deadline,
     )
-    from orchestrator.application.ports import ClaimableWorkIndexWriteError
+    from orchestrator.application.ports import (
+        ClaimableWorkIndexWriteError,
+        ReachabilityRecordWriteError,
+    )
     from orchestrator.infrastructure.redis_adapter import RedisGateway
+    from orchestrator.infrastructure.redis_keys import (
+        delivery_expiry_index_key,
+        delivery_expiry_member,
+        delivery_expiry_record_key,
+        pending_dispatch_record_key,
+    )
 
     async def main() -> None:
         gw_legacy = RedisGateway(
@@ -1127,6 +1138,49 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
             assert inserted and removed.sequence == 2
             assert await gw.remove_membership("general", "task-env-removed")
 
+            pending_intent = PendingDispatchIntent(
+                version=1,
+                task_id="task-env-pending-intent",
+                required_capability="research",
+            )
+            pending_to_clear = PendingDispatchIntent(
+                version=1,
+                task_id="task-env-pending-cleared",
+                required_capability="general",
+            )
+            assert await gw.establish_pending_dispatch(pending_intent)
+            assert not await gw.establish_pending_dispatch(pending_intent)
+            assert await gw.establish_pending_dispatch(pending_to_clear)
+            assert await gw.clear_pending_dispatch(pending_to_clear)
+            assert await gw.read_pending_dispatch("research") == (pending_intent,)
+
+            due_delivery = ClaimedUnacknowledgedDelivery(
+                version=1,
+                task_id="task-env-delivery-due",
+                assignment_id="assign-env-delivery-due",
+                fencing_epoch=8,
+                delivery_expires_at=t0,
+                prior_claimable_status="pending",
+                required_capability="analysis",
+            )
+            delivery_to_clear = ClaimedUnacknowledgedDelivery(
+                version=1,
+                task_id="task-env-delivery-cleared",
+                assignment_id="assign-env-delivery-cleared",
+                fencing_epoch=9,
+                delivery_expires_at=future_lease,
+                prior_claimable_status="resumable",
+                required_capability="general",
+                continuation_version=2,
+            )
+            assert await gw.establish_delivery_expiry(due_delivery)
+            assert not await gw.establish_delivery_expiry(due_delivery)
+            assert await gw.establish_delivery_expiry(delivery_to_clear)
+            assert await gw.clear_delivery_expiry(delivery_to_clear)
+            assert await gw.read_due_delivery_expiries("analysis", t0) == (
+                due_delivery,
+            )
+
             admin = fixture_admin_client(cluster.redis_url)
             username = "fixture-claimable-no-zadd"
             password = secrets.token_urlsafe(24)
@@ -1141,6 +1195,61 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
                     await restricted.add_membership("general", "task-env-rejected")
                 assert await admin.get("task.claimable_sequence_v1:general") == "3"
                 assert await admin.zscore("task.claimable_v1:general", "task-env-rejected") is None
+            finally:
+                await restricted.aclose()
+                assert await admin.execute_command("ACL", "DELUSER", username) == 1
+
+            username = "fixture-reachability-no-set"
+            password = secrets.token_urlsafe(24)
+            restricted = RedisGateway(cluster.redis_url, username=username, password=password)
+            rollback_intent = PendingDispatchIntent(
+                version=1,
+                task_id="task-env-reachability-rollback",
+                required_capability="general",
+            )
+            try:
+                await admin.execute_command(
+                    "ACL", "SETUSER", username, "on", f">{password}", "resetkeys",
+                    "resetchannels", "-@all", "+eval", "+type", "+zscore", "+get",
+                    "+zadd", "+zrem", "~task.pending_dispatch_v1:*",
+                    "~task.pending_dispatch_record_v1:*", "~task.delivery_expiry_v1:*",
+                    "~task.delivery_expiry_record_v1:*",
+                )
+                with pytest.raises(ReachabilityRecordWriteError):
+                    await restricted.establish_pending_dispatch(rollback_intent)
+                rollback_delivery = ClaimedUnacknowledgedDelivery(
+                    version=1,
+                    task_id="task-env-delivery-rollback",
+                    assignment_id="assign-env-delivery-rollback",
+                    fencing_epoch=10,
+                    delivery_expires_at=t0,
+                    prior_claimable_status="pending",
+                    required_capability="general",
+                )
+                with pytest.raises(ReachabilityRecordWriteError):
+                    await restricted.establish_delivery_expiry(rollback_delivery)
+                assert await admin.zscore(
+                    "task.pending_dispatch_v1:general",
+                    rollback_intent.task_id,
+                ) is None
+                assert await admin.get(
+                    pending_dispatch_record_key(rollback_intent.task_id)
+                ) is None
+                assert await admin.zscore(
+                    delivery_expiry_index_key("general"),
+                    delivery_expiry_member(
+                        rollback_delivery.task_id,
+                        rollback_delivery.assignment_id,
+                        rollback_delivery.fencing_epoch,
+                    ),
+                ) is None
+                assert await admin.get(
+                    delivery_expiry_record_key(
+                        rollback_delivery.task_id,
+                        rollback_delivery.assignment_id,
+                        rollback_delivery.fencing_epoch,
+                    )
+                ) is None
             finally:
                 await restricted.aclose()
                 assert await admin.execute_command("ACL", "DELUSER", username) == 1
@@ -1359,6 +1468,33 @@ def test_production_envelope_subtraction_matrix() -> None:
                 if command is None:
                     assert denial_at == -1, f"full ACL replay denied:\n{log_text}"
                     assert hc_res.returncode == 0, hc_res.combined
+                    from agent_contracts import (
+                        ClaimedUnacknowledgedDelivery,
+                        PendingDispatchIntent,
+                        timestamp_to_epoch_microseconds,
+                    )
+                    from orchestrator.infrastructure.redis_keys import (
+                        delivery_expiry_index_key,
+                        delivery_expiry_member,
+                        delivery_expiry_record_key,
+                        pending_dispatch_index_key,
+                        pending_dispatch_record_key,
+                    )
+
+                    expected_pending = PendingDispatchIntent(
+                        version=1,
+                        task_id="task-env-pending-intent",
+                        required_capability="research",
+                    )
+                    expected_delivery = ClaimedUnacknowledgedDelivery(
+                        version=1,
+                        task_id="task-env-delivery-due",
+                        assignment_id="assign-env-delivery-due",
+                        fencing_epoch=8,
+                        delivery_expires_at="2026-11-24T12:00:00.000000Z",
+                        prior_claimable_status="pending",
+                        required_capability="analysis",
+                    )
                     assert _replay_admin_command(
                         cname, cluster.admin_secret, "GET", "task.claimable_sequence_v1:general"
                     ) == "3"
@@ -1366,6 +1502,51 @@ def test_production_envelope_subtraction_matrix() -> None:
                         cname, cluster.admin_secret, "ZRANGE", "task.claimable_v1:general",
                         "0", "-1", "WITHSCORES",
                     ) == [["task-env-claimable", 1]]
+                    assert _replay_admin_command(
+                        cname,
+                        cluster.admin_secret,
+                        "GET",
+                        pending_dispatch_record_key(expected_pending.task_id),
+                    ) == expected_pending.to_json()
+                    assert _replay_admin_command(
+                        cname,
+                        cluster.admin_secret,
+                        "ZRANGE",
+                        pending_dispatch_index_key(expected_pending.required_capability),
+                        "0",
+                        "-1",
+                        "WITHSCORES",
+                    ) == [[expected_pending.task_id, 0]]
+                    assert _replay_admin_command(
+                        cname,
+                        cluster.admin_secret,
+                        "GET",
+                        delivery_expiry_record_key(
+                            expected_delivery.task_id,
+                            expected_delivery.assignment_id,
+                            expected_delivery.fencing_epoch,
+                        ),
+                    ) == expected_delivery.to_json()
+                    assert _replay_admin_command(
+                        cname,
+                        cluster.admin_secret,
+                        "ZRANGE",
+                        delivery_expiry_index_key(expected_delivery.required_capability),
+                        "0",
+                        "-1",
+                        "WITHSCORES",
+                    ) == [
+                        [
+                            delivery_expiry_member(
+                                expected_delivery.task_id,
+                                expected_delivery.assignment_id,
+                                expected_delivery.fencing_epoch,
+                            ),
+                            timestamp_to_epoch_microseconds(
+                                expected_delivery.delivery_expires_at
+                            ),
+                        ]
+                    ]
                 else:
                     assert denial_at != -1 and denial_at < ready_at, (
                         f"{case_name}: expected pre-readiness NOPERM/CRITICAL denial:\n{log_text}"

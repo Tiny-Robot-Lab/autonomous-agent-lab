@@ -5,7 +5,7 @@
     "entrypoint_canonical": true,
     "template": true
   },
-  "default_rule": "user default off resetpass resetkeys resetchannels -@all +select (+set %W~task.registration:* %W~task.status:* %W~task.lineage:* %W~task.input:* %W~task.authority:* %W~task.authority_grant:* %W~task.required_capability:* %W~task.artifact:* %W~task.continuation:* %W~task.continuation_latest:* %W~task.claim:* %W~task.claim_deadline:* %W~task.claim_expiry:* %W~task.fence:* %W~task.delegation_proposal:* %W~task.delegation_wave_proposal:* %W~task.delegation_wave:* %W~task.delegation_wave_resolution:* %W~task.delegation_wave_cancellation:* %W~task.delegation_wave_cancellation_ref:* %W~task.assignment_yield:* %W~task.completion:* %W~task.outcome:* %W~task.result:* %W~task.assignment_completion:* %W~task.child_completion:* %W~task.recovery_decision:* %W~task.claimable_sequence_v1:*) (+zadd %W~task.claimable_v1:*) (+del %W~task.claim:*) (+sadd %W~task.children:* %W~task.artifacts:* %W~task.consumed_waves:* %W~task.consumed_grants:* %W~task.delegation_decisions:* %W~task.recovery_decisions:*) (+rpush %W~agent.hints.general %W~agent.hints.research %W~agent.hints.analysis %W~agent.tasks.general %W~agent.tasks.research %W~agent.tasks.analysis) (+xadd %W~agent.events)",
+  "default_rule": "user default off resetpass resetkeys resetchannels -@all +select (+set %W~task.registration:* %W~task.status:* %W~task.lineage:* %W~task.input:* %W~task.authority:* %W~task.authority_grant:* %W~task.required_capability:* %W~task.artifact:* %W~task.continuation:* %W~task.continuation_latest:* %W~task.claim:* %W~task.claim_deadline:* %W~task.claim_expiry:* %W~task.fence:* %W~task.delegation_proposal:* %W~task.delegation_wave_proposal:* %W~task.delegation_wave:* %W~task.delegation_wave_resolution:* %W~task.delegation_wave_cancellation:* %W~task.delegation_wave_cancellation_ref:* %W~task.assignment_yield:* %W~task.completion:* %W~task.outcome:* %W~task.result:* %W~task.assignment_completion:* %W~task.child_completion:* %W~task.recovery_decision:* %W~task.claimable_sequence_v1:* %W~task.pending_dispatch_record_v1:* %W~task.delivery_expiry_record_v1:*) (+zadd %W~task.claimable_v1:* %W~task.pending_dispatch_v1:* %W~task.delivery_expiry_v1:*) (+del %W~task.claim:*) (+sadd %W~task.children:* %W~task.artifacts:* %W~task.consumed_waves:* %W~task.consumed_grants:* %W~task.delegation_decisions:* %W~task.recovery_decisions:*) (+rpush %W~agent.hints.general %W~agent.hints.research %W~agent.hints.analysis %W~agent.tasks.general %W~agent.tasks.research %W~agent.tasks.analysis) (+xadd %W~agent.events) (+zrem %W~task.pending_dispatch_v1:* %W~task.delivery_expiry_v1:*)",
   "excluded_pairs": [
     {
       "pair": [
@@ -95,6 +95,22 @@
       ],
       "reason": "single-effect Lua",
       "script": "REMOVE_CLAIMABLE_WORK_MEMBERSHIP_LUA"
+    },
+    {
+      "pair": [
+        "ZREM",
+        "task.delivery_expiry_v1:*"
+      ],
+      "reason": "single-effect Lua",
+      "script": "CLEAR_DELIVERY_EXPIRY_LUA"
+    },
+    {
+      "pair": [
+        "ZREM",
+        "task.pending_dispatch_v1:*"
+      ],
+      "reason": "single-effect Lua",
+      "script": "CLEAR_PENDING_DISPATCH_LUA"
     }
   ],
   "governed_contract": {
@@ -1324,6 +1340,62 @@
       "path_sensitive": true,
       "worst_case_mutations": 4
     },
+    "CLEAR_DELIVERY_EXPIRY_LUA": {
+      "classification": "single-effect",
+      "conditional_sites": 0,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "2": [
+          "task.delivery_expiry_record_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "index_key",
+          "keys_index": 1
+        }
+      ],
+      "path_sensitive": true,
+      "worst_case_mutations": 1
+    },
+    "CLEAR_PENDING_DISPATCH_LUA": {
+      "classification": "single-effect",
+      "conditional_sites": 0,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "2": [
+          "task.pending_dispatch_record_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "index_key",
+          "keys_index": 1
+        }
+      ],
+      "path_sensitive": true,
+      "worst_case_mutations": 1
+    },
     "COMPLETE_TURN_LUA": {
       "classification": "multi-effect",
       "conditional_sites": 4,
@@ -1838,6 +1910,98 @@
       ],
       "path_sensitive": true,
       "worst_case_mutations": 23
+    },
+    "ESTABLISH_DELIVERY_EXPIRY_LUA": {
+      "classification": "multi-effect",
+      "conditional_sites": 1,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "2": [
+          "task.delivery_expiry_record_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [
+        {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "index_key",
+          "keys_index": 1
+        },
+        {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.delivery_expiry_record_v1:*"
+          ],
+          "key": "record_key",
+          "keys_index": 2
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "index_key",
+          "keys_index": 1
+        }
+      ],
+      "path_sensitive": true,
+      "worst_case_mutations": 3
+    },
+    "ESTABLISH_PENDING_DISPATCH_LUA": {
+      "classification": "multi-effect",
+      "conditional_sites": 1,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "2": [
+          "task.pending_dispatch_record_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [
+        {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "index_key",
+          "keys_index": 1
+        },
+        {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.pending_dispatch_record_v1:*"
+          ],
+          "key": "record_key",
+          "keys_index": 2
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.pending_dispatch_v1:*"
+          ],
+          "key": "index_key",
+          "keys_index": 1
+        }
+      ],
+      "path_sensitive": true,
+      "worst_case_mutations": 3
     },
     "EVALUATE_WAVE_TIMEOUT_LUA": {
       "classification": "multi-effect",
@@ -2623,6 +2787,42 @@
       "path_sensitive": true,
       "worst_case_mutations": 19
     },
+    "READ_DUE_DELIVERY_EXPIRIES_LUA": {
+      "classification": "single-effect",
+      "conditional_sites": 0,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "2": [
+          "task.delivery_expiry_record_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [],
+      "path_sensitive": true,
+      "worst_case_mutations": 0
+    },
+    "READ_PENDING_DISPATCH_LUA": {
+      "classification": "single-effect",
+      "conditional_sites": 0,
+      "has_dynamic_mutation": false,
+      "has_mutating_loop": false,
+      "invocation_families": {
+        "1": [
+          "task.pending_dispatch_v1:*"
+        ],
+        "2": [
+          "task.pending_dispatch_record_v1:*"
+        ]
+      },
+      "invoked_in_outer_transaction": false,
+      "mutations": [],
+      "path_sensitive": true,
+      "worst_case_mutations": 0
+    },
     "READ_RESUMED_CONTINUATION_V2_LUA": {
       "classification": "single-effect",
       "conditional_sites": 0,
@@ -3364,17 +3564,23 @@
     "SET:task.delegation_wave_cancellation_ref:*",
     "SET:task.delegation_wave_proposal:*",
     "SET:task.delegation_wave_resolution:*",
+    "SET:task.delivery_expiry_record_v1:*",
     "SET:task.fence:*",
     "SET:task.input:*",
     "SET:task.lineage:*",
     "SET:task.outcome:*",
+    "SET:task.pending_dispatch_record_v1:*",
     "SET:task.recovery_decision:*",
     "SET:task.registration:*",
     "SET:task.required_capability:*",
     "SET:task.result:*",
     "SET:task.status:*",
     "XADD:agent.events",
-    "ZADD:task.claimable_v1:*"
+    "ZADD:task.claimable_v1:*",
+    "ZADD:task.delivery_expiry_v1:*",
+    "ZADD:task.pending_dispatch_v1:*",
+    "ZREM:task.delivery_expiry_v1:*",
+    "ZREM:task.pending_dispatch_v1:*"
   ],
   "rule_model": {
     "has_select": true,
@@ -3418,10 +3624,12 @@
         "task.delegation_wave_cancellation_ref:*",
         "task.delegation_wave_proposal:*",
         "task.delegation_wave_resolution:*",
+        "task.delivery_expiry_record_v1:*",
         "task.fence:*",
         "task.input:*",
         "task.lineage:*",
         "task.outcome:*",
+        "task.pending_dispatch_record_v1:*",
         "task.recovery_decision:*",
         "task.registration:*",
         "task.required_capability:*",
@@ -3432,7 +3640,13 @@
         "agent.events"
       ],
       "ZADD": [
-        "task.claimable_v1:*"
+        "task.claimable_v1:*",
+        "task.delivery_expiry_v1:*",
+        "task.pending_dispatch_v1:*"
+      ],
+      "ZREM": [
+        "task.delivery_expiry_v1:*",
+        "task.pending_dispatch_v1:*"
       ]
     }
   },

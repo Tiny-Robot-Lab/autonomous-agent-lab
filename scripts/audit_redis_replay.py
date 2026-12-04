@@ -116,7 +116,7 @@ FORBIDDEN_DEFAULT_TOKENS = (
     " nopass",
 )
 
-SELECT_COMMANDS = {"SET", "DEL", "SADD", "RPUSH", "XADD", "ZADD"}
+SELECT_COMMANDS = {"SET", "DEL", "SADD", "RPUSH", "XADD", "ZADD", "ZREM"}
 SELECTOR_FAMILY_RE = re.compile(r"^task\.[A-Za-z0-9_]+:\*$|^agent\.[A-Za-z0-9_.]+$")
 
 # Names that always denote the authoritative dispatch capability inside key
@@ -201,7 +201,7 @@ class _KeyEvaluator:
     Understands string constants, f-strings, local name assignments (unions
     over every static assignment, so if/else variants are all covered), the
     governed capability-to-destination contract, and the two fixed
-    claimable-work key builders. Anything else fails closed.
+    claimable-work and reachability key builders. Anything else fails closed.
     """
 
     def __init__(
@@ -279,6 +279,33 @@ class _KeyEvaluator:
                     f"task.claimable_sequence_v1:{capability}"
                     for capability in sorted(self._contract_map)
                 )
+            elif (
+                isinstance(assignment, ast.Call)
+                and isinstance(assignment.func, ast.Name)
+                and assignment.func.id
+                in {"pending_dispatch_index_key", "delivery_expiry_index_key"}
+            ):
+                family = (
+                    "pending_dispatch_v1"
+                    if assignment.func.id == "pending_dispatch_index_key"
+                    else "delivery_expiry_v1"
+                )
+                rendered.extend(
+                    f"task.{family}:{capability}"
+                    for capability in sorted(self._contract_map)
+                )
+            elif (
+                isinstance(assignment, ast.Call)
+                and isinstance(assignment.func, ast.Name)
+                and assignment.func.id
+                in {"pending_dispatch_record_key", "delivery_expiry_record_key"}
+            ):
+                family = (
+                    "pending_dispatch_record_v1"
+                    if assignment.func.id == "pending_dispatch_record_key"
+                    else "delivery_expiry_record_v1"
+                )
+                rendered.append(f"task.{family}:{{*}}")
             else:
                 raise ReplayAuditError(f"key assignment is not a static string: {name!r}")
         if not rendered:

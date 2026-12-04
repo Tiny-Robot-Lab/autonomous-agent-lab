@@ -63,12 +63,26 @@ ORCHESTRATOR_TASK_PATTERNS = {
     "~task.routing:*",
     "~task.claimable_v1:*",
     "~task.claimable_sequence_v1:*",
+    "~task.pending_dispatch_v1:*",
+    "~task.pending_dispatch_record_v1:*",
+    "~task.delivery_expiry_v1:*",
+    "~task.delivery_expiry_record_v1:*",
 }
 ORCHESTRATOR_CLAIMABLE_SELECTORS = {
     "(+zadd ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
     "(+zrem ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
     "(+zrange ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
     "(+zscore ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
+}
+ORCHESTRATOR_REACHABILITY_SELECTORS = {
+    "(+zadd ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
+    "(+zrem ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
+    "(+zrange ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
+    "(+zscore ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
+    "(+zadd ~task.delivery_expiry_v1:general ~task.delivery_expiry_v1:research ~task.delivery_expiry_v1:analysis)",
+    "(+zrem ~task.delivery_expiry_v1:general ~task.delivery_expiry_v1:research ~task.delivery_expiry_v1:analysis)",
+    "(+zrangebyscore ~task.delivery_expiry_v1:general ~task.delivery_expiry_v1:research ~task.delivery_expiry_v1:analysis)",
+    "(+zscore ~task.delivery_expiry_v1:general ~task.delivery_expiry_v1:research ~task.delivery_expiry_v1:analysis)",
 }
 ORCHESTRATOR_COMMANDS = {
     "+eval",
@@ -196,10 +210,18 @@ def test_runtime_acl_selectors_and_orchestrator_policy_match_audit() -> None:
     assert ORCHESTRATOR_COMMANDS <= set(orchestrator.split())
     assert ORCHESTRATOR_TASK_PATTERNS <= set(orchestrator.split())
     assert all(selector in orchestrator for selector in ORCHESTRATOR_CLAIMABLE_SELECTORS)
+    assert all(selector in orchestrator for selector in ORCHESTRATOR_REACHABILITY_SELECTORS)
     assert "+incr" not in orchestrator and "+decr" not in orchestrator
     default = users["default"]
     assert "%W~task.claimable_sequence_v1:*" in default
     assert "%W~task.claimable_v1:*" in default
+    for family in (
+        "task.pending_dispatch_v1:*",
+        "task.pending_dispatch_record_v1:*",
+        "task.delivery_expiry_v1:*",
+        "task.delivery_expiry_record_v1:*",
+    ):
+        assert f"%W~{family}" in default
     assert "%R~task.claimable" not in default and "%RW~task.claimable" not in default
     assert "+incr" not in default and "+decr" not in default
     assert "%R~agent.ids" in orchestrator

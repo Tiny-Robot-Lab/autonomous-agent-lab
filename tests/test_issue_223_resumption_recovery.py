@@ -1830,7 +1830,7 @@ def test_ast_all_eval_calls_in_try_blocks() -> None:
     visitor = EvalVisitor()
     visitor.visit(tree)
 
-    assert len(visitor.eval_calls) == 28, f"Expected 28 direct eval calls, found {len(visitor.eval_calls)}"
+    assert len(visitor.eval_calls) == 34, f"Expected 34 direct eval calls, found {len(visitor.eval_calls)}"
 
     messages: list[str] = []
     for call in visitor.eval_calls:
@@ -1854,7 +1854,11 @@ def test_ast_all_eval_calls_in_try_blocks() -> None:
                                 )
                                 assert (
                                     isinstance(stmt.exc, ast.Call)
-                                    and stmt.exc.func.id == "CorruptAuthoritativeRecordError"
+                                    and stmt.exc.func.id
+                                    in {
+                                        "CorruptAuthoritativeRecordError",
+                                        "ReachabilityRecordCorruptionError",
+                                    }
                                 ), f"eval at line {call.lineno} does not raise CorruptAuthoritativeRecordError"
                                 arg = stmt.exc.args[0]
                                 assert isinstance(arg, ast.Constant), (
@@ -1871,7 +1875,7 @@ def test_ast_all_eval_calls_in_try_blocks() -> None:
                 break
         assert "ResponseError" in caught_types and handler_found, f"eval at line {call.lineno} does not catch ResponseError"
 
-    assert len(messages) == 28
+    assert len(messages) == 34
 
 
 @pytest.mark.anyio

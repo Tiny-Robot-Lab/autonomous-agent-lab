@@ -14,6 +14,7 @@ from agent_contracts import (
     CONTINUATION_V2_STATE_RELEASED,
     MAX_CLAIMABLE_READ_LIMIT,
     MAX_CLAIMABLE_SEQUENCE,
+    MAX_REACHABILITY_READ_LIMIT,
     MAX_WAVE_CHILDREN,
     MIN_WAVE_CHILDREN,
     AcceptedDelegationWave,
@@ -22,6 +23,7 @@ from agent_contracts import (
     AssignmentCompletionRecord,
     AssignmentYieldRecord,
     ClaimableWorkCandidate,
+    ClaimedUnacknowledgedDelivery,
     ClaimExpiryRecord,
     CompletionCommand,
     CompletionRecord,
@@ -31,6 +33,7 @@ from agent_contracts import (
     DelegationWaveProposalRecord,
     FallbackTransition,
     InferenceExecutionTelemetry,
+    PendingDispatchIntent,
     RecoveryDecisionCommand,
     RecoveryDecisionRecord,
     RedisConnectionConfig,
@@ -62,8 +65,10 @@ from agent_contracts import (
     normalize_canonical_utc_timestamp,
     normalize_required_capability,
     resolve_client_connection_kwargs,
+    timestamp_to_epoch_microseconds,
     validate_claimable_read_limit,
     validate_claimable_task_id,
+    validate_reachability_read_limit,
 )
 from redis.exceptions import AuthenticationError, NoPermissionError, ResponseError
 
@@ -85,6 +90,9 @@ from orchestrator.application.ports import (
     FencingEpochRaceError,
     GrantAlreadyConsumedError,
     InvalidClaimProofError,
+    ReachabilityRecordConflictError,
+    ReachabilityRecordCorruptionError,
+    ReachabilityRecordWriteError,
     RecoveryConflictError,
     RecoveryPreconditionFailedError,
     TaskAlreadyClaimedError,
@@ -119,6 +127,12 @@ from orchestrator.domain.task import (
 from orchestrator.infrastructure.redis_keys import (
     claimable_work_index_key,
     claimable_work_sequence_key,
+    decode_delivery_expiry_member,
+    delivery_expiry_index_key,
+    delivery_expiry_member,
+    delivery_expiry_record_key,
+    pending_dispatch_index_key,
+    pending_dispatch_record_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -209,6 +223,77 @@ def _decode_claimable_script_value(raw: Any) -> str:
     raise ClaimableWorkIndexCorruptionError(
         "Claimable-work Redis script returned an invalid response"
     )
+
+
+def _decode_reachability_text(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability metadata contains invalid UTF-8"
+            ) from exc
+    if isinstance(raw, str):
+        return raw
+    raise ReachabilityRecordCorruptionError(
+        "Reachability metadata has an invalid Redis response type"
+    )
+
+
+def _decode_reachability_response(raw: Any) -> tuple[str, tuple[Any, ...]]:
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ReachabilityRecordCorruptionError(
+            "Reachability Redis script returned an invalid response"
+        )
+    code = _decode_reachability_text(raw[0])
+    return code, tuple(raw[1:])
+
+
+def _raise_reachability_script_error(code: str) -> None:
+    if code.startswith("CORRUPT_"):
+        raise ReachabilityRecordCorruptionError(
+            f"Reachability metadata corruption detected ({code})"
+        )
+    if code == "CONFLICT":
+        raise ReachabilityRecordConflictError(
+            "Reachability identity is already bound to different semantics"
+        )
+    if code == "WRITE_FAILED":
+        raise ReachabilityRecordWriteError(
+            "Reachability metadata update failed without retaining a partial record"
+        )
+    raise ReachabilityRecordCorruptionError(
+        "Reachability Redis script returned an unexpected result"
+    )
+
+
+def _parse_reachability_score(raw: Any) -> int:
+    if isinstance(raw, bytes):
+        try:
+            value = raw.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability index score is not ASCII"
+            ) from exc
+    elif isinstance(raw, str):
+        value = raw
+    elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        value = str(raw)
+    else:
+        raise ReachabilityRecordCorruptionError(
+            "Reachability index score has an invalid type"
+        )
+    try:
+        score = Decimal(value)
+    except InvalidOperation as exc:
+        raise ReachabilityRecordCorruptionError(
+            "Reachability index score is not numeric"
+        ) from exc
+    if not score.is_finite() or score != score.to_integral_value() or score < 0:
+        raise ReachabilityRecordCorruptionError(
+            "Reachability index score is outside the supported integer range"
+        )
+    return int(score)
 
 
 _TRACE_STREAM_ID_PATTERN = re.compile(r"\d+-\d+")
@@ -514,6 +599,262 @@ if index_type ~= 'none' and index_type ~= 'zset' then
     return {'CORRUPT_INDEX_TYPE', index_type}
 end
 return {'REMOVED', redis.call('ZREM', index_key, ARGV[1])}
+"""
+
+ESTABLISH_PENDING_DISPATCH_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_id = ARGV[1]
+local record = ARGV[2]
+local index_type = redis.call('TYPE', index_key)['ok']
+local record_type = redis.call('TYPE', record_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+if record_type ~= 'none' and record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+
+local score = redis.call('ZSCORE', index_key, task_id)
+local existing = redis.call('GET', record_key)
+if score and not existing then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+if existing and not score then
+    if existing ~= record then
+        return {'CONFLICT'}
+    end
+    return {'RETIRED'}
+end
+if existing then
+    if existing ~= record then
+        return {'CONFLICT'}
+    end
+    if tonumber(score) ~= 0 then
+        return {'CORRUPT_INDEX_SCORE'}
+    end
+    return {'EXISTS'}
+end
+
+local added = redis.pcall('ZADD', index_key, 'NX', '0', task_id)
+if type(added) == 'table' and added.err then
+    return {'WRITE_FAILED'}
+end
+if added ~= 1 then
+    return {'CORRUPT_INDEX_STATE'}
+end
+local set_result = redis.pcall('SET', record_key, record)
+if type(set_result) == 'table' and set_result.err then
+    redis.pcall('ZREM', index_key, task_id)
+    return {'WRITE_FAILED'}
+end
+return {'CREATED'}
+"""
+
+CLEAR_PENDING_DISPATCH_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_id = ARGV[1]
+local expected_record = ARGV[2]
+local index_type = redis.call('TYPE', index_key)['ok']
+local record_type = redis.call('TYPE', record_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+if record_type ~= 'none' and record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+
+local score = redis.call('ZSCORE', index_key, task_id)
+local record = redis.call('GET', record_key)
+if not score and not record then
+    return {'ABSENT'}
+end
+if not score then
+    if record ~= expected_record then
+        return {'CONFLICT'}
+    end
+    return {'ABSENT'}
+end
+if not record then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+if record ~= expected_record then
+    return {'CONFLICT'}
+end
+if tonumber(score) ~= 0 then
+    return {'CORRUPT_INDEX_SCORE'}
+end
+
+local removed = redis.pcall('ZREM', index_key, task_id)
+if type(removed) == 'table' and removed.err then
+    return {'WRITE_FAILED'}
+end
+if removed ~= 1 then
+    return {'CORRUPT_INDEX_STATE'}
+end
+return {'REMOVED'}
+"""
+
+READ_PENDING_DISPATCH_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_id = ARGV[1]
+local index_type = redis.call('TYPE', index_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+local score = redis.call('ZSCORE', index_key, task_id)
+if not score then
+    return {'ABSENT'}
+end
+if tonumber(score) ~= 0 then
+    return {'CORRUPT_INDEX_SCORE'}
+end
+local record_type = redis.call('TYPE', record_key)['ok']
+if record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+local record = redis.call('GET', record_key)
+if not record then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+return {'OK', record}
+"""
+
+ESTABLISH_DELIVERY_EXPIRY_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_member = ARGV[1]
+local record = ARGV[2]
+local deadline_score = tonumber(ARGV[3])
+local index_type = redis.call('TYPE', index_key)['ok']
+local record_type = redis.call('TYPE', record_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+if record_type ~= 'none' and record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+if not deadline_score or deadline_score < 1 or math.floor(deadline_score) ~= deadline_score then
+    return {'CORRUPT_DEADLINE'}
+end
+
+local score = redis.call('ZSCORE', index_key, task_member)
+local existing = redis.call('GET', record_key)
+if score and not existing then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+if existing and not score then
+    if existing ~= record then
+        return {'CONFLICT'}
+    end
+    return {'RETIRED'}
+end
+if existing then
+    if existing ~= record then
+        return {'CONFLICT'}
+    end
+    if tonumber(score) ~= deadline_score then
+        return {'CORRUPT_INDEX_SCORE'}
+    end
+    return {'EXISTS'}
+end
+
+local added = redis.pcall('ZADD', index_key, 'NX', ARGV[3], task_member)
+if type(added) == 'table' and added.err then
+    return {'WRITE_FAILED'}
+end
+if added ~= 1 then
+    return {'CORRUPT_INDEX_STATE'}
+end
+local set_result = redis.pcall('SET', record_key, record)
+if type(set_result) == 'table' and set_result.err then
+    redis.pcall('ZREM', index_key, task_member)
+    return {'WRITE_FAILED'}
+end
+return {'CREATED'}
+"""
+
+CLEAR_DELIVERY_EXPIRY_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_member = ARGV[1]
+local expected_record = ARGV[2]
+local expected_score = tonumber(ARGV[3])
+local index_type = redis.call('TYPE', index_key)['ok']
+local record_type = redis.call('TYPE', record_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+if record_type ~= 'none' and record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+
+local score = redis.call('ZSCORE', index_key, task_member)
+local record = redis.call('GET', record_key)
+if not score and not record then
+    return {'ABSENT'}
+end
+if not score then
+    if record ~= expected_record then
+        return {'CONFLICT'}
+    end
+    return {'ABSENT'}
+end
+if not record then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+if record ~= expected_record then
+    return {'CONFLICT'}
+end
+if not expected_score or tonumber(score) ~= expected_score then
+    return {'CORRUPT_INDEX_SCORE'}
+end
+
+local removed = redis.pcall('ZREM', index_key, task_member)
+if type(removed) == 'table' and removed.err then
+    return {'WRITE_FAILED'}
+end
+if removed ~= 1 then
+    return {'CORRUPT_INDEX_STATE'}
+end
+return {'REMOVED'}
+"""
+
+READ_DUE_DELIVERY_EXPIRIES_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local now_score = tonumber(ARGV[1])
+if not now_score then
+    return {'CORRUPT_DEADLINE'}
+end
+local index_type = redis.call('TYPE', index_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+local task_member = ARGV[2]
+local score = redis.call('ZSCORE', index_key, task_member)
+if not score then
+    return {'ABSENT'}
+end
+local numeric_score = tonumber(score)
+if not numeric_score or numeric_score < 1 or
+   math.floor(numeric_score) ~= numeric_score then
+    return {'CORRUPT_INDEX_SCORE'}
+end
+if numeric_score > now_score then
+    return {'NOT_DUE'}
+end
+local record_type = redis.call('TYPE', record_key)['ok']
+if record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+local record = redis.call('GET', record_key)
+if not record then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+return {'OK', score, record}
 """
 
 
@@ -6809,6 +7150,346 @@ class RedisGateway:
                 )
             )
         return tuple(candidates)
+
+    async def establish_pending_dispatch(self, intent: PendingDispatchIntent) -> bool:
+        if not isinstance(intent, PendingDispatchIntent):
+            raise TypeError("intent must be a PendingDispatchIntent")
+        record_json = intent.to_json()
+        index_key = pending_dispatch_index_key(intent.required_capability)
+        record_key = pending_dispatch_record_key(intent.task_id)
+        try:
+            raw_result = await self._client.eval(
+                ESTABLISH_PENDING_DISPATCH_LUA,
+                2,
+                index_key,
+                record_key,
+                intent.task_id,
+                record_json,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability script returned invalid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Redis command failed during pending-dispatch establishment"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"CREATED", "EXISTS", "RETIRED"}:
+            _raise_reachability_script_error(code)
+        return code == "CREATED"
+
+    async def clear_pending_dispatch(self, intent: PendingDispatchIntent) -> bool:
+        if not isinstance(intent, PendingDispatchIntent):
+            raise TypeError("intent must be a PendingDispatchIntent")
+        expected_json = intent.to_json()
+        index_key = pending_dispatch_index_key(intent.required_capability)
+        record_key = pending_dispatch_record_key(intent.task_id)
+        try:
+            raw_result = await self._client.eval(
+                CLEAR_PENDING_DISPATCH_LUA,
+                2,
+                index_key,
+                record_key,
+                intent.task_id,
+                expected_json,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability script returned invalid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Redis command failed during pending-dispatch clear"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"ABSENT", "REMOVED"}:
+            _raise_reachability_script_error(code)
+        return code == "REMOVED"
+
+    async def read_pending_dispatch(
+        self,
+        capability: str,
+        limit: int = MAX_REACHABILITY_READ_LIMIT,
+    ) -> tuple[PendingDispatchIntent, ...]:
+        clean_capability = normalize_required_capability(capability)
+        bounded_limit = validate_reachability_read_limit(limit)
+        index_key = pending_dispatch_index_key(clean_capability)
+        try:
+            rows = await self._client.zrange(
+                index_key, 0, bounded_limit - 1, withscores=True
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Pending-dispatch index has an incompatible Redis type"
+            ) from exc
+        if not rows:
+            return ()
+
+        task_ids: list[str] = []
+        for row in rows:
+            if not isinstance(row, (tuple, list)) or len(row) != 2:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index returned a malformed entry"
+                )
+            task_id = _decode_reachability_text(row[0])
+            try:
+                clean_task_id = validate_claimable_task_id(task_id)
+            except (TypeError, ValueError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index contains an invalid task ID"
+                ) from exc
+            if clean_task_id != task_id:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index contains a non-canonical task ID"
+                )
+            if _parse_reachability_score(row[1]) != 0:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index contains an invalid ordering score"
+                )
+            task_ids.append(task_id)
+
+        intents: list[PendingDispatchIntent] = []
+        for task_id in task_ids:
+            record_key = pending_dispatch_record_key(task_id)
+            try:
+                raw_result = await self._client.eval(
+                    READ_PENDING_DISPATCH_LUA,
+                    2,
+                    index_key,
+                    record_key,
+                    task_id,
+                )
+            except (NoPermissionError, AuthenticationError):
+                raise
+            except UnicodeDecodeError as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Reachability script returned invalid UTF-8"
+                ) from exc
+            except ResponseError as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Redis command failed during pending-dispatch read"
+                ) from exc
+            code, result = _decode_reachability_response(raw_result)
+            if code == "ABSENT":
+                if result:
+                    raise ReachabilityRecordCorruptionError(
+                        "Pending-dispatch read returned an invalid absent result"
+                    )
+                continue
+            if code != "OK" or len(result) != 1:
+                _raise_reachability_script_error(code)
+            record_json = _decode_reachability_text(result[0])
+            try:
+                intent = PendingDispatchIntent.from_json(record_json)
+            except (TypeError, ValueError, UnicodeDecodeError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch record is malformed"
+                ) from exc
+            if intent.task_id != task_id or intent.required_capability != clean_capability:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index and record do not agree"
+                )
+            intents.append(intent)
+        return tuple(intents)
+
+    async def establish_delivery_expiry(
+        self, delivery: ClaimedUnacknowledgedDelivery
+    ) -> bool:
+        if not isinstance(delivery, ClaimedUnacknowledgedDelivery):
+            raise TypeError("delivery must be a ClaimedUnacknowledgedDelivery")
+        record_json = delivery.to_json()
+        deadline_score = timestamp_to_epoch_microseconds(delivery.delivery_expires_at)
+        index_key = delivery_expiry_index_key(delivery.required_capability)
+        task_member = delivery_expiry_member(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        record_key = delivery_expiry_record_key(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        try:
+            raw_result = await self._client.eval(
+                ESTABLISH_DELIVERY_EXPIRY_LUA,
+                2,
+                index_key,
+                record_key,
+                task_member,
+                record_json,
+                str(deadline_score),
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability script returned invalid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Redis command failed during delivery-expiry establishment"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"CREATED", "EXISTS", "RETIRED"}:
+            _raise_reachability_script_error(code)
+        return code == "CREATED"
+
+    async def clear_delivery_expiry(
+        self, delivery: ClaimedUnacknowledgedDelivery
+    ) -> bool:
+        if not isinstance(delivery, ClaimedUnacknowledgedDelivery):
+            raise TypeError("delivery must be a ClaimedUnacknowledgedDelivery")
+        expected_json = delivery.to_json()
+        deadline_score = timestamp_to_epoch_microseconds(delivery.delivery_expires_at)
+        index_key = delivery_expiry_index_key(delivery.required_capability)
+        task_member = delivery_expiry_member(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        record_key = delivery_expiry_record_key(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        try:
+            raw_result = await self._client.eval(
+                CLEAR_DELIVERY_EXPIRY_LUA,
+                2,
+                index_key,
+                record_key,
+                task_member,
+                expected_json,
+                str(deadline_score),
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability script returned invalid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Redis command failed during delivery-expiry clear"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"ABSENT", "REMOVED"}:
+            _raise_reachability_script_error(code)
+        return code == "REMOVED"
+
+    async def read_due_delivery_expiries(
+        self,
+        capability: str,
+        now: str,
+        limit: int = MAX_REACHABILITY_READ_LIMIT,
+    ) -> tuple[ClaimedUnacknowledgedDelivery, ...]:
+        clean_capability = normalize_required_capability(capability)
+        bounded_limit = validate_reachability_read_limit(limit)
+        now_score = timestamp_to_epoch_microseconds(now)
+        index_key = delivery_expiry_index_key(clean_capability)
+        try:
+            rows = await self._client.zrangebyscore(
+                index_key,
+                "-inf",
+                now_score,
+                start=0,
+                num=bounded_limit,
+                withscores=True,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Delivery-expiry index has an incompatible Redis type"
+            ) from exc
+        if not rows:
+            return ()
+
+        task_members: list[str] = []
+        for row in rows:
+            if not isinstance(row, (tuple, list)) or len(row) != 2:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index returned a malformed entry"
+                )
+            task_member = _decode_reachability_text(row[0])
+            try:
+                decode_delivery_expiry_member(task_member)
+            except (TypeError, ValueError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index contains an invalid claim identity"
+                ) from exc
+            if _parse_reachability_score(row[1]) > now_score:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index returned a future deadline"
+                )
+            task_members.append(task_member)
+
+        deliveries: list[tuple[int, ClaimedUnacknowledgedDelivery]] = []
+        for task_member in task_members:
+            try:
+                task_id, assignment_id, fencing_epoch = decode_delivery_expiry_member(
+                    task_member
+                )
+            except (TypeError, ValueError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index contains an invalid claim identity"
+                ) from exc
+            record_key = delivery_expiry_record_key(
+                task_id, assignment_id, fencing_epoch
+            )
+            try:
+                raw_result = await self._client.eval(
+                    READ_DUE_DELIVERY_EXPIRIES_LUA,
+                    2,
+                    index_key,
+                    record_key,
+                    str(now_score),
+                    task_member,
+                )
+            except (NoPermissionError, AuthenticationError):
+                raise
+            except UnicodeDecodeError as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Reachability script returned invalid UTF-8"
+                ) from exc
+            except ResponseError as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Redis command failed during delivery-expiry read"
+                ) from exc
+            code, result = _decode_reachability_response(raw_result)
+            if code in {"ABSENT", "NOT_DUE"}:
+                if result:
+                    raise ReachabilityRecordCorruptionError(
+                        "Delivery-expiry read returned an invalid absent result"
+                    )
+                continue
+            if code != "OK" or len(result) != 2:
+                _raise_reachability_script_error(code)
+            score = _parse_reachability_score(result[0])
+            record_json = _decode_reachability_text(result[1])
+            try:
+                delivery = ClaimedUnacknowledgedDelivery.from_json(record_json)
+                expected_score = timestamp_to_epoch_microseconds(
+                    delivery.delivery_expires_at
+                )
+            except (TypeError, ValueError, UnicodeDecodeError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry record is malformed"
+                ) from exc
+            if (
+                delivery.task_id != task_id
+                or delivery.assignment_id != assignment_id
+                or delivery.fencing_epoch != fencing_epoch
+                or delivery.required_capability != clean_capability
+                or expected_score != score
+                or score > now_score
+            ):
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index and record do not agree"
+                )
+            deliveries.append((score, delivery))
+        deliveries.sort(key=lambda item: (item[0], item[1].task_id))
+        return tuple(delivery for _, delivery in deliveries)
 
     async def register_root_task(
         self,

@@ -7,6 +7,7 @@ from agent_contracts import (
     DELEGATION_GRANT_CONTRACT_VERSION,
     DELEGATION_GRANT_V2_CONTRACT_VERSION,
     MAX_CLAIMABLE_READ_LIMIT,
+    MAX_REACHABILITY_READ_LIMIT,
     MAX_RECOVERY_DECISION_ID_BYTES,
     MAX_WAVE_IDENTIFIER_BYTES,
     WAVE_YIELD_CONTRACT_VERSION,
@@ -17,6 +18,7 @@ from agent_contracts import (
     AssignmentCompletionRecord,
     AssignmentYieldRecord,
     ClaimableWorkCandidate,
+    ClaimedUnacknowledgedDelivery,
     ClaimExpiryRecord,
     CompletionCommand,
     CompletionRecord,
@@ -26,6 +28,7 @@ from agent_contracts import (
     DelegationWaveProposalRecord,
     FallbackTransition,
     InferenceExecutionTelemetry,
+    PendingDispatchIntent,
     RecoveryDecisionCommand,
     RecoveryDecisionRecord,
     RequiredCapabilityRecord,
@@ -154,6 +157,18 @@ class ClaimableWorkIndexWriteError(RuntimeError):
     """Raised when an index write fails after its sequence allocation is rolled back."""
 
 
+class ReachabilityRecordCorruptionError(RuntimeError):
+    """Raised when inert reachability metadata or its index is malformed."""
+
+
+class ReachabilityRecordConflictError(RuntimeError):
+    """Raised when an existing reachability identity is rebound to new semantics."""
+
+
+class ReachabilityRecordWriteError(RuntimeError):
+    """Raised when an inert reachability record and index cannot be updated atomically."""
+
+
 @runtime_checkable
 class ClaimableWorkIndex(Protocol):
     """Narrow port for non-authoritative, capability-indexed task candidates."""
@@ -172,6 +187,50 @@ class ClaimableWorkIndex(Protocol):
         self, capability: str, limit: int = MAX_CLAIMABLE_READ_LIMIT
     ) -> tuple[ClaimableWorkCandidate, ...]:
         """Read a bounded ordered page without authoritative reads or mutations."""
+        ...
+
+
+@runtime_checkable
+class ReachabilityMetadataStore(Protocol):
+    """Narrow inert port for non-authoritative dispatch and delivery reachability."""
+
+    async def establish_pending_dispatch(
+        self, intent: PendingDispatchIntent
+    ) -> bool:
+        """Establish an immutable intent; return false for an identical replay."""
+        ...
+
+    async def clear_pending_dispatch(self, intent: PendingDispatchIntent) -> bool:
+        """Remove an identical intent from discovery; retain its immutable record."""
+        ...
+
+    async def read_pending_dispatch(
+        self,
+        capability: str,
+        limit: int = MAX_REACHABILITY_READ_LIMIT,
+    ) -> tuple[PendingDispatchIntent, ...]:
+        """Read a deterministic, bounded page without lifecycle access or mutation."""
+        ...
+
+    async def establish_delivery_expiry(
+        self, delivery: ClaimedUnacknowledgedDelivery
+    ) -> bool:
+        """Track one immutable unacknowledged claim incarnation."""
+        ...
+
+    async def clear_delivery_expiry(
+        self, delivery: ClaimedUnacknowledgedDelivery
+    ) -> bool:
+        """Remove an identical claim incarnation from discovery; retain its record."""
+        ...
+
+    async def read_due_delivery_expiries(
+        self,
+        capability: str,
+        now: str,
+        limit: int = MAX_REACHABILITY_READ_LIMIT,
+    ) -> tuple[ClaimedUnacknowledgedDelivery, ...]:
+        """Read due entries in bounded deadline order without lifecycle access."""
         ...
 
 
