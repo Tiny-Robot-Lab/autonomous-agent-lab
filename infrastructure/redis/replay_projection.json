@@ -75,14 +75,6 @@
     {
       "pair": [
         "SET",
-        "task.claim:*"
-      ],
-      "reason": "single-effect Lua",
-      "script": "ACKNOWLEDGE_CLAIM_LUA"
-    },
-    {
-      "pair": [
-        "SET",
         "task.input:*"
       ],
       "reason": "single-effect Lua",
@@ -974,13 +966,22 @@
       "worst_case_mutations": 47
     },
     "ACKNOWLEDGE_CLAIM_LUA": {
-      "classification": "single-effect",
+      "classification": "multi-effect",
       "conditional_sites": 0,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
         "1": [
           "task.claim:*"
+        ],
+        "2": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "3": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "4": [
+          "task.delivery_expiry_v1:*"
         ]
       },
       "invoked_in_outer_transaction": false,
@@ -993,10 +994,37 @@
           ],
           "key": "claim_key",
           "keys_index": 1
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_general_key",
+          "keys_index": 2
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_research_key",
+          "keys_index": 3
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_analysis_key",
+          "keys_index": 4
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 1
+      "worst_case_mutations": 4
     },
     "ADD_CLAIMABLE_WORK_MEMBERSHIP_LUA": {
       "classification": "multi-effect",
@@ -1037,7 +1065,7 @@
     },
     "CANCEL_DELEGATION_WAVE_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 24,
+      "conditional_sites": 28,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -1185,6 +1213,9 @@
         "52": [
           "task.claimable_v1:*"
         ],
+        "53": [
+          "task.delivery_expiry_v1:*"
+        ],
         "6": [
           "task.continuation_latest:*"
         ],
@@ -1291,6 +1322,15 @@
           "keys_index": 10
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 53
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -1343,6 +1383,15 @@
           ],
           "key": "s2_claim_key",
           "keys_index": 20
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 53
         },
         {
           "command": "SET",
@@ -1399,6 +1448,15 @@
           "keys_index": 30
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 53
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -1453,6 +1511,15 @@
           "keys_index": 40
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 53
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -1490,11 +1557,11 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 32
+      "worst_case_mutations": 36
     },
     "CLAIM_TASK_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 2,
+      "conditional_sites": 5,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -1518,6 +1585,15 @@
         ],
         "15": [
           "task.delivery_expiry_record_v1:*"
+        ],
+        "16": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "17": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "18": [
+          "task.delivery_expiry_v1:*"
         ],
         "2": [
           "task.claim:*"
@@ -1601,6 +1677,33 @@
           "keys_index": 2
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_general_key",
+          "keys_index": 16
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_research_key",
+          "keys_index": 17
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 18
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -1638,7 +1741,7 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 9
+      "worst_case_mutations": 12
     },
     "CLEAR_DELIVERY_EXPIRY_LUA": {
       "classification": "single-effect",
@@ -1894,7 +1997,7 @@
     },
     "COMPLETE_WAVE_CHILD_TURN_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 31,
+      "conditional_sites": 35,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -2059,6 +2162,9 @@
         ],
         "58": [
           "task.claimable_sequence_v1:*"
+        ],
+        "59": [
+          "task.delivery_expiry_v1:*"
         ],
         "6": [
           "task.result:*"
@@ -2238,6 +2344,15 @@
           "keys_index": 19
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 59
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2290,6 +2405,15 @@
           ],
           "key": "s2_claim_key",
           "keys_index": 28
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 59
         },
         {
           "command": "SET",
@@ -2346,6 +2470,15 @@
           "keys_index": 37
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 59
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2400,6 +2533,15 @@
           "keys_index": 46
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 59
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2437,7 +2579,7 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 40
+      "worst_case_mutations": 44
     },
     "ESTABLISH_DELIVERY_EXPIRY_LUA": {
       "classification": "multi-effect",
@@ -2533,7 +2675,7 @@
     },
     "EVALUATE_WAVE_TIMEOUT_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 24,
+      "conditional_sites": 28,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -2684,6 +2826,9 @@
         "53": [
           "task.claimable_sequence_v1:*"
         ],
+        "54": [
+          "task.delivery_expiry_v1:*"
+        ],
         "6": [
           "task.delegation_wave:*"
         ],
@@ -2772,6 +2917,15 @@
           "keys_index": 10
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 54
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2824,6 +2978,15 @@
           ],
           "key": "s2_claim_key",
           "keys_index": 20
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 54
         },
         {
           "command": "SET",
@@ -2880,6 +3043,15 @@
           "keys_index": 30
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 54
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2934,6 +3106,15 @@
           "keys_index": 40
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 54
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2971,19 +3152,49 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 30
+      "worst_case_mutations": 34
     },
     "EXPIRE_DELIVERY_LEASE_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 2,
+      "conditional_sites": 11,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
         "1": [
           "task.claim:*"
         ],
+        "10": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "11": [
+          "task.delivery_expiry_v1:*"
+        ],
+        "12": [
+          "task.required_capability:*"
+        ],
         "2": [
           "task.status:*"
+        ],
+        "3": [
+          "task.claimable_v1:*"
+        ],
+        "4": [
+          "task.claimable_v1:*"
+        ],
+        "5": [
+          "task.claimable_v1:*"
+        ],
+        "6": [
+          "task.claimable_sequence_v1:*"
+        ],
+        "7": [
+          "task.claimable_sequence_v1:*"
+        ],
+        "8": [
+          "task.claimable_sequence_v1:*"
+        ],
+        "9": [
+          "task.delivery_expiry_v1:*"
         ]
       },
       "invoked_in_outer_transaction": false,
@@ -3005,10 +3216,91 @@
           ],
           "key": "status_key",
           "keys_index": 2
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_general_key",
+          "keys_index": 9
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_research_key",
+          "keys_index": 10
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_analysis_key",
+          "keys_index": 11
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_general_key",
+          "keys_index": 6
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 3
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_research_key",
+          "keys_index": 7
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 4
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_analysis_key",
+          "keys_index": 8
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 5
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 2
+      "worst_case_mutations": 7
     },
     "MATERIALIZE_CLAIM_TIMEOUT_LUA": {
       "classification": "multi-effect",
@@ -3166,7 +3458,7 @@
     },
     "MATERIALIZE_WAVE_CHILD_CLAIM_TIMEOUT_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 30,
+      "conditional_sites": 34,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -3344,6 +3636,9 @@
         "61": [
           "task.claimable_sequence_v1:*"
         ],
+        "62": [
+          "task.delivery_expiry_v1:*"
+        ],
         "7": [
           "task.child_completion:*"
         ],
@@ -3483,6 +3778,15 @@
           "keys_index": 18
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 62
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -3535,6 +3839,15 @@
           ],
           "key": "s2_claim_key",
           "keys_index": 28
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 62
         },
         {
           "command": "SET",
@@ -3591,6 +3904,15 @@
           "keys_index": 38
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 62
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -3645,6 +3967,15 @@
           "keys_index": 48
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.delivery_expiry_v1:*"
+          ],
+          "key": "delivery_expiry_analysis_key",
+          "keys_index": 62
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -3682,7 +4013,7 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 36
+      "worst_case_mutations": 40
     },
     "READ_DUE_DELIVERY_EXPIRIES_LUA": {
       "classification": "single-effect",
@@ -3968,12 +4299,27 @@
     },
     "RESOLVE_EXPIRED_CLAIM_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 0,
+      "conditional_sites": 6,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
         "1": [
           "task.status:*"
+        ],
+        "10": [
+          "task.claimable_v1:*"
+        ],
+        "11": [
+          "task.claimable_v1:*"
+        ],
+        "12": [
+          "task.claimable_sequence_v1:*"
+        ],
+        "13": [
+          "task.claimable_sequence_v1:*"
+        ],
+        "14": [
+          "task.claimable_sequence_v1:*"
         ],
         "2": [
           "task.claim:*"
@@ -3992,6 +4338,12 @@
         ],
         "7": [
           "task.recovery_decisions:*"
+        ],
+        "8": [
+          "task.required_capability:*"
+        ],
+        "9": [
+          "task.claimable_v1:*"
         ]
       },
       "invoked_in_outer_transaction": false,
@@ -4015,6 +4367,60 @@
           "keys_index": 1
         },
         {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_general_key",
+          "keys_index": 12
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 9
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_research_key",
+          "keys_index": 13
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 10
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_analysis_key",
+          "keys_index": 14
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 11
+        },
+        {
           "command": "SADD",
           "conditional": false,
           "families": [
@@ -4025,7 +4431,7 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 3
+      "worst_case_mutations": 5
     },
     "RESOLVE_WAVE_CHILD_EXPIRED_CLAIM_LUA": {
       "classification": "multi-effect",
@@ -4054,8 +4460,23 @@
         "15": [
           "task.recovery_decisions:*"
         ],
+        "16": [
+          "task.required_capability:*"
+        ],
+        "17": [
+          "task.claimable_v1:*"
+        ],
+        "18": [
+          "task.claimable_v1:*"
+        ],
+        "19": [
+          "task.claimable_v1:*"
+        ],
         "2": [
           "task.claim:*"
+        ],
+        "20": [
+          "task.claimable_sequence_v1:*"
         ],
         "3": [
           "task.fence:*"
@@ -4100,6 +4521,24 @@
           "keys_index": 1
         },
         {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "sequence_analysis_key",
+          "keys_index": 20
+        },
+        {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 19
+        },
+        {
           "command": "SADD",
           "conditional": false,
           "families": [
@@ -4110,7 +4549,7 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 3
+      "worst_case_mutations": 5
     },
     "ROOT_DISPATCH_FAILED_LUA": {
       "classification": "multi-effect",
@@ -4599,6 +5038,9 @@
         "1": [
           "task.status:*"
         ],
+        "10": [
+          "task.claimable_v1:*"
+        ],
         "2": [
           "task.claim:*"
         ],
@@ -4616,6 +5058,12 @@
         ],
         "7": [
           "agent.events"
+        ],
+        "8": [
+          "task.claimable_v1:*"
+        ],
+        "9": [
+          "task.claimable_v1:*"
         ]
       },
       "invoked_in_outer_transaction": false,
@@ -4628,6 +5076,33 @@
           ],
           "key": "claim_key",
           "keys_index": 2
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 8
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 9
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 10
         },
         {
           "command": "SET",
@@ -4658,7 +5133,7 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 4
+      "worst_case_mutations": 7
     },
     "TRANSITION_WAVE_CHILD_EXPIRED_CLAIM_LUA": {
       "classification": "multi-effect",
@@ -4686,6 +5161,15 @@
         ],
         "15": [
           "task.delegation_wave_resolution:*"
+        ],
+        "16": [
+          "task.claimable_v1:*"
+        ],
+        "17": [
+          "task.claimable_v1:*"
+        ],
+        "18": [
+          "task.claimable_v1:*"
         ],
         "2": [
           "task.claim:*"
@@ -4724,6 +5208,33 @@
           "keys_index": 2
         },
         {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 16
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 17
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 18
+        },
+        {
           "command": "SET",
           "conditional": false,
           "families": [
@@ -4752,7 +5263,7 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 4
+      "worst_case_mutations": 7
     }
   },
   "notes": "Semantic proof is re-derived from production code on every run; artifact equality only detects drift. worst_case_mutations is the path-sensitive maximum: sequential statements accumulate, each if contributes its largest reachable branch (implicit zero branch without else), and early return terminates its path. mutations is the pair union over every reachable site, so a script can remain single-effect per path while justifying several command/family pairs.",

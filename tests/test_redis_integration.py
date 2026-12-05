@@ -1,6 +1,7 @@
 import asyncio
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
@@ -61,7 +62,11 @@ from orchestrator.domain.task import (
     NonContiguousVersionError,
     TaskLineage,
 )
-from orchestrator.infrastructure.redis_adapter import CLAIM_TASK_LUA, RedisGateway
+from orchestrator.infrastructure.redis_adapter import (
+    ACKNOWLEDGE_CLAIM_LUA,
+    CLAIM_TASK_LUA,
+    RedisGateway,
+)
 from orchestrator.infrastructure.redis_keys import (
     claimable_work_index_key,
     claimable_work_sequence_key,
@@ -1405,6 +1410,214 @@ async def test_redis_authority_grant_write_once_and_conflict(clean_redis: str) -
         await gateway.aclose()
 
 
+@pytest.mark.parametrize(
+    ("task_id", "assignment_id", "epoch"),
+    [
+        ("task", "assignment", 1),
+        ("task.with:punctuation", "assignment.with:punctuation", 42),
+        ("ロボット", "分析", 123),
+        ("\u0fff", "\u0ffe", 100000000000001),
+        ("a", "ab", 9007199254740991),
+    ],
+)
+async def test_acknowledgement_exact_delivery_member_encoding(
+    clean_redis: str, task_id: str, assignment_id: str, epoch: int
+) -> None:
+    gateway = make_test_gateway(clean_redis)
+    client = gateway._client
+    try:
+        claim_key = f"task.claim:{task_id}"
+        indexes = [delivery_expiry_index_key(cap) for cap in ("general", "research", "analysis")]
+        member = delivery_expiry_member(task_id, assignment_id, epoch)
+        other_assignment = delivery_expiry_member(task_id, assignment_id + "x", epoch)
+        other_epoch = delivery_expiry_member(task_id, assignment_id, epoch - 1 if epoch > 1 else 2)
+        record_key = delivery_expiry_record_key(task_id, assignment_id, epoch)
+        claim = {
+            "task_id": task_id,
+            "assignment_id": assignment_id,
+            "runtime_principal_id": "principal",
+            "state": "claimed_unacknowledged",
+            "delivery_expires_at": "2099-01-01T00:00:00Z",
+            "fencing_epoch": epoch,
+            "assigned_capability": "analysis",
+        }
+        await client.set(claim_key, json.dumps(claim))
+        await client.set(record_key, "immutable evidence")
+        ordinary_keys = []
+        for cap in ("general", "research", "analysis"):
+            ordinary_keys.extend((claimable_work_index_key(cap), claimable_work_sequence_key(cap)))
+            await client.zadd(claimable_work_index_key(cap), {task_id: 7})
+            await client.set(claimable_work_sequence_key(cap), "7")
+        ordinary_before = [await client.dump(key) for key in ordinary_keys]
+        for index in indexes:
+            await client.zadd(index, {member: 1, other_assignment: 2, other_epoch: 3})
+
+        args = (assignment_id, "principal", "2020-01-01T00:00:00Z", "", task_id)
+        result = await client.eval(ACKNOWLEDGE_CLAIM_LUA, 4, claim_key, *indexes, *args)
+        assert result[0] == "OK"
+        for index in indexes:
+            assert await client.zscore(index, member) is None
+            assert await client.zscore(index, other_assignment) == 2
+            assert await client.zscore(index, other_epoch) == 3
+        assert await client.get(record_key) == "immutable evidence"
+        assert ordinary_before == [await client.dump(key) for key in ordinary_keys]
+        snapshot = [await client.dump(key) for key in (claim_key, *indexes, record_key)]
+        replay = await client.eval(ACKNOWLEDGE_CLAIM_LUA, 4, claim_key, *indexes, *args)
+        assert replay[0] == "IDEMPOTENT"
+        mismatch = await client.eval(
+            ACKNOWLEDGE_CLAIM_LUA, 4, claim_key, *indexes,
+            "wrong", "principal", "2020-01-01T00:00:00Z", "", task_id,
+        )
+        assert mismatch[0] == "MISMATCH"
+        assert snapshot == [await client.dump(key) for key in (claim_key, *indexes, record_key)]
+
+        claim["assignment_id"] = ""
+        await client.set(claim_key, json.dumps(claim))
+        before = [await client.dump(key) for key in (claim_key, *indexes, record_key)]
+        invalid = await client.eval(
+            ACKNOWLEDGE_CLAIM_LUA, 4, claim_key, *indexes,
+            "", "principal", "2020-01-01T00:00:00Z", "", task_id,
+        )
+        assert invalid[0] == "CORRUPT_CLAIM"
+        assert before == [await client.dump(key) for key in (claim_key, *indexes, record_key)]
+    finally:
+        await gateway.aclose()
+
+
+@pytest.mark.parametrize(
+    ("capability", "prior_status", "execution_kind"),
+    [
+        ("general", "pending", "initial"),
+        ("research", "resumable", "resumed_continuation"),
+        ("analysis", "pending", "initial"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("task_id", "assignment_id", "epoch"),
+    [
+        ("ascii", "assignment", 1),
+        ("task.with:punctuation", "assignment.with:punctuation", 42),
+        ("ロボット", "分析", 123),
+        ("\u0fff", "\u0ffe", 100000000000001),
+        ("a", "ab", 9007199254740991),
+    ],
+)
+async def test_delivery_expiry_restores_authoritative_partition(
+    clean_redis: str, capability: str, prior_status: str, execution_kind: str,
+    task_id: str, assignment_id: str, epoch: int,
+) -> None:
+    gateway = make_test_gateway(clean_redis)
+    client = gateway._client
+    try:
+        task = TaskRequested.create("delivery expiry restoration")
+        object.__setattr__(task, "task_id", task_id)
+        object.__setattr__(task, "root_task_id", task_id)
+        await gateway.register_root_task(task, required_capability=capability)
+        claim = ActiveClaim(
+            task_id=task_id, root_task_id=task_id, assignment_id=assignment_id,
+            claim_id="claim", turn_id="turn", request_id="request",
+            runtime_principal_id="principal", bound_agent_id="agent",
+            assigned_capability=capability, execution_kind=execution_kind,
+            proof_digest="digest", fencing_epoch=epoch, prior_claimable_status=prior_status,
+            continuation_version=1 if execution_kind == "resumed_continuation" else None,
+            claimed_at="2020-01-01T00:00:00Z", delivery_expires_at="2020-01-01T00:00:30Z",
+        )
+        await gateway.save_active_claim(claim)
+        await gateway.update_status(task_id, "working")
+        caps = ("general", "research", "analysis")
+        member = delivery_expiry_member(task_id, assignment_id, epoch)
+        other = delivery_expiry_member(task_id, assignment_id, epoch - 1 if epoch > 1 else 2)
+        record = delivery_expiry_record_key(task_id, assignment_id, epoch)
+        await client.set(record, "immutable evidence")
+        for cap in caps:
+            await client.zadd(delivery_expiry_index_key(cap), {member: 1, other: 2})
+        sequences = {cap: await client.get(claimable_work_sequence_key(cap)) for cap in caps}
+        assert await gateway.expire_delivery_lease(task_id, now="2020-01-01T00:01:00Z")
+        assert await gateway.get_status(task_id) == prior_status
+        assert await gateway.get_active_claim(task_id) is None
+        for cap in caps:
+            assert await client.zscore(delivery_expiry_index_key(cap), member) is None
+            assert await client.zscore(delivery_expiry_index_key(cap), other) == 2
+            score = await client.zscore(claimable_work_index_key(cap), task_id)
+            if cap == capability:
+                assert score == int(sequences[cap] or 0) + 1
+                assert int(await client.get(claimable_work_sequence_key(cap))) == score
+            else:
+                assert score is None
+                assert await client.get(claimable_work_sequence_key(cap)) == sequences[cap]
+        assert await client.get(record) == "immutable evidence"
+        await client.zrem(claimable_work_index_key(capability), task_id)
+        await gateway.update_status(task_id, "working")
+        assert not await gateway.expire_delivery_lease(task_id, now="2020-01-01T00:01:00Z")
+        assert await client.zscore(claimable_work_index_key(capability), task_id) is None
+    finally:
+        await gateway.aclose()
+
+
+@pytest.mark.parametrize(
+    ("task_id", "assignment_id"),
+    [("ascii", "assignment"), ("task.with:punctuation", "assignment:dot.id"),
+     ("ロボット", "分析"), ("\u0fff", "\u0ffe"), ("a", "ab")],
+)
+async def test_superseded_delivery_member_is_exact_and_concurrent(
+    clean_redis: str, task_id: str, assignment_id: str
+) -> None:
+    gateway = make_test_gateway(clean_redis)
+    client = gateway._client
+    try:
+        task = TaskRequested.create("supersession")
+        object.__setattr__(task, "task_id", task_id)
+        object.__setattr__(task, "root_task_id", task_id)
+        await gateway.register_root_task(task, initial_status="pending", required_capability="general")
+        old = ActiveClaim(
+            task_id=task_id, root_task_id=task_id, assignment_id=assignment_id,
+            claim_id="old-claim", turn_id="old-turn", request_id="old-request",
+            runtime_principal_id="old-principal", bound_agent_id="old-agent",
+            assigned_capability="general", execution_kind="initial",
+            proof_digest="digest", fencing_epoch=1, prior_claimable_status="pending",
+            claimed_at="2020-01-01T00:00:00Z", delivery_expires_at="2020-01-01T00:00:30Z",
+        )
+        await gateway.atomic_claim_task(task_id, old, now="2020-01-01T00:00:00Z")
+        old_member = delivery_expiry_member(task_id, old.assignment_id, 1)
+        old_record = delivery_expiry_record_key(task_id, old.assignment_id, 1)
+        old_evidence = await client.get(old_record)
+        caps = ("general", "research", "analysis")
+        for cap in caps:
+            await client.zadd(delivery_expiry_index_key(cap), {old_member: 1})
+        _, replayed = await gateway.atomic_claim_task(task_id, old, now="2020-01-01T00:00:10Z")
+        assert replayed
+        for cap in caps:
+            assert await client.zscore(delivery_expiry_index_key(cap), old_member) is not None
+
+        candidates = [
+            replace(
+                old, assignment_id=f"new-{i}", claim_id=f"new-claim-{i}",
+                turn_id=f"new-turn-{i}", request_id=f"new-request-{i}",
+                runtime_principal_id=f"new-principal-{i}", fencing_epoch=2,
+                claimed_at="2020-01-01T00:01:00Z", delivery_expires_at="2020-01-01T00:02:00Z",
+            )
+            for i in range(2)
+        ]
+        results = await asyncio.gather(
+            *(gateway.atomic_claim_task(task_id, claim, now="2020-01-01T00:01:00Z") for claim in candidates),
+            return_exceptions=True,
+        )
+        winners = [result for result in results if isinstance(result, tuple)]
+        losers = [result for result in results if isinstance(result, Exception)]
+        assert len(winners) == len(losers) == 1
+        assert isinstance(losers[0], (TaskAlreadyClaimedError, FencingEpochRaceError))
+        winner = winners[0][0]
+        new_member = delivery_expiry_member(task_id, winner.assignment_id, 2)
+        for cap in caps:
+            assert await client.zscore(delivery_expiry_index_key(cap), old_member) is None
+            new_score = await client.zscore(delivery_expiry_index_key(cap), new_member)
+            assert (new_score is not None) is (cap == "general")
+        assert await client.get(old_record) == old_evidence
+        assert await client.get(delivery_expiry_record_key(task_id, winner.assignment_id, 2)) is not None
+    finally:
+        await gateway.aclose()
+
+
 async def test_redis_atomic_claim_acknowledgement_and_fencing_lifecycle(clean_redis: str) -> None:
     gateway = make_test_gateway(clean_redis)
     try:
@@ -1575,11 +1788,10 @@ async def test_redis_atomic_claim_acknowledgement_and_fencing_lifecycle(clean_re
         acked = await gateway.acknowledge_claim(t_id, "assign-003", "principal-research-2", ack_time)
         assert acked.state == "acknowledged"
         assert acked.acknowledged_at == normalize_canonical_utc_timestamp(ack_time)
-        # Increment 2 deliberately leaves acknowledgement clearing to a later increment.
         current_delivery_member = delivery_expiry_member(t_id, "assign-003", 2)
         assert await gateway._client.zscore(
             delivery_expiry_index_key("research"), current_delivery_member
-        ) is not None
+        ) is None
 
         # 7. Acknowledge replay is idempotent
         acked_replay = await gateway.acknowledge_claim(t_id, "assign-003", "principal-research-2", ack_time)

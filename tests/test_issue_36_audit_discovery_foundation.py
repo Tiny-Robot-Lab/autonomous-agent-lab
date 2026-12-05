@@ -481,7 +481,7 @@ async def test_gateway_resolve_passes_index_key_and_maps_index_conflict() -> Non
 
     assert mock_client.eval.await_count == 1
     _, key_count, *rest = mock_client.eval.await_args.args
-    assert key_count == 7
+    assert key_count == 14
     assert rest[6] == "task.recovery_decisions:task-rec-1"
 
     mock_client.eval = AsyncMock(return_value=["RECOVERY_INDEX_CONFLICT"])
@@ -681,7 +681,7 @@ async def test_gateway_cancel_passes_reference_key_and_maps_reference_conflict()
 
     assert mock_client.eval.await_count == 1
     _, key_count, *rest = mock_client.eval.await_args.args
-    assert key_count == 52
+    assert key_count == 53
     assert rest[48] == f"task.delegation_wave_cancellation_ref:{parent_id}:{wave_id}"
 
 
@@ -765,7 +765,7 @@ async def test_increment_4_lifecycle_eval_layouts() -> None:
         ] + appended, 23),
         ("wave-complete", COMPLETE_WAVE_CHILD_TURN_LUA, completion_prefix + [
             f"task.child_completion:{child}", *wave_prefix, "agent.hints.research",
-        ] + slots(False) + appended, 33),
+        ] + slots(False) + appended + ["task.delivery_expiry_v1:analysis"], 33),
         ("timeout", MATERIALIZE_CLAIM_TIMEOUT_LUA, timeout_prefix + [
             f"task.status:{parent}", f"task.children:{parent}", f"task.continuation:{parent}:1",
             f"task.continuation_latest:{parent}", f"task.child_completion:{child}",
@@ -774,14 +774,15 @@ async def test_increment_4_lifecycle_eval_layouts() -> None:
         ("wave-timeout", MATERIALIZE_WAVE_CHILD_CLAIM_TIMEOUT_LUA, timeout_prefix + [
             f"task.child_completion:{child}", f"task.claim_expiry:{child}",
             *wave_prefix, "agent.hints.research",
-        ] + slots(True) + appended, 18),
+        ] + slots(True) + appended + ["task.delivery_expiry_v1:analysis"], 18),
         ("evaluate", EVALUATE_WAVE_TIMEOUT_LUA, wave_prefix + [
             "agent.hints.research",
-        ] + slots(True) + appended, 13),
+        ] + slots(True) + appended + ["task.delivery_expiry_v1:analysis"], 13),
         ("cancel", CANCEL_DELEGATION_WAVE_LUA, [
             f"task.delegation_wave_cancellation:{parent}:can-1", *wave_prefix,
         ] + slots(True) + [
             f"task.delegation_wave_cancellation_ref:{parent}:{wave_id}", *index_keys,
+            "task.delivery_expiry_v1:analysis",
         ], 15),
     )
     for kind, script, expected_keys, argc in cases:

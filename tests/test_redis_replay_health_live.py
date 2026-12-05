@@ -1162,9 +1162,9 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
             )
 
             candidate, inserted = await gw.add_membership("general", "task-env-claimable")
-            assert inserted and candidate.sequence == 3
+            assert inserted and candidate.sequence == 4
             removed, inserted = await gw.add_membership("general", "task-env-removed")
-            assert inserted and removed.sequence == 4
+            assert inserted and removed.sequence == 5
             assert await gw.remove_membership("general", "task-env-removed")
 
             pending_intent = PendingDispatchIntent(
@@ -1230,7 +1230,7 @@ def _write_full_envelope_state(cluster: LiveRedisAclCluster) -> None:
                 )
                 with pytest.raises(ClaimableWorkIndexWriteError):
                     await restricted.add_membership("general", "task-env-rejected")
-                assert await admin.get("task.claimable_sequence_v1:general") == "5"
+                assert await admin.get("task.claimable_sequence_v1:general") == "6"
                 assert await admin.zscore("task.claimable_v1:general", "task-env-rejected") is None
             finally:
                 await restricted.aclose()
@@ -1534,9 +1534,6 @@ def test_production_envelope_subtraction_matrix() -> None:
                         required_capability="analysis",
                     )
                     expected_delivery_entries = [
-                        ("task-env-child", "assign-env-child", 1, "2026-11-24T12:05:00.000000Z"),
-                        ("task-env-wave-child-1", "assign-env-wc-1", 1, "2026-11-24T12:05:00.000000Z"),
-                        ("task-env-wave-child-2", "assign-env-wc-2", 1, "2026-11-24T12:05:00.000000Z"),
                         (
                             expected_delivery.task_id,
                             expected_delivery.assignment_id,
@@ -1556,14 +1553,15 @@ def test_production_envelope_subtraction_matrix() -> None:
                     )
                     assert _replay_admin_command(
                         cname, cluster.admin_secret, "GET", "task.claimable_sequence_v1:general"
-                    ) == "5"
+                    ) == "6"
                     assert _replay_admin_command(
                         cname, cluster.admin_secret, "ZRANGE", "task.claimable_v1:general",
                         "0", "-1", "WITHSCORES",
                     ) == [
                         ["task-env-q-general", 1],
                         ["task-env-auth-general", 2],
-                        ["task-env-claimable", 3],
+                        ["task-env-expiry", 3],
+                        ["task-env-claimable", 4],
                     ]
                     assert _replay_admin_command(
                         cname,

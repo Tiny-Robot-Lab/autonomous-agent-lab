@@ -431,8 +431,8 @@ async def test_atomic_claim_task_never_passes_empty_lua_keys() -> None:
 
     call_args = gateway._client.eval.call_args.args
     assert call_args[0] == CLAIM_TASK_LUA
-    assert call_args[1] == 15
-    keys_no_grant = list(call_args[2 : 2 + 15])
+    assert call_args[1] == 18
+    keys_no_grant = list(call_args[2 : 2 + 18])
     assert keys_no_grant[:7] == [
         "task.status:task-1",
         "task.claim:task-1",
@@ -454,6 +454,11 @@ async def test_atomic_claim_task_never_passes_empty_lua_keys() -> None:
     ]
     assert keys_no_grant[13] == "task.delivery_expiry_v1:general"
     assert keys_no_grant[14].startswith("task.delivery_expiry_record_v1:")
+    assert keys_no_grant[15:18] == [
+        "task.delivery_expiry_v1:general",
+        "task.delivery_expiry_v1:research",
+        "task.delivery_expiry_v1:analysis",
+    ]
     assert "" not in keys_no_grant
 
     grant = DelegationGrant(
@@ -487,13 +492,14 @@ async def test_atomic_claim_task_never_passes_empty_lua_keys() -> None:
     await gateway.atomic_claim_task("task-1", claim_with_grant, grant=grant, now=now)
 
     call_args_grant = gateway._client.eval.call_args.args
-    assert call_args_grant[1] == 15
-    keys_with_grant = list(call_args_grant[2 : 2 + 15])
+    assert call_args_grant[1] == 18
+    keys_with_grant = list(call_args_grant[2 : 2 + 18])
     assert keys_with_grant[:7] == keys_no_grant[:7]
     assert keys_with_grant[7] == "task.authority_grant:task-1:grant-1"
     assert keys_with_grant[8:13] == keys_no_grant[8:13]
     assert keys_with_grant[13] == "task.delivery_expiry_v1:research"
     assert keys_with_grant[14] == keys_no_grant[14]
+    assert keys_with_grant[15:18] == keys_no_grant[15:18]
     assert "" not in keys_with_grant
 
 

@@ -56,6 +56,10 @@ from orchestrator.domain.principal import (
 )
 from orchestrator.domain.task import CorruptAuthoritativeRecordError
 from orchestrator.infrastructure.redis_adapter import RedisGateway
+from orchestrator.infrastructure.redis_keys import (
+    claimable_work_index_key,
+    claimable_work_sequence_key,
+)
 from orchestrator.presentation.api import create_app
 from research_agent.application.processor import ResearchProcessor
 from research_agent.domain.models import ResearchResult, SynthesisResult
@@ -385,6 +389,75 @@ async def test_redis_acknowledged_claim_execution_expiry_and_fence_invariant(
     assert replayed2
     assert expiry_rec2 == expiry_rec
     assert await clean_gateway.get_fencing_epoch(task_id) == 1
+
+
+@pytest.mark.parametrize(
+    ("capability", "prior_status", "execution_kind"),
+    [
+        ("general", "pending", "initial"),
+        ("analysis", "pending", "initial"),
+        ("research", "resumable", "resumed_continuation"),
+    ],
+)
+async def test_expiry_and_recovery_restore_only_authoritative_partition(
+    clean_gateway: RedisGateway, capability: str, prior_status: str, execution_kind: str
+) -> None:
+    gateway = clean_gateway
+    task_id = f"recovery-index-{uuid4().hex}"
+    now = datetime.now(UTC)
+    task = TaskRequested(
+        task_id=task_id, root_task_id=task_id, parent_task_id=None, prompt="Recovery index",
+        created_at=normalize_canonical_utc_timestamp(now), version=2,
+    )
+    await gateway.register_root_task(task, required_capability=capability)
+    claim = ActiveClaim(
+        task_id=task_id, root_task_id=task_id, assignment_id="assignment",
+        claim_id="claim", turn_id="turn", request_id="request",
+        runtime_principal_id="principal", bound_agent_id="agent",
+        assigned_capability=capability, execution_kind=execution_kind,
+        proof_digest="digest", fencing_epoch=1, prior_claimable_status=prior_status,
+        continuation_version=1 if execution_kind == "resumed_continuation" else None,
+        claimed_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=30)),
+        delivery_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=20)),
+        state="acknowledged", acknowledged_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=25)),
+        execution_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=10)),
+    )
+    await gateway.save_active_claim(claim)
+    await gateway.update_status(task_id, "working")
+    await gateway._client.set(f"task.fence:{task_id}", 1)
+    capabilities = ("general", "research", "analysis")
+    for cap in capabilities:
+        await gateway._client.zadd(claimable_work_index_key(cap), {task_id: 1})
+    sequences = {cap: await gateway._client.get(claimable_work_sequence_key(cap)) for cap in capabilities}
+    now_iso = normalize_canonical_utc_timestamp(now)
+    expiry, replayed = await gateway.transition_expired_claim(task_id, now_iso)
+    assert not replayed
+    assert await gateway.get_status(task_id) == "recovery_required"
+    for cap in capabilities:
+        assert await gateway._client.zscore(claimable_work_index_key(cap), task_id) is None
+        assert await gateway._client.get(claimable_work_sequence_key(cap)) == sequences[cap]
+    expiry_evidence = await gateway._client.get(f"task.claim_expiry:{task_id}")
+    assert (await gateway.transition_expired_claim(task_id, now_iso))[1]
+    command = RecoveryDecisionCommand(
+        recovery_decision_id="decision", task_id=task_id, expired_claim_id=expiry.claim_id,
+        expired_assignment_id=expiry.assignment_id, expired_fencing_epoch=expiry.expired_fencing_epoch,
+        disposition="restore_claimable",
+    )
+    assert not (await gateway.resolve_expired_claim(command, "operator", now_iso))[1]
+    assert await gateway.get_status(task_id) == prior_status
+    for cap in capabilities:
+        score = await gateway._client.zscore(claimable_work_index_key(cap), task_id)
+        if cap == capability:
+            assert score == int(sequences[cap] or 0) + 1
+            assert int(await gateway._client.get(claimable_work_sequence_key(cap))) == score
+        else:
+            assert score is None
+            assert await gateway._client.get(claimable_work_sequence_key(cap)) == sequences[cap]
+    await gateway._client.zrem(claimable_work_index_key(capability), task_id)
+    await gateway.update_status(task_id, "working")
+    assert (await gateway.resolve_expired_claim(command, "operator", now_iso))[1]
+    assert await gateway._client.zscore(claimable_work_index_key(capability), task_id) is None
+    assert await gateway._client.get(f"task.claim_expiry:{task_id}") == expiry_evidence
 
 
 async def test_redis_recovery_resolution_and_subsequent_pull_claim_fence_increment(
