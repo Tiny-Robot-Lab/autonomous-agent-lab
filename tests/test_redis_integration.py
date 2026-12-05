@@ -19,6 +19,7 @@ from agent_contracts import (
     DelegationGrant,
     DelegationProposalRecord,
     InferenceExecutionTelemetry,
+    RequiredCapabilityRecord,
     RootAuthorityRecord,
     StageArtifact,
     TaskContinuation,
@@ -1554,6 +1555,96 @@ async def test_delivery_expiry_restores_authoritative_partition(
         await gateway.aclose()
 
 
+async def _snapshot_redis(client) -> dict[str, bytes]:
+    keys = sorted([key async for key in client.scan_iter()])
+    return {
+        key: await client.execute_command("DUMP", key, NEVER_DECODE=True)
+        for key in keys
+    }
+
+
+@pytest.mark.parametrize("bad_capability", ["general", "analysis"])
+async def test_delivery_expiry_rejects_resumable_with_non_research_capability_without_mutation(
+    clean_redis: str,
+    bad_capability: str,
+) -> None:
+    gateway = make_test_gateway(clean_redis)
+    client = gateway._client
+    task_id = f"expire-resumable-{bad_capability}"
+    try:
+        task = TaskRequested.create("resumable capability guard")
+        object.__setattr__(task, "task_id", task_id)
+        object.__setattr__(task, "root_task_id", task_id)
+        await gateway.register_root_task(task, required_capability="research")
+
+        # NOOP: missing active claim still returns False even with tampered capability
+        await client.set(
+            f"task.required_capability:{task_id}",
+            RequiredCapabilityRecord(
+                task_id=task_id,
+                required_capability=bad_capability,
+                created_at=task.created_at,
+                version=1,
+            ).to_json(),
+        )
+        assert not await gateway.expire_delivery_lease(task_id, now="2020-01-01T00:01:00Z")
+
+        # NOOP: acknowledged claim still returns False even with resumable + tampered capability
+        ack_claim = ActiveClaim(
+            task_id=task_id,
+            root_task_id=task_id,
+            assignment_id="ack-asg",
+            claim_id="ack-claim",
+            turn_id="ack-turn",
+            request_id="ack-req",
+            runtime_principal_id="principal",
+            bound_agent_id="agent",
+            assigned_capability="research",
+            execution_kind="resumed_continuation",
+            proof_digest="digest",
+            fencing_epoch=1,
+            prior_claimable_status="resumable",
+            continuation_version=1,
+            claimed_at="2020-01-01T00:00:00Z",
+            delivery_expires_at="2020-01-01T00:00:30Z",
+            state="acknowledged",
+            acknowledged_at="2020-01-01T00:00:10Z",
+            execution_expires_at="2020-01-01T00:02:00Z",
+        )
+        await gateway.save_active_claim(ack_claim)
+        await gateway.update_status(task_id, "working")
+        assert not await gateway.expire_delivery_lease(task_id, now="2020-01-01T00:01:00Z")
+
+        # NOOP: unexpired claimed_unacknowledged still returns False before the guard
+        unexpired_claim = replace(
+            ack_claim,
+            assignment_id="live-asg",
+            state="claimed_unacknowledged",
+            acknowledged_at=None,
+            execution_expires_at=None,
+            delivery_expires_at="2020-01-01T00:05:00Z",
+        )
+        await gateway.save_active_claim(unexpired_claim)
+        assert not await gateway.expire_delivery_lease(task_id, now="2020-01-01T00:01:00Z")
+
+        # Expired claimed_unacknowledged with prior_claimable_status == "resumable" fails closed
+        expired_claim = replace(
+            unexpired_claim,
+            assigned_capability=bad_capability,
+            delivery_expires_at="2020-01-01T00:00:30Z",
+        )
+        await gateway.save_active_claim(expired_claim)
+        member = delivery_expiry_member(task_id, expired_claim.assignment_id, 1)
+        await client.zadd(delivery_expiry_index_key(bad_capability), {member: 1})
+
+        before = await _snapshot_redis(client)
+        with pytest.raises(CorruptAuthoritativeRecordError):
+            await gateway.expire_delivery_lease(task_id, now="2020-01-01T00:01:00Z")
+        assert await _snapshot_redis(client) == before
+    finally:
+        await gateway.aclose()
+
+
 @pytest.mark.parametrize(
     ("task_id", "assignment_id"),
     [("ascii", "assignment"), ("task.with:punctuation", "assignment:dot.id"),
@@ -1614,6 +1705,132 @@ async def test_superseded_delivery_member_is_exact_and_concurrent(
             assert (new_score is not None) is (cap == "general")
         assert await client.get(old_record) == old_evidence
         assert await client.get(delivery_expiry_record_key(task_id, winner.assignment_id, 2)) is not None
+    finally:
+        await gateway.aclose()
+
+
+@pytest.mark.parametrize("same_identity", [True, False])
+async def test_expired_claim_supersession_rejects_capability_mismatch_in_both_branches(
+    clean_redis: str,
+    same_identity: bool,
+) -> None:
+    gateway = make_test_gateway(clean_redis)
+    client = gateway._client
+    task_id = f"claim-supersede-mismatch-{same_identity}"
+    try:
+        task = TaskRequested.create("expired claim capability guard")
+        object.__setattr__(task, "task_id", task_id)
+        object.__setattr__(task, "root_task_id", task_id)
+        await gateway.register_root_task(task, initial_status="pending", required_capability="general")
+
+        expired_claim = ActiveClaim(
+            task_id=task_id,
+            root_task_id=task_id,
+            assignment_id="old-asg",
+            claim_id="old-claim",
+            turn_id="old-turn",
+            request_id="req-1",
+            runtime_principal_id="principal-1",
+            bound_agent_id="agent-1",
+            assigned_capability="research",
+            execution_kind="initial",
+            proof_digest="digest",
+            fencing_epoch=1,
+            prior_claimable_status="pending",
+            claimed_at="2020-01-01T00:00:00Z",
+            delivery_expires_at="2020-01-01T00:00:30Z",
+        )
+        await gateway.save_active_claim(expired_claim)
+        await gateway.update_status(task_id, "working")
+        await client.set(f"task.fence:{task_id}", 1)
+        old_member = delivery_expiry_member(task_id, expired_claim.assignment_id, 1)
+        await client.zadd(delivery_expiry_index_key("research"), {old_member: 1})
+        await client.set(delivery_expiry_record_key(task_id, expired_claim.assignment_id, 1), "ev-1")
+
+        next_claim = replace(
+            expired_claim,
+            assignment_id="new-asg",
+            claim_id="new-claim",
+            turn_id="new-turn",
+            request_id="req-1" if same_identity else "req-2",
+            runtime_principal_id="principal-1" if same_identity else "principal-2",
+            assigned_capability="general",
+            fencing_epoch=2,
+            claimed_at="2020-01-01T00:01:00Z",
+            delivery_expires_at="2020-01-01T00:02:00Z",
+        )
+        before = await _snapshot_redis(client)
+        with pytest.raises(CorruptAuthoritativeRecordError):
+            await gateway.atomic_claim_task(task_id, next_claim, now="2020-01-01T00:01:00Z")
+        assert await _snapshot_redis(client) == before
+    finally:
+        await gateway.aclose()
+
+
+async def test_same_principal_same_request_expired_supersession_and_unexpired_replay(
+    clean_redis: str,
+) -> None:
+    gateway = make_test_gateway(clean_redis)
+    client = gateway._client
+    task_id = "claim-same-identity-supersession"
+    try:
+        task = TaskRequested.create("same identity supersession")
+        object.__setattr__(task, "task_id", task_id)
+        object.__setattr__(task, "root_task_id", task_id)
+        await gateway.register_root_task(task, initial_status="pending", required_capability="general")
+
+        old = ActiveClaim(
+            task_id=task_id,
+            root_task_id=task_id,
+            assignment_id="asg-1",
+            claim_id="claim-1",
+            turn_id="turn-1",
+            request_id="shared-req",
+            runtime_principal_id="shared-principal",
+            bound_agent_id="agent-1",
+            assigned_capability="general",
+            execution_kind="initial",
+            proof_digest="digest",
+            fencing_epoch=1,
+            prior_claimable_status="pending",
+            claimed_at="2020-01-01T00:00:00Z",
+            delivery_expires_at="2020-01-01T00:00:30Z",
+        )
+        await gateway.atomic_claim_task(task_id, old, now="2020-01-01T00:00:00Z")
+        old_member = delivery_expiry_member(task_id, old.assignment_id, 1)
+        old_record = delivery_expiry_record_key(task_id, old.assignment_id, 1)
+        old_evidence = await client.get(old_record)
+
+        replayed_claim, replayed = await gateway.atomic_claim_task(
+            task_id, old, now="2020-01-01T00:00:10Z"
+        )
+        assert replayed
+        assert replayed_claim.assignment_id == old.assignment_id
+        assert await gateway.get_fencing_epoch(task_id) == 1
+        assert await client.zscore(delivery_expiry_index_key("general"), old_member) is not None
+
+        superseded = replace(
+            old,
+            assignment_id="asg-2",
+            claim_id="claim-2",
+            turn_id="turn-2",
+            fencing_epoch=2,
+            claimed_at="2020-01-01T00:01:00Z",
+            delivery_expires_at="2020-01-01T00:02:00Z",
+        )
+        winner, won_replay = await gateway.atomic_claim_task(
+            task_id, superseded, now="2020-01-01T00:01:00Z"
+        )
+        assert not won_replay
+        assert winner.assignment_id == "asg-2"
+        assert winner.fencing_epoch == 2
+        assert await gateway.get_fencing_epoch(task_id) == 2
+        assert await client.zscore(delivery_expiry_index_key("general"), old_member) is None
+        assert await client.get(old_record) == old_evidence
+        new_member = delivery_expiry_member(task_id, "asg-2", 2)
+        assert await client.zscore(delivery_expiry_index_key("general"), new_member) is not None
+        assert await client.get(delivery_expiry_record_key(task_id, "asg-2", 2)) is not None
+        assert await client.zscore(claimable_work_index_key("general"), task_id) is None
     finally:
         await gateway.aclose()
 
@@ -2419,7 +2636,8 @@ async def test_redis_capability_and_lifecycle_atomic_validation(clean_redis: str
         assert await client.get(f"task.fence:{t_id}") == raw_fence_before
         assert await client.exists(f"task.claim:{t_id}") == 0
 
-        # 4. EXPIRE_DELIVERY_LEASE_LUA restores 'resumable' when prior_claimable_status == 'resumable'
+        # 4. EXPIRE_DELIVERY_LEASE_LUA rejects 'resumable' on non-research ('general'),
+        #    and restores 'resumable' on an authoritative 'research' task
         claim_with_resumable_prior = ActiveClaim(
             task_id=t_id,
             assignment_id="assign-prior-resumable",
@@ -2441,10 +2659,31 @@ async def test_redis_capability_and_lifecycle_atomic_validation(clean_redis: str
         await client.set(f"task.claim:{t_id}", claim_with_resumable_prior.to_json())
         await client.set(f"task.status:{t_id}", json.dumps({"status": "working", "task_id": t_id}))
 
-        expired_restored = await gateway.expire_delivery_lease(t_id, now=now)
+        with pytest.raises(CorruptAuthoritativeRecordError):
+            await gateway.expire_delivery_lease(t_id, now=now)
+
+        t_res_id = f"task_res_{uuid.uuid4().hex[:8]}"
+        res_root = TaskRequested.create("Root research task")
+        object.__setattr__(res_root, "task_id", t_res_id)
+        object.__setattr__(res_root, "root_task_id", t_res_id)
+        await gateway.register_root_task(
+            res_root, initial_status="pending_dispatch", required_capability="research"
+        )
+        await gateway.update_status(t_res_id, "working")
+        research_resumable_claim = replace(
+            claim_with_resumable_prior,
+            task_id=t_res_id,
+            root_task_id=t_res_id,
+            runtime_principal_id="principal-research",
+            bound_agent_id="research-1",
+            assigned_capability="research",
+        )
+        await client.set(f"task.claim:{t_res_id}", research_resumable_claim.to_json())
+
+        expired_restored = await gateway.expire_delivery_lease(t_res_id, now=now)
         assert expired_restored is True
-        assert await client.exists(f"task.claim:{t_id}") == 0
-        raw_stat_exp = await client.get(f"task.status:{t_id}")
+        assert await client.exists(f"task.claim:{t_res_id}") == 0
+        raw_stat_exp = await client.get(f"task.status:{t_res_id}")
         assert raw_stat_exp is not None
         status_after_expire = json.loads(raw_stat_exp)
         assert status_after_expire["status"] == "resumable"

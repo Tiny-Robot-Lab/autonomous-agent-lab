@@ -1717,9 +1717,9 @@ if redis.call('EXISTS', claim_key) == 1 then
         else
             return {'ALREADY_CLAIMED', cur_claim_raw}
         end
-        if has_expired_claim and c_assigned_capability ~= task_required_cap then
-            return {'CORRUPT_CLAIM'}
-        end
+    end
+    if has_expired_claim and c_assigned_capability ~= task_required_cap then
+        return {'CORRUPT_CLAIM'}
     end
 end
 
@@ -5043,6 +5043,9 @@ if c_state == 'claimed_unacknowledged' then
        capability['task_id'] ~= task_id or capability['required_capability'] ~= assigned_capability then
         return {'CORRUPT_REQUIRED_CAPABILITY'}
     end
+    if prior_status == 'resumable' and capability['required_capability'] ~= 'research' then
+        return {'CORRUPT_REQUIRED_CAPABILITY'}
+    end
     local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
     local task_out = {}
     local task_bytes = {}
@@ -5858,6 +5861,9 @@ if not ok_required or type(required_tbl) ~= 'table' or
     return {'CORRUPT_REQUIRED_CAPABILITY'}
 end
 local capability = required_tbl['required_capability']
+if restored_status == 'resumable' and capability ~= 'research' then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
 local claimable_key
 local sequence_key
 if capability == 'general' then
