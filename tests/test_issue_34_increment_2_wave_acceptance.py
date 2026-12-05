@@ -1,11 +1,16 @@
+import asyncio
 import dataclasses
+import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from agent_contracts import (
     MAX_ACCEPTED_WAVE_BYTES,
     MAX_CHILD_INTENT_BYTES,
+    MAX_CLAIMABLE_SEQUENCE,
     MAX_CONTROL_RECORD_BYTES,
     MAX_FRACTION_VALUE,
     MAX_ITEM_CONTROL_FIELDS_BYTES,
@@ -41,6 +46,7 @@ from agent_contracts import (
     normalize_canonical_utc_timestamp,
 )
 from orchestrator.application.ports import (
+    ClaimableWorkIndexWriteError,
     ClaimDeadlineNotExpiredError,
     ClaimNotFoundError,
     ClaimTimeoutConflictError,
@@ -352,6 +358,36 @@ def test_accepted_wave_size_bound_and_record_roundtrips() -> None:
     )
     assert rec.required_child_task_ids == ("c-1", "c-2")
     assert DelegationWaveProposalRecord.from_json(rec.to_json()) == rec
+    ordered_rec = dataclasses.replace(rec, proposed_child_task_ids=("c-2", "c-1"))
+    assert ordered_rec.proposed_child_task_ids == ("c-2", "c-1")
+    assert DelegationWaveProposalRecord.from_json(ordered_rec.to_json()) == ordered_rec
+
+    legacy_data = rec.to_dict()
+    legacy_data.pop("proposed_child_task_ids", None)
+    legacy_rec = DelegationWaveProposalRecord.from_dict(legacy_data)
+    assert legacy_rec.proposed_child_task_ids is None
+
+    for invalid_order in (
+        ("c-1", "c-1"),
+        ("c-1", "c-3"),
+        ("c-1",),
+        "c-1,c-2",
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            dataclasses.replace(rec, proposed_child_task_ids=invalid_order)
+    oversized_id = "x" * (MAX_WAVE_IDENTIFIER_BYTES + 1)
+    with pytest.raises(ValueError, match="UTF-8 byte bound"):
+        dataclasses.replace(
+            rec,
+            required_child_task_ids=("c-1", oversized_id),
+            proposed_child_task_ids=("c-1", oversized_id),
+        )
+    with pytest.raises(ValueError, match="parent_task_id"):
+        dataclasses.replace(
+            rec,
+            required_child_task_ids=("c-1", "p-1"),
+            proposed_child_task_ids=("p-1", "c-1"),
+        )
 
     y = WaveYieldRecord(
         assignment_id="a-1",
@@ -382,6 +418,67 @@ def test_accepted_wave_size_bound_and_record_roundtrips() -> None:
     assert DelegationWaveResponse.from_json(resp.to_json()) == resp
     with pytest.raises(ValueError, match="continuation_version must be 2"):
         DelegationWaveResponse.from_dict({**resp.to_dict(), "continuation_version": 3})
+
+
+@pytest.mark.anyio
+async def test_wave_acceptance_preserves_minted_proposal_order() -> None:
+    store = InMemoryAuthoritativeTaskStore()
+    dt = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
+    principal, parent_id, assignment_id, proof, _artifact = await _setup_acknowledged_wave_parent(
+        store, parent_id="root-proposal-order", now_dt=dt
+    )
+    request = DelegationWaveProposalRequest(
+        proposal_id="proposal-order",
+        items=_wave_items(parent_id, count=2),
+        barrier_policy="WAIT_ALL",
+    )
+    child_uuid_a = "00000000-0000-0000-0000-000000000002"
+    child_uuid_b = "00000000-0000-0000-0000-000000000001"
+    uuid_values = [
+        "wave-id",
+        "decision-id",
+        child_uuid_a,
+        child_uuid_b,
+        "hint-id-a",
+        "hint-id-b",
+    ]
+    wave_uc = AcceptDelegationWave(store, PEPPER, clock=lambda: dt + timedelta(seconds=2))
+    with (
+        patch("orchestrator.application.use_cases.uuid4", side_effect=uuid_values),
+        patch.object(store, "accept_delegation_wave", wraps=store.accept_delegation_wave) as accept,
+    ):
+        response = await wave_uc.execute(
+            principal,
+            parent_id,
+            assignment_id,
+            proof,
+            request,
+        )
+
+    proposal = store.wave_proposals[(parent_id, request.proposal_id)]
+    proposed_order = (f"task-analysis-{child_uuid_a}", f"task-analysis-{child_uuid_b}")
+    assert proposal.proposed_child_task_ids == proposed_order
+    assert proposal.required_child_task_ids == tuple(sorted(proposed_order))
+    call = accept.await_args.kwargs
+    assert tuple(item.task_id for item in call["child_task_inputs"]) == proposed_order
+    assert tuple(item.prompt for item in call["child_task_inputs"]) == (
+        "Analyze angle 1",
+        "Analyze angle 2",
+    )
+    assert tuple(hint.task_id for hint in call["wake_up_hints"]) == proposed_order
+    assert response.required_child_task_ids == tuple(sorted(proposed_order))
+    assert "proposed_child_task_ids" not in response.to_dict()
+
+    reversed_request = dataclasses.replace(request, items=tuple(reversed(request.items)))
+    assert compute_wave_proposal_fingerprint(
+        parent_task_id=parent_id,
+        assignment_id=assignment_id,
+        request=request,
+    ) != compute_wave_proposal_fingerprint(
+        parent_task_id=parent_id,
+        assignment_id=assignment_id,
+        request=reversed_request,
+    )
 
 
 # ==============================================================================
@@ -1054,6 +1151,10 @@ async def test_v2_child_completion_and_timeout_fail_closed_without_parent_resump
 async def test_live_redis_gateway_wave_acceptance_claim_replay_and_fail_closed() -> None:
     import redis.asyncio as aioredis
     from orchestrator.infrastructure.redis_adapter import RedisGateway
+    from orchestrator.infrastructure.redis_keys import (
+        claimable_work_index_key,
+        claimable_work_sequence_key,
+    )
 
     from scripts.redis_acl_live_harness import LiveRedisAclCluster
 
@@ -1073,6 +1174,10 @@ async def test_live_redis_gateway_wave_acceptance_claim_replay_and_fail_closed()
         dt = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
         now_iso = normalize_canonical_utc_timestamp(dt)
         principal = _principal()
+        p2_wave_uc = None
+        p2_request = None
+        p2_assignment_id = None
+        p2_assignment_proof = None
 
         # 1. V1 Research root claim still succeeds
         v1_root = "live-v1-root"
@@ -1134,10 +1239,46 @@ async def test_live_redis_gateway_wave_acceptance_claim_replay_and_fail_closed()
                 barrier_policy="PARTIAL" if child_count == 3 else "WAIT_ALL",
                 required_success_fraction=RequiredSuccessFraction(2, 3) if child_count == 3 else None,
             )
-            resp = await wave_uc.execute(
-                principal, parent_id, v2_claim.assignment.assignment_id, v2_claim.assignment_proof, req
+            sequence_key = claimable_work_sequence_key("analysis")
+            sequence_before = int(await admin.get(sequence_key) or 0)
+            hint_count_before_acceptance = await admin.llen("agent.hints.analysis")
+            resp, concurrent_resp = await asyncio.gather(
+                wave_uc.execute(
+                    principal,
+                    parent_id,
+                    v2_claim.assignment.assignment_id,
+                    v2_claim.assignment_proof,
+                    req,
+                ),
+                wave_uc.execute(
+                    principal,
+                    parent_id,
+                    v2_claim.assignment.assignment_id,
+                    v2_claim.assignment_proof,
+                    req,
+                ),
             )
+            assert concurrent_resp == resp
             assert len(resp.required_child_task_ids) == child_count
+            proposal_record = await gw.get_delegation_wave_proposal(parent_id, req.proposal_id)
+            assert proposal_record is not None
+            proposed_order = proposal_record.proposed_child_task_ids
+            assert proposed_order is not None
+            assert proposal_record.required_child_task_ids == tuple(sorted(proposed_order))
+            assert await admin.get(sequence_key) == str(sequence_before + child_count)
+            for position, child_id in enumerate(proposed_order, start=1):
+                child_status_raw = await admin.get(f"task.status:{child_id}")
+                assert child_status_raw is not None
+                assert json.loads(child_status_raw)["status"] == "pending"
+                assert await admin.zscore(claimable_work_index_key("analysis"), child_id) == (
+                    sequence_before + position
+                )
+                assert await admin.zscore(claimable_work_index_key("general"), child_id) is None
+                assert await admin.zscore(claimable_work_index_key("research"), child_id) is None
+            new_hints = await admin.lrange(
+                "agent.hints.analysis", hint_count_before_acceptance, -1
+            )
+            assert [json.loads(hint)["task_id"] for hint in new_hints] == list(proposed_order)
             assert await gw.get_status(parent_id) == "waiting_for_children"
             assert await gw.get_latest_continuation_version(parent_id) == 2
             cont = await gw.get_continuation(parent_id, 2)
@@ -1146,11 +1287,21 @@ async def test_live_redis_gateway_wave_acceptance_claim_replay_and_fail_closed()
 
             # Exact replay returns identical wave & child IDs without duplicate hints
             hint_count_before = await admin.llen("agent.hints.analysis")
+            sequence_before_replay = await admin.get(sequence_key)
             replay = await wave_uc.execute(
                 principal, parent_id, v2_claim.assignment.assignment_id, v2_claim.assignment_proof, req
             )
             assert replay == resp
             assert await admin.llen("agent.hints.analysis") == hint_count_before
+            assert await admin.get(sequence_key) == sequence_before_replay
+            for child_id in proposed_order:
+                assert await admin.zscore(claimable_work_index_key("analysis"), child_id) is not None
+
+            if child_count == 2:
+                p2_wave_uc = wave_uc
+                p2_request = req
+                p2_assignment_id = v2_claim.assignment.assignment_id
+                p2_assignment_proof = v2_claim.assignment_proof
 
             # Standalone save_continuation(v2) rejected
             with pytest.raises(ValueError, match="v1 only"):
@@ -1167,6 +1318,25 @@ async def test_live_redis_gateway_wave_acceptance_claim_replay_and_fail_closed()
         await AcknowledgeAssignment(gw, PEPPER, clock=lambda: dt + timedelta(seconds=6)).execute(
             analysis_prin, c1, c1_claim.assignment.assignment_id, c1_claim.assignment_proof
         )
+        sequence_key = claimable_work_sequence_key("analysis")
+        sequence_after_claim = await admin.get(sequence_key)
+        assert await admin.zscore(claimable_work_index_key("analysis"), c1) is None
+        assert p2_wave_uc is not None
+        assert p2_request is not None
+        assert p2_assignment_id is not None
+        assert p2_assignment_proof is not None
+        hint_count_after_claim = await admin.llen("agent.hints.analysis")
+        replay_after_claim = await p2_wave_uc.execute(
+            principal,
+            p2,
+            p2_assignment_id,
+            p2_assignment_proof,
+            p2_request,
+        )
+        assert replay_after_claim.required_child_task_ids == tuple(sorted((c1, c2)))
+        assert await admin.zscore(claimable_work_index_key("analysis"), c1) is None
+        assert await admin.get(sequence_key) == sequence_after_claim
+        assert await admin.llen("agent.hints.analysis") == hint_count_after_claim
         complete_uc = CompleteTurn(gw, gw, PEPPER, clock=lambda: dt + timedelta(seconds=7))
         c1_live_resp = await complete_uc.execute(
             principal=analysis_prin,
@@ -1190,6 +1360,373 @@ async def test_live_redis_gateway_wave_acceptance_claim_replay_and_fail_closed()
     finally:
         await admin.aclose()
         await gw.aclose()
+        cluster.cleanup()
+
+
+@pytest.mark.live_redis_acl
+@pytest.mark.anyio
+async def test_live_redis_wave_preflight_rejections_are_atomic() -> None:
+    import redis.asyncio as aioredis
+    from orchestrator.infrastructure.redis_adapter import RedisGateway
+    from orchestrator.infrastructure.redis_keys import (
+        claimable_work_index_key,
+        claimable_work_sequence_key,
+    )
+
+    from scripts.redis_acl_live_harness import LiveRedisAclCluster
+
+    class CaptureComplete(Exception):
+        pass
+
+    class SerializedProposal:
+        def __init__(self, record: DelegationWaveProposalRecord, payload: dict[str, object]) -> None:
+            self._record = record
+            self._payload = payload
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._record, name)
+
+        def to_json(self) -> str:
+            return json.dumps(self._payload, separators=(",", ":"))
+
+    cluster = LiveRedisAclCluster.start(build_service_images=False, publish_host_port=True)
+    gateway = RedisGateway(
+        cluster.redis_url,
+        username="orchestrator",
+        password=cluster.secrets_map["orchestrator"],
+    )
+    admin = aioredis.from_url(
+        cluster.redis_url,
+        username="fixture-admin",
+        password=cluster.admin_secret,
+        decode_responses=True,
+    )
+    try:
+        dt = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
+        now_iso = normalize_canonical_utc_timestamp(dt)
+        parent_id = "live-wave-preflight-root"
+        principal = _principal()
+        await gateway.register_root_task(
+            TaskRequested(
+                task_id=parent_id,
+                prompt="wave preflight",
+                created_at=now_iso,
+                root_task_id=parent_id,
+                parent_task_id=None,
+            ),
+            initial_status="pending",
+            required_capability="research",
+        )
+        claim = await ClaimTask(
+            gateway,
+            PEPPER,
+            clock=lambda: dt,
+            allow_wave_delegation_grant=True,
+        ).execute(principal, parent_id, "req-wave-preflight", "research", "initial")
+        await AcknowledgeAssignment(gateway, PEPPER, clock=lambda: dt).execute(
+            principal, parent_id, claim.assignment.assignment_id, claim.assignment_proof
+        )
+        active_claim = await gateway.get_active_claim(parent_id)
+        assert active_claim is not None
+
+        first_ref = ArtifactReference(parent_id, "art-wave-preflight-1", 1)
+        second_ref = ArtifactReference(parent_id, "art-wave-preflight-2", 1)
+        for artifact_ref in (first_ref, second_ref):
+            await gateway.save_stage_artifact(
+                StageArtifact(
+                    producing_task_id=parent_id,
+                    artifact_id=artifact_ref.artifact_id,
+                    artifact_version=artifact_ref.artifact_version,
+                    artifact_type="research_material",
+                    producing_turn_id=active_claim.turn_id,
+                    created_at=now_iso,
+                    payload_schema_version=1,
+                    content={"material": artifact_ref.artifact_id},
+                    sealed=True,
+                ),
+                active_claim.assignment_id,
+                principal.principal_id,
+                active_claim.fencing_epoch,
+            )
+
+        request = DelegationWaveProposalRequest(
+            proposal_id="prop-wave-preflight",
+            items=(
+                DelegationWaveProposalItem(
+                    item_id="preflight-first",
+                    child_intent="Analyze first artifact",
+                    artifact_reference=first_ref,
+                ),
+                DelegationWaveProposalItem(
+                    item_id="preflight-second",
+                    child_intent="Analyze second artifact",
+                    artifact_reference=second_ref,
+                ),
+            ),
+            barrier_policy="WAIT_ALL",
+        )
+        captured: dict[str, object] = {}
+
+        async def capture_acceptance(**kwargs: object) -> tuple[object, bool]:
+            captured.update(kwargs)
+            raise CaptureComplete
+
+        use_case = AcceptDelegationWave(gateway, PEPPER, clock=lambda: dt)
+        with (
+            patch.object(gateway, "accept_delegation_wave", new=capture_acceptance),
+            pytest.raises(CaptureComplete),
+        ):
+            await use_case.execute(
+                principal,
+                parent_id,
+                claim.assignment.assignment_id,
+                claim.assignment_proof,
+                request,
+            )
+
+        proposal = captured["proposal"]
+        assert isinstance(proposal, DelegationWaveProposalRecord)
+        child_ids = proposal.proposed_child_task_ids
+        assert child_ids is not None and len(child_ids) == 2
+        later_child = child_ids[1]
+        proposal_id = proposal.proposal_id
+        wave_id = proposal.wave_id
+        sequence_key = claimable_work_sequence_key("analysis")
+        index_keys = {
+            capability: claimable_work_index_key(capability)
+            for capability in ("general", "research", "analysis")
+        }
+        artifact_keys = [
+            f"task.artifact:{parent_id}:{ref.artifact_id}:{ref.artifact_version}"
+            for ref in (first_ref, second_ref)
+        ]
+        state_keys = [
+            f"task.status:{parent_id}",
+            f"task.claim:{parent_id}",
+            f"task.authority:{parent_id}",
+            f"task.authority_grant:{parent_id}:{claim.assignment.delegation_grant_id}",
+            f"task.children:{parent_id}",
+            f"task.consumed_grants:{parent_id}",
+            f"task.consumed_waves:{parent_id}",
+            f"task.assignment_yield:{parent_id}:{claim.assignment.assignment_id}",
+            f"task.continuation:{parent_id}:2",
+            f"task.continuation_latest:{parent_id}",
+            f"task.delegation_wave_proposal:{parent_id}:{proposal_id}",
+            f"task.delegation_wave:{parent_id}:{wave_id}",
+            *artifact_keys,
+            *[
+                f"task.{suffix}:{child_id}"
+                for child_id in child_ids
+                for suffix in ("status", "lineage", "required_capability", "claim_deadline", "fence")
+            ],
+            *[f"task.input:{child_id}:1" for child_id in child_ids],
+            *index_keys.values(),
+            sequence_key,
+            "agent.hints.analysis",
+        ]
+
+        async def snapshot() -> dict[str, object]:
+            result: dict[str, object] = {}
+            for key in state_keys:
+                key_type = await admin.type(key)
+                if key_type == "string":
+                    value: object = await admin.get(key)
+                elif key_type == "list":
+                    value = await admin.lrange(key, 0, -1)
+                elif key_type == "set":
+                    value = sorted(await admin.smembers(key))
+                elif key_type == "zset":
+                    value = await admin.zrange(key, 0, -1, withscores=True)
+                else:
+                    value = None
+                result[key] = (key_type, value)
+            return result
+
+        async def assert_rejection(
+            expected_error: type[Exception],
+            *,
+            mutate: Callable[[], Awaitable[None]] | None = None,
+            cleanup: Callable[[], Awaitable[None]] | None = None,
+            kwargs: dict[str, object] | None = None,
+        ) -> None:
+            if mutate is not None:
+                await mutate()
+            before = await snapshot()
+            with pytest.raises(expected_error):
+                await gateway.accept_delegation_wave(**(kwargs or captured))  # type: ignore[arg-type]
+            assert await snapshot() == before
+            if cleanup is not None:
+                await cleanup()
+
+        async def seed_later_status() -> None:
+            await admin.set(f"task.status:{later_child}", json.dumps({"status": "pending"}))
+
+        async def cleanup_later_status() -> None:
+            await admin.delete(f"task.status:{later_child}")
+
+        await assert_rejection(
+            ConflictingChildTaskRegistrationError,
+            mutate=seed_later_status,
+            cleanup=cleanup_later_status,
+        )
+
+        saved_second_artifact = await admin.get(artifact_keys[1])
+        assert saved_second_artifact is not None
+        bad_artifact = json.loads(saved_second_artifact)
+        bad_artifact["sealed"] = False
+
+        async def seed_bad_artifact() -> None:
+            await admin.set(artifact_keys[1], json.dumps(bad_artifact, separators=(",", ":")))
+
+        async def restore_second_artifact() -> None:
+            await admin.set(artifact_keys[1], saved_second_artifact)
+
+        await assert_rejection(
+            ValueError,
+            mutate=seed_bad_artifact,
+            cleanup=restore_second_artifact,
+        )
+
+        for index_key in index_keys.values():
+            async def seed_membership(key: str = index_key) -> None:
+                await admin.zadd(key, {later_child: 777})
+
+            async def cleanup_membership(key: str = index_key) -> None:
+                await admin.zrem(key, later_child)
+
+            await assert_rejection(
+                ConflictingChildTaskRegistrationError,
+                mutate=seed_membership,
+                cleanup=cleanup_membership,
+            )
+
+        async def seed_wrong_index_type() -> None:
+            await admin.set(index_keys["analysis"], "not-a-zset")
+
+        async def cleanup_wrong_index_type() -> None:
+            await admin.delete(index_keys["analysis"])
+
+        await assert_rejection(
+            CorruptAuthoritativeRecordError,
+            mutate=seed_wrong_index_type,
+            cleanup=cleanup_wrong_index_type,
+        )
+
+        async def seed_wrong_sequence_type() -> None:
+            await admin.rpush(sequence_key, "not-a-string")
+
+        async def cleanup_wrong_sequence_type() -> None:
+            await admin.delete(sequence_key)
+
+        await assert_rejection(
+            CorruptAuthoritativeRecordError,
+            mutate=seed_wrong_sequence_type,
+            cleanup=cleanup_wrong_sequence_type,
+        )
+
+        for sequence_value, error_type in (
+            ("01", CorruptAuthoritativeRecordError),
+            (str(MAX_CLAIMABLE_SEQUENCE - 1), ClaimableWorkIndexWriteError),
+        ):
+            async def seed_sequence(value: str = sequence_value) -> None:
+                await admin.set(sequence_key, value)
+
+            async def cleanup_sequence() -> None:
+                await admin.delete(sequence_key)
+
+            await assert_rejection(
+                error_type,
+                mutate=seed_sequence,
+                cleanup=cleanup_sequence,
+            )
+
+        for malformed_ids in ((child_ids[0], child_ids[0]), (child_ids[0], "task-wave-extra")):
+            malformed_payload = json.loads(proposal.to_json())
+            malformed_payload["proposed_child_task_ids"] = list(malformed_ids)
+            tampered_kwargs = {
+                **captured,
+                "proposal": SerializedProposal(proposal, malformed_payload),
+            }
+            await assert_rejection(
+                DelegationConflictError,
+                kwargs=tampered_kwargs,
+            )
+
+        legacy_proposal = dataclasses.replace(proposal, proposed_child_task_ids=None)
+        legacy_kwargs = {**captured, "proposal": legacy_proposal}
+        accepted, is_replay = await gateway.accept_delegation_wave(**legacy_kwargs)  # type: ignore[arg-type]
+        assert not is_replay
+        assert accepted.proposed_child_task_ids is None
+
+        progressed_child = proposal.required_child_task_ids[0]
+        await ClaimTask(gateway, PEPPER, clock=lambda: dt + timedelta(seconds=1)).execute(
+            _principal("preflight-analysis", "preflight-analysis-agent", ("analysis",)),
+            progressed_child,
+            "req-preflight-child",
+            "analysis",
+            "delegated_child",
+        )
+        assert await admin.zscore(index_keys["analysis"], progressed_child) is None
+        proposal_key = f"task.delegation_wave_proposal:{parent_id}:{proposal_id}"
+        legacy_raw = await admin.get(proposal_key)
+        assert legacy_raw is not None
+        legacy_data = json.loads(legacy_raw)
+        assert "proposed_child_task_ids" not in legacy_data
+        assert legacy_data["required_child_task_ids"] == list(proposal.required_child_task_ids)
+
+        raw_admin = aioredis.from_url(
+            cluster.redis_url,
+            username="fixture-admin",
+            password=cluster.admin_secret,
+            decode_responses=False,
+        )
+        try:
+            async def snapshot_all() -> dict[bytes, bytes | None]:
+                return {key: await raw_admin.dump(key) for key in await raw_admin.keys("*")}
+
+            for value in ("absent", None):
+                payload = dict(legacy_data)
+                if value is None:
+                    payload["proposed_child_task_ids"] = None
+                    await admin.set(proposal_key, json.dumps(payload))
+                before = await snapshot_all()
+                replay, is_replay = await gateway.accept_delegation_wave(**legacy_kwargs)  # type: ignore[arg-type]
+                assert is_replay
+                assert replay.proposed_child_task_ids is None
+                assert replay.required_child_task_ids == proposal.required_child_task_ids
+                assert await snapshot_all() == before
+                assert await admin.zscore(index_keys["analysis"], progressed_child) is None
+
+            ordered_payload = dict(legacy_data)
+            ordered_payload["proposed_child_task_ids"] = list(reversed(proposal.required_child_task_ids))
+            await admin.set(proposal_key, json.dumps(ordered_payload))
+            before = await snapshot_all()
+            replay, is_replay = await gateway.accept_delegation_wave(**legacy_kwargs)  # type: ignore[arg-type]
+            assert is_replay
+            assert replay.proposed_child_task_ids == tuple(reversed(proposal.required_child_task_ids))
+            assert await snapshot_all() == before
+
+            for malformed_order in (
+                "not-an-array",
+                [child_ids[0]],
+                [child_ids[0], child_ids[0]],
+                [child_ids[0], "foreign-child"],
+                [child_ids[0], parent_id],
+                [child_ids[0], "  "],
+                [child_ids[0], "é" * 129],
+            ):
+                payload = dict(legacy_data)
+                payload["proposed_child_task_ids"] = malformed_order
+                await admin.set(proposal_key, json.dumps(payload))
+                before = await snapshot_all()
+                with pytest.raises(CorruptAuthoritativeRecordError, match="CORRUPT_PROPOSAL"):
+                    await gateway.accept_delegation_wave(**legacy_kwargs)  # type: ignore[arg-type]
+                assert await snapshot_all() == before
+        finally:
+            await raw_admin.aclose()
+    finally:
+        await admin.aclose()
+        await gateway.aclose()
         cluster.cleanup()
 
 

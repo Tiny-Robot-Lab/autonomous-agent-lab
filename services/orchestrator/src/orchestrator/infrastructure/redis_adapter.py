@@ -2117,6 +2117,10 @@ local child_input_key = KEYS[20]
 local child_deadline_key = KEYS[21]
 local child_fence_key = KEYS[22]
 local hint_queue_key = KEYS[23]
+local claimable_general_key = KEYS[24]
+local claimable_research_key = KEYS[25]
+local claimable_analysis_key = KEYS[26]
+local claimable_sequence_key = KEYS[27]
 
 local parent_task_id = ARGV[1]
 local proposal_id = ARGV[2]
@@ -2142,6 +2146,7 @@ local pre_serialized_continuation_json = ARGV[21]
 local pre_serialized_parent_status_json = ARGV[22]
 local pre_serialized_yield_json = ARGV[23]
 local pre_serialized_hint_json = ARGV[24]
+local max_claimable_sequence = tonumber(ARGV[25])
 
 -- =============================================================================
 -- PHASE 1: Strictly Read-Only Validations (Zero Mutations)
@@ -2167,6 +2172,11 @@ if redis.call('EXISTS', proposal_key) == 1 then
     else
         return {'PROPOSAL_CONFLICT'}
     end
+end
+
+if child_task_id == '' or string.match(child_task_id, '^%s*$') or
+   string.len(child_task_id) > 256 then
+    return {'CORRUPT_CHILD_TASK_ID'}
 end
 
 -- 2. Validate Parent Task Existence & Status
@@ -2535,6 +2545,58 @@ if pinput['artifact_references'] ~= nil and type(pinput['artifact_references']) 
     return {'CORRUPT_PARENT_INPUT'}
 end
 
+-- 13. Validate candidate child records and claimable-work projection
+local ok_child_status, child_status = pcall(cjson.decode, pre_serialized_child_status_json)
+local ok_child_capability, child_capability = pcall(cjson.decode, pre_serialized_child_capability_json)
+if not ok_child_status or type(child_status) ~= 'table' or
+   child_status['task_id'] ~= child_task_id or child_status['status'] ~= 'pending' or
+   child_status['claim_deadline'] ~= child_deadline_iso then
+    return {'CORRUPT_CHILD_STATUS'}
+end
+if not ok_child_capability or type(child_capability) ~= 'table' or
+   child_capability['task_id'] ~= child_task_id or
+   child_capability['required_capability'] ~= 'analysis' or child_capability['version'] ~= 1 then
+    return {'CORRUPT_CHILD_CAPABILITY'}
+end
+
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(claimable_keys) do
+    local index_type = redis.call('TYPE', key)['ok']
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+    if redis.call('ZSCORE', key, child_task_id) then
+        return {'CHILD_ALREADY_CLAIMABLE'}
+    end
+end
+local sequence_type = redis.call('TYPE', claimable_sequence_key)['ok']
+if sequence_type ~= 'none' and sequence_type ~= 'string' then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+end
+if not max_claimable_sequence or max_claimable_sequence < 1 or
+   math.floor(max_claimable_sequence) ~= max_claimable_sequence then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+end
+local sequence_raw = redis.call('GET', claimable_sequence_key)
+local current_sequence = 0
+if sequence_raw then
+    if not string.match(sequence_raw, '^%d+$') or
+       (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    current_sequence = tonumber(sequence_raw)
+    if not current_sequence or current_sequence < 0 or
+       current_sequence > max_claimable_sequence or
+       math.floor(current_sequence) ~= current_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+end
+if current_sequence >= max_claimable_sequence then
+    return {'SEQUENCE_OVERFLOW'}
+end
+
 -- =============================================================================
 -- PHASE 2: Mechanically Non-Failing Writes (Atomic Commit)
 -- =============================================================================
@@ -2542,6 +2604,9 @@ redis.call('SET', proposal_key, pre_serialized_proposal_json)
 redis.call('SET', child_status_key, pre_serialized_child_status_json)
 redis.call('SET', child_lineage_key, pre_serialized_child_lineage_json)
 redis.call('SET', child_capability_key, pre_serialized_child_capability_json)
+local next_claimable_sequence = string.format('%.0f', current_sequence + 1)
+redis.call('SET', claimable_sequence_key, next_claimable_sequence)
+redis.call('ZADD', claimable_analysis_key, 'NX', next_claimable_sequence, child_task_id)
 redis.call('SET', child_input_key, pre_serialized_child_input_json)
 redis.call('SET', child_deadline_key, child_deadline_iso)
 redis.call('SET', child_fence_key, '0')
@@ -2610,6 +2675,10 @@ local art1_key = KEYS[42]
 local art2_key = KEYS[43]
 local art3_key = KEYS[44]
 local art4_key = KEYS[45]
+local claimable_general_key = KEYS[46]
+local claimable_research_key = KEYS[47]
+local claimable_analysis_key = KEYS[48]
+local claimable_sequence_key = KEYS[49]
 
 local parent_task_id = ARGV[1]
 local proposal_id = ARGV[2]
@@ -2671,6 +2740,7 @@ local c4_art_ver = tonumber(ARGV[52])
 
 local expected_frac_num_raw = ARGV[53]
 local expected_frac_den_raw = ARGV[54]
+local max_claimable_sequence = tonumber(ARGV[55])
 
 local function key_type(key)
     local t = redis.call('TYPE', key)
@@ -2749,7 +2819,8 @@ end
 local function validate_candidate_child(
     cid, expected_cid, status_json, lineage_json, cap_json, input_json, hint_json, art_id, art_ver_raw
 )
-    if type(cid) ~= 'string' or cid == '' or cid ~= expected_cid or cid == parent_task_id then
+    if type(cid) ~= 'string' or cid == '' or string.len(cid) > 256 or
+       string.match(cid, '^%s*$') or cid ~= expected_cid or cid == parent_task_id then
         return 'WAVE_CONSISTENCY_MISMATCH'
     end
     local art_ver = tonumber(art_ver_raw)
@@ -2818,6 +2889,32 @@ if redis.call('EXISTS', proposal_key) == 1 then
        type(s_children) ~= 'table' or #s_children < 2 or #s_children > 4 or
        type(s_deadline) ~= 'string' or s_deadline == '' then
         return {'CORRUPT_PROPOSAL'}
+    end
+
+    local s_proposed = stored['proposed_child_task_ids']
+    if s_proposed ~= nil and s_proposed ~= cjson.null then
+        if type(s_proposed) ~= 'table' or #s_proposed ~= #s_children then
+            return {'CORRUPT_PROPOSAL'}
+        end
+        local required_set = {}
+        for idx = 1, #s_children do
+            local cid = s_children[idx]
+            if type(cid) ~= 'string' or cid == '' or string.match(cid, '^%s*$') or
+               string.len(cid) > 256 or cid == parent_task_id or required_set[cid] then
+                return {'CORRUPT_PROPOSAL'}
+            end
+            required_set[cid] = true
+        end
+        local proposed_set = {}
+        for idx = 1, #s_proposed do
+            local cid = s_proposed[idx]
+            if type(cid) ~= 'string' or cid == '' or string.match(cid, '^%s*$') or
+               string.len(cid) > 256 or cid == parent_task_id or
+               not required_set[cid] or proposed_set[cid] then
+                return {'CORRUPT_PROPOSAL'}
+            end
+            proposed_set[cid] = true
+        end
     end
 
     local s_wave_key = 'task.delegation_wave:' .. parent_task_id .. ':' .. s_wave_id
@@ -3089,6 +3186,39 @@ for idx = 1, child_count do
         return {'WAVE_CONSISTENCY_MISMATCH'}
     end
 end
+local acceptance_child_ids = {}
+local proposed_child_ids = p_pre['proposed_child_task_ids']
+if proposed_child_ids == nil or proposed_child_ids == cjson.null then
+    for idx = 1, child_count do
+        acceptance_child_ids[idx] = p_pre['required_child_task_ids'][idx]
+    end
+else
+    if type(proposed_child_ids) ~= 'table' or #proposed_child_ids ~= child_count then
+        return {'WAVE_CONSISTENCY_MISMATCH'}
+    end
+    local required_child_set = {}
+    for idx = 1, child_count do
+        local required_id = p_pre['required_child_task_ids'][idx]
+        if type(required_id) ~= 'string' or required_id == '' or
+           string.len(required_id) > 256 or string.match(required_id, '^%s*$') or
+           required_child_set[required_id] then
+            return {'WAVE_CONSISTENCY_MISMATCH'}
+        end
+        required_child_set[required_id] = true
+    end
+    local seen_proposed_ids = {}
+    for idx = 1, child_count do
+        local proposed_id = proposed_child_ids[idx]
+        if type(proposed_id) ~= 'string' or proposed_id == '' or
+           string.len(proposed_id) > 256 or string.match(proposed_id, '^%s*$') or
+           proposed_id == parent_task_id or not required_child_set[proposed_id] or
+           seen_proposed_ids[proposed_id] then
+            return {'WAVE_CONSISTENCY_MISMATCH'}
+        end
+        seen_proposed_ids[proposed_id] = true
+        acceptance_child_ids[idx] = proposed_id
+    end
+end
 if barrier_policy == 'PARTIAL' then
     local req_sc = tonumber(req_success_count_raw)
     if not req_sc or req_sc < 1 or req_sc > child_count or w_pre['required_success_count'] ~= req_sc or p_pre['required_success_count'] ~= req_sc then
@@ -3100,18 +3230,18 @@ if not validate_fraction_value(w_pre['required_success_fraction'], barrier_polic
     return {'POLICY_BOUNDS_VIOLATION'}
 end
 
-local cand_err = validate_candidate_child(c1_id, w_pre['required_child_task_ids'][1], c1_status_json, c1_lineage_json, c1_cap_json, c1_input_json, c1_hint_json, c1_art_id, c1_art_ver)
+local cand_err = validate_candidate_child(c1_id, acceptance_child_ids[1], c1_status_json, c1_lineage_json, c1_cap_json, c1_input_json, c1_hint_json, c1_art_id, c1_art_ver)
 if cand_err then return {cand_err} end
-cand_err = validate_candidate_child(c2_id, w_pre['required_child_task_ids'][2], c2_status_json, c2_lineage_json, c2_cap_json, c2_input_json, c2_hint_json, c2_art_id, c2_art_ver)
+cand_err = validate_candidate_child(c2_id, acceptance_child_ids[2], c2_status_json, c2_lineage_json, c2_cap_json, c2_input_json, c2_hint_json, c2_art_id, c2_art_ver)
 if cand_err then return {cand_err} end
 if c1_id == c2_id then return {'WAVE_CONSISTENCY_MISMATCH'} end
 if child_count >= 3 then
-    cand_err = validate_candidate_child(c3_id, w_pre['required_child_task_ids'][3], c3_status_json, c3_lineage_json, c3_cap_json, c3_input_json, c3_hint_json, c3_art_id, c3_art_ver)
+    cand_err = validate_candidate_child(c3_id, acceptance_child_ids[3], c3_status_json, c3_lineage_json, c3_cap_json, c3_input_json, c3_hint_json, c3_art_id, c3_art_ver)
     if cand_err then return {cand_err} end
     if c3_id == c1_id or c3_id == c2_id then return {'WAVE_CONSISTENCY_MISMATCH'} end
 end
 if child_count >= 4 then
-    cand_err = validate_candidate_child(c4_id, w_pre['required_child_task_ids'][4], c4_status_json, c4_lineage_json, c4_cap_json, c4_input_json, c4_hint_json, c4_art_id, c4_art_ver)
+    cand_err = validate_candidate_child(c4_id, acceptance_child_ids[4], c4_status_json, c4_lineage_json, c4_cap_json, c4_input_json, c4_hint_json, c4_art_id, c4_art_ver)
     if cand_err then return {cand_err} end
     if c4_id == c1_id or c4_id == c2_id or c4_id == c3_id then return {'WAVE_CONSISTENCY_MISMATCH'} end
 end
@@ -3306,11 +3436,59 @@ if type(pinput['created_at']) ~= 'string' or pinput['created_at'] == '' then
     return {'CORRUPT_PARENT_INPUT'}
 end
 
+-- 14. Preflight every claimable partition and the complete wave sequence range
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(claimable_keys) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+local claimable_children = {c1_id, c2_id}
+if child_count >= 3 then table.insert(claimable_children, c3_id) end
+if child_count >= 4 then table.insert(claimable_children, c4_id) end
+for _, cid in ipairs(claimable_children) do
+    for _, key in ipairs(claimable_keys) do
+        if redis.call('ZSCORE', key, cid) then
+            return {'CHILD_ALREADY_CLAIMABLE'}
+        end
+    end
+end
+if not max_claimable_sequence or max_claimable_sequence < 1 or
+   math.floor(max_claimable_sequence) ~= max_claimable_sequence then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+end
+local sequence_type = key_type(claimable_sequence_key)
+if sequence_type ~= 'none' and sequence_type ~= 'string' then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+end
+local sequence_raw = redis.call('GET', claimable_sequence_key)
+local current_sequence = 0
+if sequence_raw then
+    if not string.match(sequence_raw, '^%d+$') or
+       (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    current_sequence = tonumber(sequence_raw)
+    if not current_sequence or current_sequence < 0 or
+       current_sequence > max_claimable_sequence or
+       math.floor(current_sequence) ~= current_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+end
+if max_claimable_sequence - current_sequence < child_count then
+    return {'SEQUENCE_OVERFLOW'}
+end
+
 -- =============================================================================
 -- PHASE 2: Mechanically Non-Failing Writes (Atomic Commit)
 -- =============================================================================
 redis.call('SET', proposal_key, pre_proposal_json)
 redis.call('SET', wave_key, pre_wave_json)
+local final_claimable_sequence = string.format('%.0f', current_sequence + child_count)
+redis.call('SET', claimable_sequence_key, final_claimable_sequence)
 
 redis.call('SET', c1_status_key, c1_status_json)
 redis.call('SET', c1_lineage_key, c1_lineage_json)
@@ -3320,6 +3498,10 @@ redis.call('SET', c1_deadline_key, child_deadline_iso)
 redis.call('SET', c1_fence_key, '0')
 redis.call('SADD', parent_children_key, c1_id)
 redis.call('RPUSH', hint_queue_key, c1_hint_json)
+redis.call(
+    'ZADD', claimable_analysis_key, 'NX',
+    string.format('%.0f', current_sequence + 1), c1_id
+)
 
 redis.call('SET', c2_status_key, c2_status_json)
 redis.call('SET', c2_lineage_key, c2_lineage_json)
@@ -3329,6 +3511,10 @@ redis.call('SET', c2_deadline_key, child_deadline_iso)
 redis.call('SET', c2_fence_key, '0')
 redis.call('SADD', parent_children_key, c2_id)
 redis.call('RPUSH', hint_queue_key, c2_hint_json)
+redis.call(
+    'ZADD', claimable_analysis_key, 'NX',
+    string.format('%.0f', current_sequence + 2), c2_id
+)
 
 if child_count >= 3 then
     redis.call('SET', c3_status_key, c3_status_json)
@@ -3339,6 +3525,10 @@ if child_count >= 3 then
     redis.call('SET', c3_fence_key, '0')
     redis.call('SADD', parent_children_key, c3_id)
     redis.call('RPUSH', hint_queue_key, c3_hint_json)
+    redis.call(
+        'ZADD', claimable_analysis_key, 'NX',
+        string.format('%.0f', current_sequence + 3), c3_id
+    )
 end
 
 if child_count >= 4 then
@@ -3350,6 +3540,10 @@ if child_count >= 4 then
     redis.call('SET', c4_fence_key, '0')
     redis.call('SADD', parent_children_key, c4_id)
     redis.call('RPUSH', hint_queue_key, c4_hint_json)
+    redis.call(
+        'ZADD', claimable_analysis_key, 'NX',
+        string.format('%.0f', current_sequence + 4), c4_id
+    )
 end
 
 redis.call('SET', continuation_key, pre_continuation_json)
@@ -9373,7 +9567,7 @@ class RedisGateway:
         now: str,
     ) -> tuple[DelegationProposalRecord, bool]:
         clean_parent = str(parent_task_id).strip()
-        clean_child = str(proposal.child_task_id).strip()
+        clean_child = validate_claimable_task_id(proposal.child_task_id)
         clean_proposal_id = str(proposal.proposal_id).strip()
 
         if not clean_parent or not clean_child or not clean_proposal_id:
@@ -9411,6 +9605,10 @@ class RedisGateway:
             "task_id": clean_parent,
             "updated_at": now_iso,
         }
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        claimable_sequence_key = claimable_work_sequence_key("analysis")
 
         keys = [
             f"task.delegation_proposal:{clean_parent}:{clean_proposal_id}",
@@ -9436,6 +9634,10 @@ class RedisGateway:
             f"task.claim_deadline:{clean_child}",
             f"task.fence:{clean_child}",
             "agent.hints.analysis",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            claimable_sequence_key,
         ]
 
         argv = [
@@ -9463,6 +9665,7 @@ class RedisGateway:
             canonical_json_dumps(parent_status_dict),
             yield_record.to_json(),
             wake_up_hint.to_json(),
+            str(MAX_CLAIMABLE_SEQUENCE),
         ]
 
         try:
@@ -9559,6 +9762,14 @@ class RedisGateway:
 
         if code in ("CHILD_TASK_ALREADY_EXISTS", "YIELD_ALREADY_EXISTS"):
             raise ConflictingChildTaskRegistrationError(f"Child task or yield record for '{clean_child}' already exists: {code}")
+        if code == "CHILD_ALREADY_CLAIMABLE":
+            raise ConflictingChildTaskRegistrationError(
+                f"Child task '{clean_child}' already has claimable-work membership"
+            )
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Claimable-work insertion sequence reached {MAX_CLAIMABLE_SEQUENCE}"
+            )
 
         if code in ("ROOT_AUTHORITY_BINDING_MISMATCH", "GRANT_ROOT_BINDING_MISMATCH", "GRANT_ID_MISMATCH", "DELEGATION_EDGE_NOT_PERMITTED"):
             raise DelegationConflictError(f"Delegation authority conflict on parent task '{clean_parent}': {code}")
@@ -9744,12 +9955,24 @@ class RedisGateway:
         if len(child_task_inputs) != len(wake_up_hints):
             raise ValueError("wake_up_hints length must match child_task_inputs length")
 
+        input_order = tuple(validate_claimable_task_id(ti.task_id) for ti in child_task_inputs)
+        hint_order = tuple(validate_claimable_task_id(h.task_id) for h in wake_up_hints)
+        if len(set(input_order)) != len(input_order) or len(set(hint_order)) != len(hint_order):
+            raise ValueError("child_task_inputs and wake_up_hints must contain distinct task IDs")
         inputs_by_id = {ti.task_id: ti for ti in child_task_inputs}
         hints_by_id = {h.task_id: h for h in wake_up_hints}
         if tuple(sorted(inputs_by_id.keys())) != accepted_wave.required_child_task_ids:
             raise ValueError("child_task_inputs IDs must match accepted_wave.required_child_task_ids")
         if tuple(sorted(hints_by_id.keys())) != accepted_wave.required_child_task_ids:
             raise ValueError("wake_up_hints IDs must match accepted_wave.required_child_task_ids")
+        if proposal.proposed_child_task_ids is not None:
+            ordered_children = list(proposal.proposed_child_task_ids)
+            if input_order != tuple(ordered_children) or hint_order != tuple(ordered_children):
+                raise ValueError(
+                    "child_task_inputs and wake_up_hints must follow proposed_child_task_ids"
+                )
+        else:
+            ordered_children = list(accepted_wave.required_child_task_ids)
         if parent_continuation.required_child_task_ids != accepted_wave.required_child_task_ids:
             raise ValueError("parent_continuation membership must match accepted_wave")
         if parent_continuation.wave_id != clean_wave_id or parent_continuation.parent_task_id != clean_parent:
@@ -9763,7 +9986,6 @@ class RedisGateway:
             else normalize_canonical_utc_timestamp(datetime.now(UTC))
         )
 
-        ordered_children = list(accepted_wave.required_child_task_ids)
         child_count = len(ordered_children)
 
         def _child_bundle(idx: int) -> tuple[str, str, str, str, str, str, str, str, str]:
@@ -9825,6 +10047,10 @@ class RedisGateway:
             "task_id": clean_parent,
             "updated_at": now_iso,
         }
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        claimable_sequence_key = claimable_work_sequence_key("analysis")
 
         keys = [
             f"task.delegation_wave_proposal:{clean_parent}:{clean_proposal_id}",
@@ -9872,6 +10098,10 @@ class RedisGateway:
             f"task.artifact:{art2.producing_task_id}:{art2.artifact_id}:{art2.artifact_version}",
             f"task.artifact:{art3.producing_task_id}:{art3.artifact_id}:{art3.artifact_version}",
             f"task.artifact:{art4.producing_task_id}:{art4.artifact_id}:{art4.artifact_version}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            claimable_sequence_key,
         ]
 
         argv = [
@@ -9901,6 +10131,7 @@ class RedisGateway:
             c4_id, c4_status_json, c4_lineage_json, c4_cap_json, c4_input_json, c4_hint_json, c4_art_id, c4_art_ver,
             "" if accepted_wave.required_success_fraction is None else str(accepted_wave.required_success_fraction.numerator),
             "" if accepted_wave.required_success_fraction is None else str(accepted_wave.required_success_fraction.denominator),
+            str(MAX_CLAIMABLE_SEQUENCE),
         ]
 
         try:
@@ -9994,6 +10225,14 @@ class RedisGateway:
         if code in ("CHILD_TASK_ALREADY_EXISTS", "YIELD_ALREADY_EXISTS", "WAVE_ALREADY_EXISTS"):
             raise ConflictingChildTaskRegistrationError(
                 f"Child task, wave, or yield record for '{clean_parent}' already exists: {code}"
+            )
+        if code == "CHILD_ALREADY_CLAIMABLE":
+            raise ConflictingChildTaskRegistrationError(
+                f"Wave child already has claimable-work membership: {code}"
+            )
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Claimable-work insertion sequence cannot fit {child_count} children"
             )
         if code in (
             "ROOT_AUTHORITY_BINDING_MISMATCH",

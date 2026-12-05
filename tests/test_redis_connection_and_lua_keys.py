@@ -7,6 +7,7 @@ import os
 import traceback
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -25,6 +26,8 @@ from analysis_agent.infrastructure.redis_bus import RedisBus as AnalysisRedisBus
 from fastapi import FastAPI
 from orchestrator.config import Settings
 from orchestrator.infrastructure.redis_adapter import (
+    ACCEPT_DELEGATION_LUA,
+    ACCEPT_DELEGATION_WAVE_LUA,
     CLAIM_TASK_LUA,
     SAVE_STAGE_ARTIFACT_LUA,
     RedisGateway,
@@ -558,6 +561,118 @@ def test_claim_task_lua_declares_stable_seven_required_keys_plus_optional_grant(
         "local grant_key = KEYS[8]"
     )
     assert expected_header in CLAIM_TASK_LUA
+
+
+@pytest.mark.anyio
+async def test_delegation_acceptance_eval_keys_are_explicit_and_ordered() -> None:
+    gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
+    now = datetime.now(UTC).isoformat()
+    artifact = SimpleNamespace(
+        producing_task_id="parent-1",
+        artifact_id="artifact-1",
+        artifact_version=1,
+    )
+    child_input = lambda task_id: SimpleNamespace(
+        task_id=task_id,
+        artifact_references=(artifact,),
+        to_json=lambda: "{}",
+    )
+    hint = lambda task_id: SimpleNamespace(task_id=task_id, to_json=lambda: "{}")
+
+    gateway._client.eval = AsyncMock(return_value=["OK", "{}"])
+    proposal = SimpleNamespace(
+        child_task_id="child-single",
+        proposal_id="proposal-single",
+        delegation_grant_id="grant-1",
+        assignment_id="assignment-1",
+        runtime_principal_id="principal-1",
+        proposal_fingerprint="fingerprint",
+        delegation_decision_id="decision-1",
+        child_claim_deadline="2099-01-01T00:00:00Z",
+        bound_agent_id="agent-1",
+        to_json=lambda: "{}",
+    )
+    await gateway.accept_delegation_proposal(
+        "parent-1",
+        proposal,
+        child_input("child-single"),
+        SimpleNamespace(
+            continuation_version=1,
+            input_version=1,
+            to_json=lambda: "{}",
+        ),
+        SimpleNamespace(assignment_id="assignment-1", to_json=lambda: "{}"),
+        hint("child-single"),
+        expected_fencing_epoch=1,
+        now=now,
+    )
+    single_call = gateway._client.eval.call_args.args
+    assert single_call[0] == ACCEPT_DELEGATION_LUA
+    assert single_call[1] == 27
+    assert single_call[2 + 23 : 2 + 27] == (
+        "task.claimable_v1:general",
+        "task.claimable_v1:research",
+        "task.claimable_v1:analysis",
+        "task.claimable_sequence_v1:analysis",
+    )
+    assert "local claimable_general_key = KEYS[24]" in ACCEPT_DELEGATION_LUA
+    assert "local claimable_sequence_key = KEYS[27]" in ACCEPT_DELEGATION_LUA
+
+    gateway._client.eval = AsyncMock(return_value=["OK", "{}"])
+    children = ("child-z", "child-a")
+    wave_proposal = SimpleNamespace(
+        proposal_id="proposal-wave",
+        wave_id="wave-1",
+        assignment_id="assignment-1",
+        runtime_principal_id="principal-1",
+        bound_agent_id="agent-1",
+        proposal_fingerprint="fingerprint",
+        delegation_grant_id="grant-1",
+        delegation_decision_id="decision-1",
+        child_claim_deadline="2099-01-01T00:00:00Z",
+        required_child_task_ids=tuple(sorted(children)),
+        proposed_child_task_ids=children,
+        to_json=lambda: "{}",
+    )
+    accepted_wave = SimpleNamespace(
+        wave_id="wave-1",
+        required_child_task_ids=tuple(sorted(children)),
+        barrier_policy="WAIT_ALL",
+        required_success_count=None,
+        required_success_fraction=None,
+        to_json=lambda: "{}",
+    )
+    await gateway.accept_delegation_wave(
+        "parent-1",
+        wave_proposal,
+        accepted_wave,
+        [child_input(task_id) for task_id in children],
+        SimpleNamespace(
+            required_child_task_ids=tuple(sorted(children)),
+            wave_id="wave-1",
+            parent_task_id="parent-1",
+            continuation_version=2,
+            version=2,
+            input_version=1,
+            to_json=lambda: "{}",
+        ),
+        SimpleNamespace(assignment_id="assignment-1", to_json=lambda: "{}"),
+        [hint(task_id) for task_id in children],
+        expected_fencing_epoch=1,
+        now=now,
+    )
+    wave_call = gateway._client.eval.call_args.args
+    assert wave_call[0] == ACCEPT_DELEGATION_WAVE_LUA
+    assert wave_call[1] == 49
+    assert wave_call[2 + 45 : 2 + 49] == (
+        "task.claimable_v1:general",
+        "task.claimable_v1:research",
+        "task.claimable_v1:analysis",
+        "task.claimable_sequence_v1:analysis",
+    )
+    assert "local claimable_general_key = KEYS[46]" in ACCEPT_DELEGATION_WAVE_LUA
+    assert "local claimable_sequence_key = KEYS[49]" in ACCEPT_DELEGATION_WAVE_LUA
+    await gateway.aclose()
 
 
 def test_service_requirements_pin_exact_redis_version() -> None:

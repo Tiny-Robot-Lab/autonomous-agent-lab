@@ -2,12 +2,14 @@ import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 import redis.asyncio as redis
 import uvicorn
 from agent_contracts import (
+    MAX_CLAIMABLE_SEQUENCE,
     ActiveClaim,
     AgentCapabilityMetadata,
     AgentEvent,
@@ -35,6 +37,7 @@ from analysis_agent.infrastructure.redis_bus import RedisBus as AnalysisRedisBus
 from orchestrator.application.ports import (
     CapabilityMismatchError,
     ChildClaimDeadlineExpiredError,
+    ClaimableWorkIndexWriteError,
     ClaimDeliveryLeaseExpiredError,
     ClaimNotFoundError,
     DelegationConflictError,
@@ -2870,6 +2873,18 @@ async def test_redis_delegation_acceptance_and_zero_mutation(clean_redis: str) -
         assert not is_rep
         assert accepted == proposal
 
+        analysis_index = claimable_work_index_key("analysis")
+        general_index = claimable_work_index_key("general")
+        research_index = claimable_work_index_key("research")
+        analysis_sequence = claimable_work_sequence_key("analysis")
+        accepted_child_status_raw = await client.get(f"task.status:{child_id}")
+        assert accepted_child_status_raw is not None
+        assert json.loads(accepted_child_status_raw)["status"] == "pending"
+        assert await client.zscore(analysis_index, child_id) == 1
+        assert await client.zscore(general_index, child_id) is None
+        assert await client.zscore(research_index, child_id) is None
+        assert await client.get(analysis_sequence) == "1"
+
         # Verify all 17 keys committed correctly
         assert await client.exists(f"task.delegation_proposal:{parent_id}:prop-1") == 1
         assert await client.exists(f"task.status:{child_id}") == 1
@@ -2893,6 +2908,8 @@ async def test_redis_delegation_acceptance_and_zero_mutation(clean_redis: str) -
         assert len(hints) == 1
 
         # 2. Idempotent replay: zero writes, no second hint
+        replay_sequence_before = await client.get(analysis_sequence)
+        replay_score_before = await client.zscore(analysis_index, child_id)
         replayed, is_rep2 = await gateway.accept_delegation_proposal(
             parent_task_id=parent_id,
             proposal=proposal,
@@ -2906,6 +2923,8 @@ async def test_redis_delegation_acceptance_and_zero_mutation(clean_redis: str) -
         assert is_rep2
         assert replayed == proposal
         assert await client.llen("agent.hints.analysis") == 1
+        assert await client.get(analysis_sequence) == replay_sequence_before
+        assert await client.zscore(analysis_index, child_id) == replay_score_before
 
         # 3. Wave already consumed rejection
         second_child = f"child2_{uuid.uuid4().hex[:8]}"
@@ -2997,6 +3016,25 @@ async def test_redis_delegation_acceptance_and_zero_mutation(clean_redis: str) -
         child_status_raw = await client.get(f"task.status:{child_id}")
         assert child_status_raw is not None
         assert json.loads(child_status_raw)["status"] == "working"
+        assert await client.zscore(analysis_index, child_id) is None
+        assert await client.get(analysis_sequence) == "1"
+
+        # A replay after claim progression remains read-only and does not restore membership.
+        replayed_after_claim, is_rep_after_claim = await gateway.accept_delegation_proposal(
+            parent_task_id=parent_id,
+            proposal=proposal,
+            child_task_input=child_input,
+            parent_continuation=continuation,
+            yield_record=yield_rec,
+            wake_up_hint=hint,
+            expected_fencing_epoch=1,
+            now=now,
+        )
+        assert is_rep_after_claim
+        assert replayed_after_claim == proposal
+        assert await client.zscore(analysis_index, child_id) is None
+        assert await client.get(analysis_sequence) == "1"
+        assert await client.llen("agent.hints.analysis") == 1
 
         # 5. Expired child claim deadline is rejected
         child_exp_id = f"child_exp_{uuid.uuid4().hex[:8]}"
@@ -3524,6 +3562,8 @@ async def assert_zero_delegation_mutations(
     seeded_waves: set[str] | None = None,
     seeded_grants: set[str] | None = None,
     seeded_continuations: set[str] | None = None,
+    seeded_claimable_capability: str | None = None,
+    expected_claimable_sequence: str | None = None,
 ) -> None:
     seeded_child = seeded_child_keys or set()
     seeded_w = seeded_waves or set()
@@ -3556,6 +3596,10 @@ async def assert_zero_delegation_mutations(
     assert len(all_decisions) == 0
 
     assert await client.llen("agent.hints.analysis") == 0
+    for capability in ("general", "research", "analysis"):
+        expected_score = 777 if capability == seeded_claimable_capability else None
+        assert await client.zscore(claimable_work_index_key(capability), child_id) == expected_score
+    assert await client.get(claimable_work_sequence_key("analysis")) == expected_claimable_sequence
 
 
 @pytest.mark.anyio
@@ -3684,6 +3728,35 @@ async def test_redis_lua_delegation_zero_mutation_rejection_coverage(clean_redis
             execution_kind="delegated_child",
             task_id=child_id,
         )
+
+        with (
+            patch.object(gateway.production_client, "eval", new=AsyncMock(return_value=["CAPTURE_ONLY"])) as mocked_eval,
+            pytest.raises(RuntimeError, match="CAPTURE_ONLY"),
+        ):
+            await gateway.accept_delegation_proposal(
+                parent_task_id=parent_id,
+                proposal=proposal,
+                child_task_input=child_input,
+                parent_continuation=continuation,
+                yield_record=yield_rec,
+                wake_up_hint=hint,
+                expected_fencing_epoch=1,
+                now=now,
+            )
+        eval_args = list(mocked_eval.call_args.args)
+        raw_client = fixture_admin_client(clean_redis, decode_responses=False)
+        try:
+            async def snapshot() -> dict[bytes, bytes | None]:
+                return {key: await raw_client.dump(key) for key in await raw_client.keys("*")}
+
+            for invalid_child in ("", " \t ", "é" * 129):
+                args = eval_args.copy()
+                args[2 + args[1] + 7] = invalid_child
+                before = await snapshot()
+                assert await client.eval(*args) == ["CORRUPT_CHILD_TASK_ID"]
+                assert await snapshot() == before
+        finally:
+            await raw_client.aclose()
 
         # 1. continuation version 1 already exists -> ConflictingContinuationError
         await client.set(f"task.continuation:{parent_id}:1", continuation.to_json())
@@ -3932,6 +4005,98 @@ async def test_redis_lua_delegation_zero_mutation_rejection_coverage(clean_redis
         if saved_art:
             await client.set(f"task.artifact:{parent_id}:art-1:1", saved_art)
         await assert_zero_delegation_mutations(client, parent_id, prop_id, child_id)
+
+        # 15. Existing claimable membership in any capability index rejects without mutation.
+        for capability in ("general", "research", "analysis"):
+            index_key = claimable_work_index_key(capability)
+            await client.zadd(index_key, {child_id: 777})
+            with pytest.raises(ConflictingChildTaskRegistrationError):
+                await gateway.accept_delegation_proposal(
+                    parent_task_id=parent_id,
+                    proposal=proposal,
+                    child_task_input=child_input,
+                    parent_continuation=continuation,
+                    yield_record=yield_rec,
+                    wake_up_hint=hint,
+                    expected_fencing_epoch=1,
+                    now=now,
+                )
+            await assert_zero_delegation_mutations(
+                client,
+                parent_id,
+                prop_id,
+                child_id,
+                seeded_claimable_capability=capability,
+            )
+            await client.zrem(index_key, child_id)
+
+        # 16. Wrong index key type is rejected read-only.
+        analysis_index = claimable_work_index_key("analysis")
+        await client.set(analysis_index, "not-a-zset")
+        with pytest.raises(CorruptAuthoritativeRecordError):
+            await gateway.accept_delegation_proposal(
+                parent_task_id=parent_id,
+                proposal=proposal,
+                child_task_input=child_input,
+                parent_continuation=continuation,
+                yield_record=yield_rec,
+                wake_up_hint=hint,
+                expected_fencing_epoch=1,
+                now=now,
+            )
+        assert await client.get(analysis_index) == "not-a-zset"
+        assert await client.get(claimable_work_sequence_key("analysis")) is None
+        assert await client.zscore(claimable_work_index_key("general"), child_id) is None
+        assert await client.zscore(claimable_work_index_key("research"), child_id) is None
+        await client.delete(analysis_index)
+        await assert_zero_delegation_mutations(client, parent_id, prop_id, child_id)
+
+        # 17. Wrong sequence key type is rejected read-only.
+        analysis_sequence = claimable_work_sequence_key("analysis")
+        await client.rpush(analysis_sequence, "not-a-string")
+        with pytest.raises(CorruptAuthoritativeRecordError):
+            await gateway.accept_delegation_proposal(
+                parent_task_id=parent_id,
+                proposal=proposal,
+                child_task_input=child_input,
+                parent_continuation=continuation,
+                yield_record=yield_rec,
+                wake_up_hint=hint,
+                expected_fencing_epoch=1,
+                now=now,
+            )
+        assert await client.type(analysis_sequence) == "list"
+        assert await client.lrange(analysis_sequence, 0, -1) == ["not-a-string"]
+        for capability in ("general", "research", "analysis"):
+            assert await client.zscore(claimable_work_index_key(capability), child_id) is None
+        await client.delete(analysis_sequence)
+        await assert_zero_delegation_mutations(client, parent_id, prop_id, child_id)
+
+        # 18. Non-canonical and exhausted sequences are rejected without writes.
+        for sequence_value, error_type in (
+            ("01", CorruptAuthoritativeRecordError),
+            (str(MAX_CLAIMABLE_SEQUENCE), ClaimableWorkIndexWriteError),
+        ):
+            await client.set(analysis_sequence, sequence_value)
+            with pytest.raises(error_type):
+                await gateway.accept_delegation_proposal(
+                    parent_task_id=parent_id,
+                    proposal=proposal,
+                    child_task_input=child_input,
+                    parent_continuation=continuation,
+                    yield_record=yield_rec,
+                    wake_up_hint=hint,
+                    expected_fencing_epoch=1,
+                    now=now,
+                )
+            await assert_zero_delegation_mutations(
+                client,
+                parent_id,
+                prop_id,
+                child_id,
+                expected_claimable_sequence=sequence_value,
+            )
+            await client.delete(analysis_sequence)
     finally:
         await client.aclose()
         await gateway.aclose()
@@ -4107,6 +4272,11 @@ async def test_redis_concurrent_first_acceptance_atomicity(clean_redis: str) -> 
         assert await client.smembers(f"task.consumed_waves:{parent_id}") == {"1"}
         assert await client.smembers(f"task.consumed_grants:{parent_id}") == {grant.grant_id}
         assert await client.smembers(f"task.delegation_decisions:{parent_id}") == {"dec-conc-1"}
+
+        assert await client.zscore(claimable_work_index_key("analysis"), child_id) == 1
+        assert await client.zscore(claimable_work_index_key("general"), child_id) is None
+        assert await client.zscore(claimable_work_index_key("research"), child_id) is None
+        assert await client.get(claimable_work_sequence_key("analysis")) == "1"
 
         # Exactly one Analysis hint emitted
         assert await client.llen("agent.hints.analysis") == 1

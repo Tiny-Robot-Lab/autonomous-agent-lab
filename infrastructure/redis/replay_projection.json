@@ -179,6 +179,18 @@
         "23": [
           "agent.hints.analysis"
         ],
+        "24": [
+          "task.claimable_v1:*"
+        ],
+        "25": [
+          "task.claimable_v1:*"
+        ],
+        "26": [
+          "task.claimable_v1:*"
+        ],
+        "27": [
+          "task.claimable_sequence_v1:*"
+        ],
         "3": [
           "task.claim:*"
         ],
@@ -238,6 +250,24 @@
           ],
           "key": "child_capability_key",
           "keys_index": 19
+        },
+        {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "claimable_sequence_key",
+          "keys_index": 27
+        },
+        {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 26
         },
         {
           "command": "SET",
@@ -358,11 +388,11 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 17
+      "worst_case_mutations": 19
     },
     "ACCEPT_DELEGATION_WAVE_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 16,
+      "conditional_sites": 18,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -486,6 +516,18 @@
         "45": [
           "task.artifact:*"
         ],
+        "46": [
+          "task.claimable_v1:*"
+        ],
+        "47": [
+          "task.claimable_v1:*"
+        ],
+        "48": [
+          "task.claimable_v1:*"
+        ],
+        "49": [
+          "task.claimable_sequence_v1:*"
+        ],
         "5": [
           "task.fence:*"
         ],
@@ -521,6 +563,15 @@
           ],
           "key": "wave_key",
           "keys_index": 2
+        },
+        {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "claimable_sequence_key",
+          "keys_index": 49
         },
         {
           "command": "SET",
@@ -595,6 +646,15 @@
           "keys_index": 17
         },
         {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 48
+        },
+        {
           "command": "SET",
           "conditional": false,
           "families": [
@@ -665,6 +725,15 @@
           ],
           "key": "hint_queue_key",
           "keys_index": 17
+        },
+        {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 48
         },
         {
           "command": "SET",
@@ -739,6 +808,15 @@
           "keys_index": 17
         },
         {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 48
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -809,6 +887,15 @@
           ],
           "key": "hint_queue_key",
           "keys_index": 17
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 48
         },
         {
           "command": "SET",
@@ -884,7 +971,7 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 42
+      "worst_case_mutations": 47
     },
     "ACKNOWLEDGE_CLAIM_LUA": {
       "classification": "single-effect",
