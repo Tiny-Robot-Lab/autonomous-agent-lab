@@ -1122,6 +1122,20 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         async def _set_admin_auth(pid: str, rec: RootAuthorityRecord) -> None:
             await admin.set(f"task.authority:{pid}", rec.to_json())
 
+        index_keys = (
+            "task.claimable_v1:general",
+            "task.claimable_v1:research",
+            "task.claimable_v1:analysis",
+        )
+
+        async def _seed_membership(task_id: str) -> None:
+            for key in index_keys:
+                await admin.zadd(key, {task_id: 1})
+
+        async def _assert_absent(task_id: str) -> None:
+            for key in index_keys:
+                assert await admin.zscore(key, task_id) is None
+
         # ------------------------------------------------------------------
         # 1. Four-child TIMED_OUT lifecycle + fence zero preservation + replay + resumed v2 claim
         # ------------------------------------------------------------------
@@ -1188,11 +1202,20 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         await admin.set(f"task.continuation:{tp}:2", saved_cont_raw)
 
         # Resolve TIMED_OUT on 4-child wave at deadline
+        for cid in (tc2, tc3, tc4):
+            await _seed_membership(cid)
+        timeout_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         rw_to, to_rep = await EvaluateWaveTimeout(gw).execute(rec_op, tp, tw, now=tw_dl)
         assert to_rep is False
         assert rw_to.resolution == "TIMED_OUT"
         assert rw_to.residual_child_task_ids == (tc2, tc3, tc4)
         assert await admin.llen("agent.hints.research") == hints_before + 1
+        assert int(await admin.get("task.claimable_sequence_v1:research")) == timeout_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:research", tp) == timeout_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:general", tp) is None
+        assert await admin.zscore("task.claimable_v1:analysis", tp) is None
+        for cid in (tc2, tc3, tc4):
+            await _assert_absent(cid)
         assert await gw.get_status(tc2) == "ended / barrier_resolved"
         assert await gw.get_status(tc3) == "ended / barrier_resolved"
         assert await gw.get_status(tc4) == "ended / barrier_resolved"
@@ -1305,9 +1328,18 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         await admin.delete(rw_key)
 
         # c4_2 claim timeout (1 fail -> still 3 left, unresolved); c4_3 claim timeout (2 fails -> max 2 < 3 -> UNSATISFIABLE)
+        await _seed_membership(c4_2)
+        timeout_child_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         out_42, _ = await gw.materialize_claim_timeout(c4_2, now=after_cc)
         assert out_42.terminal_status == "claim_timed_out"
         assert await gw.get_status(cp) == "waiting_for_children"
+        await _assert_absent(c4_2)
+        assert await admin.zscore("task.claimable_v1:research", cp) is None
+        assert int(await admin.get("task.claimable_sequence_v1:research") or "0") == timeout_child_sequence_before
+        await _seed_membership(c4_3)
+        await _seed_membership(c4_1)
+        await _seed_membership(c4_4)
+        timeout_child_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         out_43, _ = await gw.materialize_claim_timeout(c4_3, now=after_cc)
         assert out_43.terminal_status == "claim_timed_out"
         rw_ct = await gw.get_resolved_delegation_wave(cp, cw)
@@ -1316,6 +1348,10 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         assert await gw.get_status(c4_4) == "ended / barrier_resolved"
         assert await gw.get_fencing_epoch(c4_1) == 2
         assert await gw.get_fencing_epoch(c4_4) == 0  # never-claimed fence zero preserved!
+        assert int(await admin.get("task.claimable_sequence_v1:research")) == timeout_child_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:research", cp) == timeout_child_sequence_before + 1
+        for cid in (c4_1, c4_2, c4_3, c4_4):
+            await _assert_absent(cid)
 
         # Wrong Redis type on resolved_wave key AFTER UNSATISFIABLE fails read_resumed_continuation_v2_context without mutation
         ru_p = _principal("prin-live-res-unsat", "agent-res-unsat", ("research",))
@@ -1390,6 +1426,10 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         await _claim_and_ack_child(gw, kc2, dt + timedelta(seconds=46), principal_suffix="k2")
 
         cancel_op = _principal("prin-live-cancel", "agent-live-cancel", ("wave_cancel_operator",))
+        for cid in (kc1, kc2, kc3, kc4):
+            await _seed_membership(cid)
+        await _seed_membership(kp)
+        cancel_sequence_before = await admin.get("task.claimable_sequence_v1:research")
         hints_pre_can = await admin.llen("agent.hints.research")
         cdec, crw, crep = await CancelDelegationWave(gw, clock=lambda: dt + timedelta(seconds=50)).execute(
             cancel_op,
@@ -1403,12 +1443,23 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         assert crw.resolution == "CANCELLED"
         assert cdec.terminal_parent_status == "cancelled"
         assert await admin.llen("agent.hints.research") == hints_pre_can
+        assert await admin.get("task.claimable_sequence_v1:research") == cancel_sequence_before
+        await _assert_absent(kp)
+        for cid in (kc2, kc3, kc4):
+            await _assert_absent(cid)
+        for key in index_keys:
+            assert await admin.zscore(key, kc1) == 1
         assert await gw.get_status(kp) == "cancelled"
         assert await gw.get_result(kp) == {"task_id": kp, "status": "cancelled", "output": None}
         assert await gw.get_fencing_epoch(kc2) == 2
         assert await gw.get_fencing_epoch(kc3) == 0 and await gw.get_fencing_epoch(kc4) == 0
 
         # Exact replay + acceptance replay after CANCELLED
+        await admin.zadd("task.claimable_v1:general", {kp: 999})
+        replay_membership_before = {
+            key: await admin.zrange(key, 0, -1, withscores=True)
+            for key in index_keys
+        }
         cdec2, crw2, crep2 = await CancelDelegationWave(gw, clock=lambda: dt + timedelta(seconds=55)).execute(
             cancel_op,
             WaveCancellationCommand(
@@ -1418,6 +1469,10 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
             ),
         )
         assert crep2 is True and cdec2 == cdec and crw2 == crw
+        assert {
+            key: await admin.zrange(key, 0, -1, withscores=True)
+            for key in index_keys
+        } == replay_membership_before
         rep_can = await AcceptDelegationWave(gw, PEPPER, clock=lambda: dt + timedelta(seconds=2)).execute(
             can_ctx["principal"], kp, can_ctx["assign_id"], can_ctx["proof"], can_ctx["proposal"]
         )

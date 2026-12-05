@@ -1037,7 +1037,7 @@
     },
     "CANCEL_DELEGATION_WAVE_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 12,
+      "conditional_sites": 24,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -1176,6 +1176,15 @@
         "5": [
           "task.continuation:*"
         ],
+        "50": [
+          "task.claimable_v1:*"
+        ],
+        "51": [
+          "task.claimable_v1:*"
+        ],
+        "52": [
+          "task.claimable_v1:*"
+        ],
         "6": [
           "task.continuation_latest:*"
         ],
@@ -1237,6 +1246,33 @@
           "keys_index": 2
         },
         {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 50
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 52
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -1262,6 +1298,33 @@
           ],
           "key": "s1_fence_key",
           "keys_index": 11
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 50
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 52
         },
         {
           "command": "SET",
@@ -1291,6 +1354,33 @@
           "keys_index": 21
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 50
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 52
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -1318,6 +1408,33 @@
           "keys_index": 31
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 50
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 52
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -1343,10 +1460,37 @@
           ],
           "key": "s4_fence_key",
           "keys_index": 41
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 50
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 52
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 17
+      "worst_case_mutations": 32
     },
     "CLAIM_TASK_LUA": {
       "classification": "multi-effect",
@@ -1554,7 +1698,7 @@
     },
     "COMPLETE_TURN_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 4,
+      "conditional_sites": 6,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -1575,6 +1719,21 @@
         ],
         "14": [
           "agent.hints.research"
+        ],
+        "15": [
+          "task.required_capability:*"
+        ],
+        "16": [
+          "task.claimable_v1:*"
+        ],
+        "17": [
+          "task.claimable_v1:*"
+        ],
+        "18": [
+          "task.claimable_v1:*"
+        ],
+        "19": [
+          "task.claimable_sequence_v1:*"
         ],
         "2": [
           "task.status:*"
@@ -1658,6 +1817,33 @@
           "keys_index": 3
         },
         {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 16
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 17
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 18
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -1676,6 +1862,24 @@
           "keys_index": 9
         },
         {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "claimable_research_sequence_key",
+          "keys_index": 19
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 17
+        },
+        {
           "command": "RPUSH",
           "conditional": true,
           "families": [
@@ -1686,11 +1890,11 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 9
+      "worst_case_mutations": 14
     },
     "COMPLETE_WAVE_CHILD_TURN_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 17,
+      "conditional_sites": 31,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -1841,6 +2045,21 @@
         "53": [
           "task.child_completion:*"
         ],
+        "54": [
+          "task.required_capability:*"
+        ],
+        "55": [
+          "task.claimable_v1:*"
+        ],
+        "56": [
+          "task.claimable_v1:*"
+        ],
+        "57": [
+          "task.claimable_v1:*"
+        ],
+        "58": [
+          "task.claimable_sequence_v1:*"
+        ],
         "6": [
           "task.result:*"
         ],
@@ -1920,6 +2139,33 @@
           "keys_index": 9
         },
         {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 55
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 56
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 57
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -1945,6 +2191,24 @@
           ],
           "key": "parent_status_key",
           "keys_index": 10
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "claimable_research_sequence_key",
+          "keys_index": 58
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 56
         },
         {
           "command": "RPUSH",
@@ -1983,6 +2247,33 @@
           "keys_index": 20
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 55
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 56
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 57
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2008,6 +2299,33 @@
           ],
           "key": "s2_fence_key",
           "keys_index": 29
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 55
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 56
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 57
         },
         {
           "command": "SET",
@@ -2037,6 +2355,33 @@
           "keys_index": 38
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 55
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 56
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 57
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2062,10 +2407,37 @@
           ],
           "key": "s4_fence_key",
           "keys_index": 47
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 55
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 56
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 57
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 23
+      "worst_case_mutations": 40
     },
     "ESTABLISH_DELIVERY_EXPIRY_LUA": {
       "classification": "multi-effect",
@@ -2161,7 +2533,7 @@
     },
     "EVALUATE_WAVE_TIMEOUT_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 12,
+      "conditional_sites": 24,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -2294,8 +2666,23 @@
         "48": [
           "task.claim_expiry:*"
         ],
+        "49": [
+          "task.required_capability:*"
+        ],
         "5": [
           "task.continuation_latest:*"
+        ],
+        "50": [
+          "task.claimable_v1:*"
+        ],
+        "51": [
+          "task.claimable_v1:*"
+        ],
+        "52": [
+          "task.claimable_v1:*"
+        ],
+        "53": [
+          "task.claimable_sequence_v1:*"
         ],
         "6": [
           "task.delegation_wave:*"
@@ -2340,6 +2727,24 @@
           "keys_index": 1
         },
         {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "claimable_research_sequence_key",
+          "keys_index": 53
+        },
+        {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
           "command": "RPUSH",
           "conditional": false,
           "families": [
@@ -2376,6 +2781,33 @@
           "keys_index": 11
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 50
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 52
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2401,6 +2833,33 @@
           ],
           "key": "s2_fence_key",
           "keys_index": 21
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 50
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 52
         },
         {
           "command": "SET",
@@ -2430,6 +2889,33 @@
           "keys_index": 31
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 50
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 52
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2455,10 +2941,37 @@
           ],
           "key": "s4_fence_key",
           "keys_index": 41
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 50
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 51
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 52
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 16
+      "worst_case_mutations": 30
     },
     "EXPIRE_DELIVERY_LEASE_LUA": {
       "classification": "multi-effect",
@@ -2515,6 +3028,21 @@
         "12": [
           "agent.hints.research"
         ],
+        "13": [
+          "task.required_capability:*"
+        ],
+        "14": [
+          "task.claimable_v1:*"
+        ],
+        "15": [
+          "task.claimable_v1:*"
+        ],
+        "16": [
+          "task.claimable_v1:*"
+        ],
+        "17": [
+          "task.claimable_sequence_v1:*"
+        ],
         "2": [
           "task.claim:*"
         ],
@@ -2561,6 +3089,33 @@
           "keys_index": 1
         },
         {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 14
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 15
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 16
+        },
+        {
           "command": "SET",
           "conditional": false,
           "families": [
@@ -2579,6 +3134,24 @@
           "keys_index": 7
         },
         {
+          "command": "SET",
+          "conditional": false,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "claimable_research_sequence_key",
+          "keys_index": 17
+        },
+        {
+          "command": "ZADD",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 15
+        },
+        {
           "command": "RPUSH",
           "conditional": false,
           "families": [
@@ -2589,11 +3162,11 @@
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 5
+      "worst_case_mutations": 10
     },
     "MATERIALIZE_WAVE_CHILD_CLAIM_TIMEOUT_LUA": {
       "classification": "multi-effect",
-      "conditional_sites": 16,
+      "conditional_sites": 30,
       "has_dynamic_mutation": false,
       "has_mutating_loop": false,
       "invocation_families": {
@@ -2753,8 +3326,23 @@
         "56": [
           "task.claim_expiry:*"
         ],
+        "57": [
+          "task.required_capability:*"
+        ],
+        "58": [
+          "task.claimable_v1:*"
+        ],
+        "59": [
+          "task.claimable_v1:*"
+        ],
         "6": [
           "task.lineage:*"
+        ],
+        "60": [
+          "task.claimable_v1:*"
+        ],
+        "61": [
+          "task.claimable_sequence_v1:*"
         ],
         "7": [
           "task.child_completion:*"
@@ -2796,6 +3384,33 @@
           "keys_index": 7
         },
         {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 58
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 59
+        },
+        {
+          "command": "ZREM",
+          "conditional": false,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 60
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2821,6 +3436,24 @@
           ],
           "key": "parent_status_key",
           "keys_index": 9
+        },
+        {
+          "command": "SET",
+          "conditional": true,
+          "families": [
+            "task.claimable_sequence_v1:*"
+          ],
+          "key": "claimable_research_sequence_key",
+          "keys_index": 61
+        },
+        {
+          "command": "ZADD",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 59
         },
         {
           "command": "RPUSH",
@@ -2859,6 +3492,33 @@
           "keys_index": 19
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 58
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 59
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 60
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2884,6 +3544,33 @@
           ],
           "key": "s2_fence_key",
           "keys_index": 29
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 58
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 59
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 60
         },
         {
           "command": "SET",
@@ -2913,6 +3600,33 @@
           "keys_index": 39
         },
         {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 58
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 59
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 60
+        },
+        {
           "command": "SET",
           "conditional": true,
           "families": [
@@ -2938,10 +3652,37 @@
           ],
           "key": "s4_fence_key",
           "keys_index": 49
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_general_key",
+          "keys_index": 58
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_research_key",
+          "keys_index": 59
+        },
+        {
+          "command": "ZREM",
+          "conditional": true,
+          "families": [
+            "task.claimable_v1:*"
+          ],
+          "key": "claimable_analysis_key",
+          "keys_index": 60
         }
       ],
       "path_sensitive": true,
-      "worst_case_mutations": 19
+      "worst_case_mutations": 36
     },
     "READ_DUE_DELIVERY_EXPIRIES_LUA": {
       "classification": "single-effect",

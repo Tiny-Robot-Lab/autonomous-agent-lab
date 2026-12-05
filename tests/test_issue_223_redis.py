@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
@@ -60,7 +61,7 @@ from research_agent.application.processor import ResearchProcessor
 from research_agent.domain.models import ResearchResult, SynthesisResult
 from research_agent.infrastructure.redis_bus import RedisBus
 
-from scripts.redis_test_support import make_test_bus, make_test_gateway
+from scripts.redis_test_support import RedisTestGateway, make_test_bus, make_test_gateway
 
 pytestmark = [pytest.mark.anyio, pytest.mark.redis]
 
@@ -162,6 +163,79 @@ async def _register_child_with_deadline(
     )
     await gateway.save_continuation(cont)
     await gateway._client.set(f"task.continuation_latest:{parent_id}", 1)
+
+
+async def _snapshot_redis(gateway: RedisGateway) -> dict[str, bytes]:
+    client = gateway._client
+    keys = sorted([key async for key in client.scan_iter()])
+    return {
+        key: await client.execute_command("DUMP", key, NEVER_DECODE=True)
+        for key in keys
+    }
+
+
+async def _assert_missing_parent_capability_is_corruption(
+    gateway: RedisTestGateway, parent_id: str, child_id: str, now: str
+) -> None:
+    await gateway._client.delete(f"task.required_capability:{parent_id}")
+    before = await _snapshot_redis(gateway)
+    original_eval = gateway.production_client.eval
+    results = []
+
+    async def record_eval(*args):
+        result = await original_eval(*args)
+        results.append(result)
+        return result
+
+    with patch.object(gateway.production_client, "eval", new=AsyncMock(side_effect=record_eval)) as mocked_eval:
+        with pytest.raises(CorruptAuthoritativeRecordError, match="MISSING_PARENT_CAPABILITY"):
+            await gateway.materialize_claim_timeout(child_id, now)
+        mocked_eval.assert_awaited_once()
+    assert results == [["MISSING_PARENT_CAPABILITY"]]
+    assert await _snapshot_redis(gateway) == before
+
+
+async def test_redis_single_timeout_missing_parent_capability_is_zero_mutation(
+    clean_gateway: RedisTestGateway,
+) -> None:
+    parent_id, child_id = "parent-missing-capability", "child-missing-capability"
+    await _setup_root_research_task(clean_gateway, parent_id)
+    now = datetime.now(UTC)
+    await _register_child_with_deadline(
+        clean_gateway, child_id, parent_id, normalize_canonical_utc_timestamp(now - timedelta(seconds=30))
+    )
+    await _assert_missing_parent_capability_is_corruption(
+        clean_gateway, parent_id, child_id, normalize_canonical_utc_timestamp(now)
+    )
+
+
+async def test_redis_wave_timeout_missing_parent_capability_is_zero_mutation(
+    clean_gateway: RedisTestGateway,
+) -> None:
+    from tests.test_issue_34_increment_4_timeout_cancellation_recovery import _accept_wave
+
+    async def set_authority(parent_id: str, record) -> None:
+        await clean_gateway._client.set(f"task.authority:{parent_id}", record.to_json())
+
+    now = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
+    ctx = await _accept_wave(
+        clean_gateway,
+        parent_id="parent-wave-missing-capability",
+        max_children=2,
+        barrier_policy="PARTIAL",
+        required_success_fraction={"numerator": 1, "denominator": 2},
+        now_dt=now,
+        child_claim_deadline_seconds=30,
+        set_authority_fn=set_authority,
+    )
+    first, decisive = ctx["children"]
+    after_deadline = normalize_canonical_utc_timestamp(
+        datetime.fromisoformat(ctx["response"].child_claim_deadline) + timedelta(seconds=1)
+    )
+    await clean_gateway.materialize_claim_timeout(first, after_deadline)
+    await _assert_missing_parent_capability_is_corruption(
+        clean_gateway, ctx["parent_id"], decisive, after_deadline
+    )
 
 
 async def test_redis_child_claim_timeout_before_deadline_rejects(clean_gateway: RedisGateway) -> None:
@@ -1064,6 +1138,14 @@ async def test_redis_timeout_corruption_and_replay_hardening(
     async def _setup_valid():
         await clean_gateway._client.flushdb()
         await clean_gateway._client.set(f"task.status:{parent_id}", '{"status":"waiting_for_children"}')
+        await clean_gateway._client.set(
+            f"task.required_capability:{parent_id}",
+            RequiredCapabilityRecord(
+                task_id=parent_id,
+                required_capability="research",
+                created_at=now_iso,
+            ).to_json(),
+        )
         await clean_gateway._client.sadd(f"task.children:{parent_id}", child_id)
         cont = TaskContinuation(
             parent_task_id=parent_id,
@@ -1390,6 +1472,14 @@ async def test_redis_race_pull_claim_vs_child_timeout(
         past_iso = normalize_canonical_utc_timestamp(now_dt - timedelta(seconds=1))
 
         await gw1._client.set(f"task.status:{parent_id}", '{"status":"waiting_for_children"}')
+        await gw1._client.set(
+            f"task.required_capability:{parent_id}",
+            RequiredCapabilityRecord(
+                task_id=parent_id,
+                required_capability="research",
+                created_at=now_iso,
+            ).to_json(),
+        )
         await gw1._client.sadd(f"task.children:{parent_id}", child_id)
         cont = TaskContinuation(
             parent_task_id=parent_id,

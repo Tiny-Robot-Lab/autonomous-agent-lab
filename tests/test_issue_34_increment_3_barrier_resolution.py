@@ -1298,7 +1298,22 @@ async def test_live_redis_gateway_increment_3_barrier_resolution() -> None:
         async def _set_admin_auth(pid: str, rec: RootAuthorityRecord) -> None:
             await admin.set(f"task.authority:{pid}", rec.to_json())
 
+        index_keys = (
+            "task.claimable_v1:general",
+            "task.claimable_v1:research",
+            "task.claimable_v1:analysis",
+        )
+
+        async def _seed_membership(task_id: str) -> None:
+            for key in index_keys:
+                await admin.zadd(key, {task_id: 1})
+
+        async def _assert_absent(task_id: str) -> None:
+            for key in index_keys:
+                assert await admin.zscore(key, task_id) is None
+
         # 1. Live Redis WAIT_ALL (3 children, mixed completed + failed -> SATISFIED)
+        wait_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         w_ctx = await _setup_accepted_wave(
             gw,
             parent_id="live-inc3-wait-all",
@@ -1310,6 +1325,7 @@ async def test_live_redis_gateway_increment_3_barrier_resolution() -> None:
         res_hints_before = await admin.llen("agent.hints.research")
         for idx, cid in enumerate(w_ctx["children"]):
             pr, cl = await _claim_and_ack_child(gw, cid, dt + timedelta(seconds=5 + idx), principal_suffix=str(idx))
+            await _seed_membership(cid)
             cmd = (
                 CompletionCommand(
                     completion_command_id=f"cmd-live-wa-{idx}",
@@ -1323,6 +1339,12 @@ async def test_live_redis_gateway_increment_3_barrier_resolution() -> None:
                 pr, cid, cmd.to_dict(), cl.assignment_proof
             )
         assert await admin.llen("agent.hints.research") == res_hints_before + 1
+        assert int(await admin.get("task.claimable_sequence_v1:research")) == wait_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:research", "live-inc3-wait-all") == wait_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:general", "live-inc3-wait-all") is None
+        assert await admin.zscore("task.claimable_v1:analysis", "live-inc3-wait-all") is None
+        for cid in w_ctx["children"]:
+            await _assert_absent(cid)
         rw_wa = await gw.get_resolved_delegation_wave("live-inc3-wait-all", w_ctx["wave_id"])
         assert rw_wa is not None and rw_wa.resolution == "SATISFIED" and rw_wa.completed_count == 2
 
@@ -1336,6 +1358,7 @@ async def test_live_redis_gateway_increment_3_barrier_resolution() -> None:
             dt=dt,
             set_authority_fn=_set_admin_auth,
         )
+        partial_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         sc1, sc2, sc3 = p_sat["children"]
         sp1, scl1 = await _claim_and_ack_child(gw, sc1, dt + timedelta(seconds=4), principal_suffix="s1")
         sp2, scl2 = await _claim_and_ack_child(gw, sc2, dt + timedelta(seconds=4), principal_suffix="s2")
@@ -1352,6 +1375,13 @@ async def test_live_redis_gateway_increment_3_barrier_resolution() -> None:
             ).to_dict(),
             scl1.assignment_proof,
         )
+        assert await admin.zscore("task.claimable_v1:research", "live-inc3-partial-sat") is None
+        assert int(await admin.get("task.claimable_sequence_v1:research") or "0") == partial_sequence_before
+        await admin.zadd("task.claimable_v1:general", {sc1: 999})
+        await _seed_membership(sc3)
+        await admin.set("task.claimable_sequence_v1:general", "19")
+        await admin.set("task.claimable_sequence_v1:analysis", "23")
+        partial_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         await uc.execute(
             sp2,
             sc2,
@@ -1363,6 +1393,15 @@ async def test_live_redis_gateway_increment_3_barrier_resolution() -> None:
             ).to_dict(),
             scl2.assignment_proof,
         )
+        assert int(await admin.get("task.claimable_sequence_v1:research")) == partial_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:research", "live-inc3-partial-sat") == partial_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:general", "live-inc3-partial-sat") is None
+        assert await admin.zscore("task.claimable_v1:analysis", "live-inc3-partial-sat") is None
+        assert await admin.get("task.claimable_sequence_v1:general") == "19"
+        assert await admin.get("task.claimable_sequence_v1:analysis") == "23"
+        await _assert_absent(sc2)
+        await _assert_absent(sc3)
+        assert await admin.zscore("task.claimable_v1:general", sc1) == 999
         assert await gw.get_status(sc3) == "ended / barrier_resolved"
         assert await gw.get_fencing_epoch(sc3) == 2
         with pytest.raises(CompletionReplayAuthorizationError):
@@ -1415,9 +1454,12 @@ async def test_live_redis_gateway_increment_3_barrier_resolution() -> None:
             dt=dt,
             set_authority_fn=_set_admin_auth,
         )
+        unsat_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         uc1, uc2 = p_unsat["children"]
         up1, ucl1 = await _claim_and_ack_child(gw, uc1, dt + timedelta(seconds=4), principal_suffix="u1")
         up2, ucl2 = await _claim_and_ack_child(gw, uc2, dt + timedelta(seconds=4), principal_suffix="u2")
+        await _seed_membership(uc1)
+        await _seed_membership(uc2)
         uc_live = CompleteTurn(gw, gw, PEPPER, clock=lambda: dt + timedelta(seconds=9))
         r_a, r_b = await asyncio.gather(
             uc_live.execute(
@@ -1447,6 +1489,10 @@ async def test_live_redis_gateway_increment_3_barrier_resolution() -> None:
         assert sum(1 for item in (r_a, r_b) if not isinstance(item, BaseException)) == 1
         rw_u = await gw.get_resolved_delegation_wave("live-inc3-partial-unsat", p_unsat["wave_id"])
         assert rw_u is not None and rw_u.resolution == "UNSATISFIABLE"
+        assert int(await admin.get("task.claimable_sequence_v1:research")) == unsat_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:research", "live-inc3-partial-unsat") == unsat_sequence_before + 1
+        for cid in (uc1, uc2):
+            await _assert_absent(cid)
     finally:
         await admin.aclose()
         await gw.aclose()

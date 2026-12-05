@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from agent_contracts import (
+    MAX_CLAIMABLE_SEQUENCE,
     MAX_RECOVERY_DECISION_ID_BYTES,
     MAX_RECOVERY_DECISION_RECORD_BYTES,
     MAX_RECOVERY_TRACE_BYTES,
@@ -30,6 +31,7 @@ from agent_contracts import (
     ArtifactReference,
     AssignmentYieldRecord,
     ClaimExpiryRecord,
+    CompletionCommand,
     DelegationGrantV2,
     DelegationWaveProposalItem,
     DelegationWaveProposalRecord,
@@ -41,8 +43,10 @@ from agent_contracts import (
     TaskContinuationV2,
     TaskInput,
     TaskRequested,
+    TaskResult,
     WakeUpHint,
     WaveCancellationCommand,
+    WaveTimeoutEvaluationCommand,
     WaveYieldRecord,
     canonical_json_dumps,
     compute_recovery_decision_fingerprint,
@@ -59,6 +63,11 @@ from orchestrator.domain.task import (
 )
 from orchestrator.infrastructure.redis_adapter import (
     CANCEL_DELEGATION_WAVE_LUA,
+    COMPLETE_TURN_LUA,
+    COMPLETE_WAVE_CHILD_TURN_LUA,
+    EVALUATE_WAVE_TIMEOUT_LUA,
+    MATERIALIZE_CLAIM_TIMEOUT_LUA,
+    MATERIALIZE_WAVE_CHILD_CLAIM_TIMEOUT_LUA,
     RESOLVE_EXPIRED_CLAIM_LUA,
     RESOLVE_WAVE_CHILD_EXPIRED_CLAIM_LUA,
     RedisGateway,
@@ -672,12 +681,200 @@ async def test_gateway_cancel_passes_reference_key_and_maps_reference_conflict()
 
     assert mock_client.eval.await_count == 1
     _, key_count, *rest = mock_client.eval.await_args.args
-    assert key_count == 49
+    assert key_count == 52
     assert rest[48] == f"task.delegation_wave_cancellation_ref:{parent_id}:{wave_id}"
+
+
+async def test_increment_4_lifecycle_eval_layouts() -> None:
+    class EvalCaptured(Exception):
+        pass
+
+    parent, wave_id = "parent-layout", "wave-layout"
+    now = "2026-11-30T10:00:00Z"
+    store, cancel_command, (child, other) = _cancel_ready_store(parent, wave_id)
+    cont = store.continuations[(parent, 2)]
+    wave = store.accepted_waves[(parent, wave_id)]
+
+    gateway, client = _mock_gateway()
+    gateway.get_lineage = AsyncMock(side_effect=lambda task: TaskLineage(
+        task_id=task, root_task_id=parent, parent_task_id=parent if task == child else None
+    ))
+    gateway.get_continuation = AsyncMock(return_value=cont)
+    gateway.get_accepted_delegation_wave = AsyncMock(return_value=wave)
+    latest = "1"
+
+    async def get(key: str) -> str | None:
+        if key == f"task.claim_deadline:{child}":
+            return now
+        if key == f"task.continuation_latest:{parent}":
+            return latest
+        raise AssertionError(f"Unexpected GET: {key}")
+
+    client.get = AsyncMock(side_effect=get)
+    client.eval = AsyncMock(side_effect=EvalCaptured)
+    command = CompletionCommand(
+        completion_command_id="completion-layout",
+        assignment_id="assignment-layout",
+        execution_kind="delegated_child",
+        completed_result=TaskResult(task_id=child, output="result"),
+    )
+    index_keys = [
+        "task.claimable_v1:general",
+        "task.claimable_v1:research",
+        "task.claimable_v1:analysis",
+    ]
+    appended = [
+        f"task.required_capability:{parent}",
+        *index_keys,
+        "task.claimable_sequence_v1:research",
+    ]
+    child_fields = [
+        "status", "claim", "fence", "outcome", "result", "lineage",
+        "required_capability", "input", "child_completion",
+    ]
+
+    def slots(include_expiry: bool) -> list[str]:
+        fields = child_fields + (["claim_expiry"] if include_expiry else [])
+        return [
+            f"task.{field}:{task}" + (":1" if field == "input" else "")
+            for task in (child, other, child, child)
+            for field in fields
+        ]
+
+    completion_prefix = [
+        f"task.completion:{child}:completion-layout",
+        f"task.status:{child}", f"task.claim:{child}", f"task.fence:{child}",
+        f"task.outcome:{child}", f"task.result:{child}",
+        f"task.assignment_completion:{child}:assignment-layout", f"task.lineage:{child}",
+    ]
+    timeout_prefix = [
+        f"task.status:{child}", f"task.claim:{child}", f"task.claim_deadline:{child}",
+        f"task.outcome:{child}", f"task.result:{child}", f"task.lineage:{child}",
+    ]
+    wave_prefix = [
+        f"task.status:{parent}", f"task.children:{parent}", f"task.lineage:{parent}",
+        f"task.continuation:{parent}:2", f"task.continuation_latest:{parent}",
+        f"task.delegation_wave:{parent}:{wave_id}",
+        f"task.delegation_wave_resolution:{parent}:{wave_id}",
+    ]
+    cases = (
+        ("complete", COMPLETE_TURN_LUA, completion_prefix + [
+            f"task.status:{parent}", f"task.children:{parent}", f"task.continuation:{parent}:1",
+            f"task.continuation_latest:{parent}", f"task.child_completion:{child}",
+            "agent.hints.research",
+        ] + appended, 23),
+        ("wave-complete", COMPLETE_WAVE_CHILD_TURN_LUA, completion_prefix + [
+            f"task.child_completion:{child}", *wave_prefix, "agent.hints.research",
+        ] + slots(False) + appended, 33),
+        ("timeout", MATERIALIZE_CLAIM_TIMEOUT_LUA, timeout_prefix + [
+            f"task.status:{parent}", f"task.children:{parent}", f"task.continuation:{parent}:1",
+            f"task.continuation_latest:{parent}", f"task.child_completion:{child}",
+            "agent.hints.research",
+        ] + appended, 9),
+        ("wave-timeout", MATERIALIZE_WAVE_CHILD_CLAIM_TIMEOUT_LUA, timeout_prefix + [
+            f"task.child_completion:{child}", f"task.claim_expiry:{child}",
+            *wave_prefix, "agent.hints.research",
+        ] + slots(True) + appended, 18),
+        ("evaluate", EVALUATE_WAVE_TIMEOUT_LUA, wave_prefix + [
+            "agent.hints.research",
+        ] + slots(True) + appended, 13),
+        ("cancel", CANCEL_DELEGATION_WAVE_LUA, [
+            f"task.delegation_wave_cancellation:{parent}:can-1", *wave_prefix,
+        ] + slots(True) + [
+            f"task.delegation_wave_cancellation_ref:{parent}:{wave_id}", *index_keys,
+        ], 15),
+    )
+    for kind, script, expected_keys, argc in cases:
+        latest = "2" if kind.startswith("wave-") else "1"
+        client.eval.reset_mock()
+        with pytest.raises(EvalCaptured):
+            if kind in ("complete", "wave-complete"):
+                await gateway.complete_turn(
+                    child, command, "digest", 1, parent, parent, now, "principal", "agent"
+                )
+            elif kind in ("timeout", "wave-timeout"):
+                await gateway.materialize_claim_timeout(child, now)
+            elif kind == "evaluate":
+                await gateway.evaluate_wave_timeout(WaveTimeoutEvaluationCommand(
+                    parent_task_id=parent, wave_id=wave_id
+                ), now)
+            else:
+                await gateway.cancel_delegation_wave(cancel_command, "operator", now)
+        client.eval.assert_awaited_once()
+        actual_script, key_count, *arguments = client.eval.await_args.args
+        assert actual_script == script
+        assert key_count == len(expected_keys)
+        assert arguments[:key_count] == expected_keys
+        argv = arguments[key_count:]
+        assert len(argv) == argc
+        if kind == "cancel":
+            assert argv[:4] == [parent, wave_id, "can-1", "operator"]
+            assert argv[-4:] == [child, other, child, child]
+            assert str(MAX_CLAIMABLE_SEQUENCE) not in argv
+            assert appended[0] not in expected_keys
+            assert appended[-1] not in expected_keys
+        else:
+            assert argv[-1] == str(MAX_CLAIMABLE_SEQUENCE)
+            if kind in ("wave-complete", "wave-timeout", "evaluate"):
+                assert argv[-5:-1] == [child, other, child, child]
+        if kind in ("complete", "wave-complete"):
+            assert argv[:8] == [
+                child, "assignment-layout", "principal", "agent", "delegated_child",
+                "", "1", "completion-layout",
+            ]
+        elif kind in ("timeout", "wave-timeout"):
+            assert argv[:3] == (
+                [child, parent, "2026-11-30T10:00:00.000000Z"]
+                if kind == "timeout" else [child, parent, wave_id]
+            )
+        elif kind == "evaluate":
+            assert argv[:3] == [parent, wave_id, "2026-11-30T10:00:00.000000Z"]
+        json_fields = {
+            "complete": {12: "terminal_status", 13: "output", 14: "fencing_epoch",
+                         17: "completion_command_id", 18: "hint_id", 19: "child_task_id",
+                         20: "task_id", 21: "task_id"},
+            "wave-complete": {12: "terminal_status", 13: "output", 14: "fencing_epoch",
+                              17: "completion_command_id", 18: "hint_id", 19: "child_task_id",
+                              20: "task_id", 21: "task_id", 26: "wave_resolution",
+                              27: "wave_resolution"},
+            "timeout": {3: "terminal_status", 4: "task_id", 5: "task_id",
+                        6: "child_task_id", 7: "hint_id"},
+            "wave-timeout": {4: "terminal_status", 5: "task_id", 6: "task_id",
+                             7: "child_task_id", 8: "hint_id", 11: "wave_resolution",
+                             12: "wave_resolution"},
+            "evaluate": {5: "wave_resolution", 6: "task_id", 7: "hint_id"},
+            "cancel": {8: "cancellation_decision_id", 9: "wave_id", 10: "task_id"},
+        }
+        for position, field in json_fields[kind].items():
+            assert field in json.loads(argv[position])
+
+    client.eval.reset_mock()
+    root_command = CompletionCommand(
+        completion_command_id="root-completion",
+        assignment_id="root-assignment",
+        execution_kind="initial",
+        completed_result=TaskResult(task_id="root-layout", output="result"),
+    )
+    with pytest.raises(EvalCaptured):
+        await gateway.complete_turn(
+            "root-layout", root_command, "digest", 1, None, "root-layout",
+            now, "principal", "agent",
+        )
+    client.eval.assert_awaited_once()
+    root_args = client.eval.await_args.args
+    assert root_args[0] == COMPLETE_TURN_LUA
+    assert root_args[1] == 19
+    assert root_args[2 + 14:2 + 19] == (
+        "task.required_capability:root-layout", *index_keys,
+        "task.claimable_sequence_v1:research",
+    )
 
 
 def test_cancel_lua_binds_reference_through_keys_only() -> None:
     assert "local cancellation_ref_key = KEYS[49]" in CANCEL_DELEGATION_WAVE_LUA
+    assert "local claimable_general_key = KEYS[50]" in CANCEL_DELEGATION_WAVE_LUA
+    assert "local claimable_research_key = KEYS[51]" in CANCEL_DELEGATION_WAVE_LUA
+    assert "local claimable_analysis_key = KEYS[52]" in CANCEL_DELEGATION_WAVE_LUA
     assert "redis.call('SET', cancellation_ref_key, cancellation_decision_id)" in (
         CANCEL_DELEGATION_WAVE_LUA
     )
@@ -1498,13 +1695,32 @@ async def test_live_cancellation_reference_atomic_write_replay_and_conflict(clea
 
 
 @pytest.mark.live_redis_rotation
-def test_live_aof_restart_replay_covers_new_discovery_metadata() -> None:
+async def test_live_aof_restart_replay_covers_lifecycle_and_discovery_metadata() -> None:
+    import redis.asyncio as aioredis
+    from orchestrator.application.use_cases import CancelDelegationWave, EvaluateWaveTimeout
+    from orchestrator.infrastructure.redis_adapter import RedisGateway
+
     from scripts.redis_acl_live_harness import LiveRedisAclCluster
+    from tests.test_issue_34_increment_4_timeout_cancellation_recovery import (
+        _accept_wave,
+        _principal,
+    )
 
     cluster = LiveRedisAclCluster.start(
         appendonly=True,
         persistent_data=True,
-        use_compose=True,
+        publish_host_port=True,
+    )
+    gateway = RedisGateway(
+        cluster.redis_url,
+        username="orchestrator",
+        password=cluster.secrets_map["orchestrator"],
+    )
+    admin = aioredis.from_url(
+        cluster.redis_url,
+        username="fixture-admin",
+        password=cluster.admin_secret,
+        decode_responses=True,
     )
     try:
         task_id = f"task-aof-discovery-{cluster.token}"
@@ -1521,11 +1737,111 @@ def test_live_aof_restart_replay_covers_new_discovery_metadata() -> None:
         )
         assert set_ref.returncode == 0, set_ref.combined
 
+        async def set_authority(parent_id: str, record: RootAuthorityRecord) -> None:
+            await admin.set(f"task.authority:{parent_id}", record.to_json())
+
+        index_keys = (
+            "task.claimable_v1:general",
+            "task.claimable_v1:research",
+            "task.claimable_v1:analysis",
+        )
+        now = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
+        timeout_ctx = await _accept_wave(
+            gateway,
+            parent_id=f"task-aof-timeout-{cluster.token}",
+            max_children=2,
+            proposal_id="prop-aof-timeout",
+            now_dt=now,
+            set_authority_fn=set_authority,
+        )
+        timeout_parent = timeout_ctx["parent_id"]
+        timeout_wave = timeout_ctx["wave_id"]
+        timeout_children = timeout_ctx["children"]
+        for child_id in timeout_children:
+            for key in index_keys:
+                await admin.zadd(key, {child_id: 1})
+        timeout_record, replayed = await EvaluateWaveTimeout(gateway).execute(
+            _principal("principal-aof-recovery", "agent-aof-recovery", ("recovery_operator",)),
+            timeout_parent,
+            timeout_wave,
+            now=timeout_ctx["response"].wave_deadline,
+        )
+        assert replayed is False
+        assert timeout_record.resolution == "TIMED_OUT"
+        timeout_sequence = await admin.get("task.claimable_sequence_v1:research")
+        assert timeout_sequence is not None
+        assert await admin.zscore("task.claimable_v1:research", timeout_parent) == int(timeout_sequence)
+        for child_id in timeout_children:
+            for key in index_keys:
+                assert await admin.zscore(key, child_id) is None
+
+        cancel_ctx = await _accept_wave(
+            gateway,
+            parent_id=f"task-aof-cancel-{cluster.token}",
+            max_children=2,
+            proposal_id="prop-aof-cancel",
+            now_dt=now,
+            set_authority_fn=set_authority,
+        )
+        cancel_parent = cancel_ctx["parent_id"]
+        cancel_wave = cancel_ctx["wave_id"]
+        cancel_children = cancel_ctx["children"]
+        for task in (cancel_parent, *cancel_children):
+            for key in index_keys:
+                await admin.zadd(key, {task: 1})
+        cancellation_command = WaveCancellationCommand(
+            cancellation_decision_id="can-aof-lifecycle",
+            parent_task_id=cancel_parent,
+            wave_id=cancel_wave,
+        )
+        cancellation_record, cancellation_resolution, cancel_replayed = await CancelDelegationWave(
+            gateway,
+            clock=lambda: "2026-11-27T10:00:20Z",
+        ).execute(
+            _principal("principal-aof-cancel", "agent-aof-cancel", ("wave_cancel_operator",)),
+            cancellation_command,
+        )
+        assert cancel_replayed is False
+        assert cancellation_record.resolution == "CANCELLED"
+        assert cancellation_resolution.resolution == "CANCELLED"
+        for task in (cancel_parent, *cancel_children):
+            for key in index_keys:
+                assert await admin.zscore(key, task) is None
+
         aof_sync = cluster.admin_cli("WAITAOF", "1", "0", "5000")
         assert aof_sync.returncode == 0, aof_sync.combined
 
-        cluster.recreate_redis()
+        await gateway.aclose()
+        await admin.aclose()
+        cluster.restart_redis()
         assert cluster.run_healthcheck().returncode == 0
+
+        persisted_timeout = cluster.admin_cli(
+            "GET", f"task.delegation_wave_resolution:{timeout_parent}:{timeout_wave}"
+        )
+        assert persisted_timeout.returncode == 0, persisted_timeout.combined
+        assert json.loads(persisted_timeout.stdout)["resolution"] == "TIMED_OUT"
+        persisted_cancellation = cluster.admin_cli(
+            "GET",
+            f"task.delegation_wave_cancellation:{cancel_parent}:"
+            f"{cancellation_command.cancellation_decision_id}",
+        )
+        assert persisted_cancellation.returncode == 0, persisted_cancellation.combined
+        assert json.loads(persisted_cancellation.stdout) == json.loads(cancellation_record.to_json())
+        cancellation_reference = cluster.admin_cli(
+            "GET", f"task.delegation_wave_cancellation_ref:{cancel_parent}:{cancel_wave}"
+        )
+        assert cancellation_reference.stdout.strip() == cancellation_command.cancellation_decision_id
+        persisted_sequence = cluster.admin_cli("GET", "task.claimable_sequence_v1:research")
+        assert persisted_sequence.stdout.strip() == timeout_sequence
+        timeout_parent_score = cluster.admin_cli(
+            "ZSCORE", "task.claimable_v1:research", timeout_parent
+        )
+        assert timeout_parent_score.stdout.strip() == timeout_sequence
+        for task in (cancel_parent, *cancel_children, *timeout_children):
+            for key in index_keys:
+                membership = cluster.admin_cli("ZSCORE", key, task)
+                assert membership.stdout.strip() == ""
 
         members = cluster.admin_cli("SMEMBERS", f"task.recovery_decisions:{task_id}")
         assert members.stdout.strip() == "rec-aof-1", members.combined
@@ -1534,4 +1850,6 @@ def test_live_aof_restart_replay_covers_new_discovery_metadata() -> None:
         )
         assert reference.stdout.strip() == "can-aof-1", reference.combined
     finally:
+        await gateway.aclose()
+        await admin.aclose()
         cluster.cleanup()
