@@ -50,10 +50,13 @@ jobs:
       - name: Validate container image packaging
         run: |
           docker build -f services/orchestrator/Dockerfile -t test-orchestrator .
-          docker run --rm --entrypoint python test-orchestrator -c "import orchestrator.presentation.api"
+          docker run --rm --user 10001:10001 --entrypoint python test-orchestrator -c "import agent_contracts; import orchestrator.presentation.api; open('/app/src/orchestrator/presentation/index.html', 'rb').read(1)"
           docker build -f services/worker/Dockerfile -t test-worker .
-          docker run --rm --entrypoint python test-worker -c "import agent_policy, worker.main"
+          docker run --rm --user 10001:10001 --entrypoint python test-worker -c "import agent_contracts; import agent_policy; import agent_infrastructure; import worker.main"
           docker build -f services/research_agent/Dockerfile -t test-research-agent .
-          docker run --rm --entrypoint python test-research-agent -c "import agent_policy, research_agent.main"
+          docker run --rm --user 10001:10001 --entrypoint python test-research-agent -c "import agent_contracts; import agent_policy; import agent_infrastructure; import research_agent.main"
           docker build -f services/analysis_agent/Dockerfile -t test-analysis-agent .
-          docker run --rm --entrypoint python test-analysis-agent -c "import analysis_agent.main"
+          docker run --rm --user 10001:10001 --entrypoint python test-analysis-agent -c "import agent_contracts; import agent_infrastructure; import analysis_agent.main"
+
+      - name: Run Issue #289 restrictive-mode image regression
+        run: pytest -q -m container_runtime
