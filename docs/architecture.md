@@ -15,7 +15,7 @@
 * **Standalone Vector SVG**: [docs/architecture.svg](architecture.svg) — Slide-grade vector diagram rendered directly below; optimized for 30-second architectural comprehension on high-resolution displays and slides.
 * **Editable Draw.io XML**: [docs/architecture.drawio](architecture.drawio) — Authoritative diagram model for iterative design, compatible with [draw.io](https://app.diagrams.net/) and the VS Code Draw.io extension (`hediet.vscode-drawio`).
 
-![Autonomous Agent Lab System Architecture](architecture.svg)
+![Tiny Agent Lab System Architecture](architecture.svg)
 
 ### Explicit Independence
 This repository is completely greenfield and independent. It maintains no coupling, shared code, or inherited assumptions from any external codebase or predecessor project.
@@ -155,6 +155,15 @@ The Analysis Agent advertises `analysis` and `agent.tasks.analysis`, but it is n
 | `task.completion:{task_id}:{completion_command_id}` | Redis String / JSON | Completion-command replay record binding transport identity to the semantic fingerprint and stored proof digest. |
 | `task.assignment_completion:{task_id}:{assignment_id}` | Redis String / JSON | Versioned audit explaining why the active claim retired. |
 | `agent.events` | Redis Stream (`XADD`) | Chronological operational audit log (maxlen=500). Observational only; never canonical completion evidence. |
+| `task.claimable_v1:{capability}` | Redis Sorted Set | Derived claimable membership (member: task ID, score: claimable sequence). Discoverability only, never authority; maintained in v0.6.0 but not read by any production path (see §20). |
+| `task.claimable_sequence_v1:{capability}` | Redis String (integer) | Derived per-capability monotonic sequence that orders claimable membership. Never decremented. |
+| `task.pending_dispatch_v1:{capability}` | Redis Sorted Set | Derived active index of root tasks accepted as `pending_dispatch` (member: task ID, score: `0`). |
+| `task.pending_dispatch_record_v1:{encoded_task_id}` | Redis String / JSON | Retained `PendingDispatchIntent` evidence. Kept after dispatch; does not establish active reachability. |
+| `task.delivery_expiry_v1:{capability}` | Redis Sorted Set | Derived active index of claimed-but-unacknowledged deliveries (member: delivery identity, score: delivery deadline in epoch microseconds). |
+| `task.delivery_expiry_record_v1:{delivery_identity}` | Redis String / JSON | Retained `ClaimedUnacknowledgedDelivery` evidence bound to one claim (task, assignment, fencing epoch). Kept after the index member is removed. |
+
+The six reachability key families above are documented in detail, including mutation, ACL, and replay
+ownership, in [Redis Replay and Dispatch Operations](redis-replay-and-dispatch.md#reachability-key-families-v060).
 
 ---
 
@@ -533,3 +542,117 @@ Issue #224 serves as the final validation gate for multi-agent delegation, estab
 * **Multi-Turn Telemetry & Zero Secret Leakage**:
   - Turn-aware telemetry records distinct turn IDs, assignment IDs, continuation versions, and execution kinds (`initial`, `delegated_child`, `resumed_continuation`) without collision across multiple turns. Attempt indices reset to 0 independently for each turn.
   - Plaintext assignment proofs, Bearer tokens, and cryptographic peppers travel only in HTTP request headers; they are never persisted to Redis keys, hashes, lists, sets, or streams, and never serialized into event payloads or terminal outcomes.
+
+---
+
+## 20. v0.6.0 Governed Collaboration and Reachability Boundaries (Issue #280)
+
+This section summarizes the v0.6.0 architecture as one picture. It does not replace the issue-specific
+sections above or the Accepted ADRs (ADR-0006, ADR-0007, ADR-0011 through ADR-0015), which remain authoritative.
+
+### 20.1 Layer model
+
+| Layer | What it contains | Authority |
+| :--- | :--- | :--- |
+| **Harness and demonstration** | Prototype Console, deterministic E2E tests, live Compose tests, operator scripts. | None. It submits tasks and observes results through public contracts. |
+| **Execution** | Worker, Research Agent instances, the Analysis Agent. | Runtimes perform bounded turns. They claim, acknowledge, read input, stage artifacts, propose delegation, and submit fenced completion. They never write lifecycle state directly. |
+| **Orchestration and control plane** | Orchestrator use cases and the Redis Lua transitions behind them. | Sole owner of lifecycle truth: dispatch, claim, fencing, delegation acceptance, barrier resolution, expiry, recovery, and terminal outcomes. |
+| **Observability** | `agent.events`, inference and tool telemetry, the authenticated execution-trace projection, the collaboration projection. | Explains what happened. It never changes lifecycle truth. |
+
+### 20.2 Identity model in plain language
+
+- **Task**: one unit of work, identified by a task ID. Root tasks come from a user; child tasks come from an accepted delegation.
+- **TaskInput**: the immutable, versioned input for a task (prompt and artifact references). Runtimes read it through a governed endpoint.
+- **Execution kind**: what a turn is: `initial`, `delegated_child`, or `resumed_continuation`.
+- **Required capability**: the authoritative capability (`general`, `research`, `analysis`) a task needs. Runtime advertisements cannot override it.
+- **Assignment**: the platform's record that one runtime principal and bound agent may execute one turn of one task.
+- **Claim**: the active, fenced binding of an assignment to a task. A claim is first `claimed_unacknowledged`, then `acknowledged` once the runtime confirms delivery.
+- **Assignment proof**: a per-assignment secret returned once to the claiming runtime and sent only in the `X-Assignment-Proof` header. Only its digest is stored.
+- **Fencing epoch**: a per-task counter incremented by each successful claim. Writes carrying an older epoch are rejected.
+- **Continuation**: the durable record that a parent yielded and what it is waiting for (v1: one child; v2: a delegation wave).
+- **Delegation proposal**: a parent turn's bounded request to create child work, validated against its delegation grant.
+- **Delegation wave**: a set of two or more children accepted atomically under one barrier policy (`WAIT_ALL` or `PARTIAL`).
+- **Barrier resolution**: the platform's immutable decision about a wave: `SATISFIED`, `UNSATISFIABLE`, `TIMED_OUT`, or `CANCELLED`.
+- **Recovery decision**: an operator's immutable decision for a `recovery_required` task (currently only `restore_claimable`).
+- **TaskResult**: the canonical output of a completed turn.
+- **TerminalOutcome**: the canonical record that controls whether a task ended `completed` or `failed` (and, for children, `claim_timed_out`).
+
+### 20.3 Authoritative versus derived state
+
+| State | Classification | Role |
+| :--- | :--- | :--- |
+| Status, lineage, input, claim, fence, continuation, wave, resolution, recovery, outcome, and result records | Authoritative | Lifecycle truth. Every transition is an atomic Lua script that validates these records first. |
+| `task.claimable_v1:{capability}` | Derived | Claimable membership. |
+| `task.claimable_sequence_v1:{capability}` | Derived | Ordering sequence for claimable membership. |
+| `task.pending_dispatch_v1:{capability}` | Derived active index | Roots accepted but not yet dispatched. |
+| `task.delivery_expiry_v1:{capability}` | Derived active index | Claims that are not yet acknowledged, by delivery deadline. |
+| `task.pending_dispatch_record_v1:*`, `task.delivery_expiry_record_v1:*` | Retained immutable evidence | What was recorded when the index entry was created. |
+| `agent.tasks.*`, `agent.hints.*` | Queues and wake-up hints | Best-effort delivery signals. They may be lost, duplicated, or stale. |
+| `agent.events` | Observational | Agent events for the console activity stream. |
+| Inference/tool telemetry and the execution trace | Observational | Bounded explanation of execution. |
+
+Rules that hold in v0.6.0:
+
+- Membership is discoverability, not authority. A claim always revalidates authoritative state.
+- Retained records do not establish active reachability; only the active index entry does.
+- Missing derived membership does not block a valid authoritative claim by task ID.
+- Skipping a bounded number of stale members is race tolerance, not repair.
+- Malformed or conflicting authoritative or active-index records fail closed.
+- Events and telemetry explain lifecycle transitions but never change them.
+
+### 20.4 Failure and recovery boundaries
+
+- **Dispatch failure**: a root task is registered as `pending_dispatch`, then dispatched to `pending`. If dispatch fails before commit, the task becomes `dispatch_failed`. Dispatch is at-least-once: if the dispatch commits and the response is then lost, the request fails outwardly, but the committed `pending` task is not relabeled `dispatch_failed` and remains claimable. There is no exactly-once guarantee.
+- **Claim timeout**: a pending child not claimed by its `child_claim_deadline` becomes terminal `claim_timed_out`.
+- **Delivery expiry**: a `claimed_unacknowledged` claim past its delivery lease returns the task to its prior claimable status (`pending` or `resumable`) without incrementing the fence.
+- **Execution expiry**: an `acknowledged` claim past its execution lease moves the task to `recovery_required`. Nothing is retried automatically.
+- **`recovery_required` → `restore_claimable`**: a `recovery_operator` records an immutable recovery decision that restores the prior claimable status. The next claim increments the fence.
+- **Wave timeout**: a wave whose deadline passes resolves as `TIMED_OUT`. Unfinished children are closed as residuals (`ended / barrier_resolved`), and the parent becomes `resumable` so it can synthesize what did complete.
+- **Cancellation**: a `wave_cancel_operator` can cancel an unresolved wave. The wave resolves as `CANCELLED`, unfinished children are closed as residuals, and the parent ends as terminal `cancelled` without a resumed turn.
+- **Barrier resolution**: once the barrier policy is decided (`SATISFIED` or `UNSATISFIABLE`), the platform resolves the wave and makes the parent `resumable`.
+- **Terminal completion and failure**: a fenced completion writes the canonical `TerminalOutcome` (and `TaskResult` when completed) atomically and retires the claim.
+- **Concurrent transitions**: if a concurrent transition, such as completion, consumes a claim while an expiry hook is evaluating it, the hook leaves state unchanged and reports the current status. The internal result stays `ClaimNotFoundError`.
+- **Strict v1 timeout replay versus v2**: for a single-child (continuation v1) parent, an exact `claim_timed_out` replay succeeds only while the whole canonical projection is consistent. After the parent progresses, replay fails closed as a conflict with zero writes. For wave children (continuation v2), a replay after the wave resolved is reported as `WaveAlreadyResolvedError`, which expiry hooks treat as a no-op.
+- **Outward failure shape**: supported routes fail closed with HTTP 500 and never return internal exception text, credentials, assignment proofs, or Redis keys. Internal exception types differ by route: some map corruption to a fixed safe JSON body, others return the framework's generic 500 body. v0.6.0 does not unify the body shape.
+
+### 20.5 Collaboration
+
+1. A Research parent's initial turn decides, via the deployment-selected `RESEARCH_DELEGATION_MODE`, to delegate bounded child work.
+2. The parent stages sealed research material and proposes a wave. The platform accepts the children atomically.
+3. The parent yields: its claim is retired and it becomes `waiting_for_children`. It does not hold an executor slot while it waits.
+4. Children contribute results or failures through their own fenced completions. They cannot change parent state directly.
+5. The platform resolves the barrier and makes the parent `resumable`.
+6. The parent resumes as a new fenced turn (`resumed_continuation`, a new fencing epoch) and synthesizes the authoritative child contributions.
+
+The current Compose deployment runs one Analysis runtime (`analysis-agent-1`). Children of one wave are governed
+independently but may execute sequentially rather than simultaneously.
+
+### 20.6 Issue #281 and #282 boundaries
+
+v0.6.0 maintains reachability metadata atomically across lifecycle transitions. It does **not** activate:
+
+- capability-level pull;
+- runtime index readers (no production reader uses these indexes);
+- candidate pagination or fairness;
+- stale-member pruning;
+- background scanning, recovery scheduling, or reconciliation/repair;
+- startup activation;
+- cleanup of retained records needed before activation;
+- unrestricted redispatch;
+- pull-request idempotency.
+
+Issue #281 owns activation and the controlled clean-state cutover required by ADR-0015. Pending tasks created before
+membership existed have no membership and must be handled during that cutover. Issue #282 owns final adverse acceptance.
+
+### 20.7 Known reliability boundary
+
+While runtime discovery is inactive, liveness is not guaranteed. A lost wake-up hint, a lost claim response, a
+`restore_claimable` without a new hint, or a restart discovery gap can strand work: it stays durable and correct but
+nothing picks it up. Authoritative state, fencing, and safety remain intact. Issue #281 owns discovery and recovery activation.
+
+### 20.8 Public trace boundary
+
+The Prototype Console shows the authoritative collaboration lifecycle and child contributions through
+`GET /api/tasks/{task_id}/collaboration`. The full execution trace is available only through the authenticated
+`GET /api/tasks/{root_task_id}/trace` API, which requires a principal with the `trace_reader` capability. v0.6.0 does
+not provide the full Execution Story or execution-tree interface.

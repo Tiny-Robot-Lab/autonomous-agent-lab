@@ -203,37 +203,54 @@ Agents can select and invoke tools through standardized capability boundaries ra
 
 # v0.6.0 — Multi-Agent Collaboration
 
-**Status: Next planned milestone**
+**Status: Implemented in the repository — v0.6.0 release candidate.** Public release is established by the v0.6.0 tag, GitHub Release, production deployment, and production smoke test, not by this document.
 
 ### Goal
 
 Allow multiple specialist agents to contribute independently to a larger goal.
 
-### Target Capabilities
+### Capabilities
 
-- Additional specialist agents
-- Agent-to-agent task delegation
-- Parent/child task relationships
-- Subtask execution
-- Specialist collaboration
-- Parallel task execution where appropriate
-- Result aggregation
-- Cross-agent execution tracing
-- Collaboration visibility in the Prototype Console
+- Agent-to-agent task delegation from a Research parent to Analysis children
+- Parent/child task relationships with platform-governed lineage and bounded delegation authority
+- Bounded delegation waves with authoritative barrier outcomes (`SATISFIED`, `UNSATISFIABLE`, `TIMED_OUT`, `CANCELLED`)
+- A parent that yields while children run and resumes as a new fenced turn
+- Authoritative aggregation of structured child contributions into the resumed synthesis
+- Authenticated cross-agent execution-trace API
+- Collaboration Lifecycle visibility in the Prototype Console
+- Reachability metadata maintained atomically across lifecycle transitions, not yet read at runtime (activation is Issue #281)
 
-### Target Flow
+Delegation is selected by deployment configuration (`RESEARCH_DELEGATION_MODE`), not by a planner. The current deployment has one Analysis runtime, so children of one wave may execute sequentially rather than in parallel. No new specialist service type was added in v0.6.0.
+
+### Demonstrated Flow
 
 Goal
 → Orchestrator
-→ Decompose Work
-→ Specialist Agents
-→ Independent Results
-→ Aggregate
+→ Research Agent (initial turn)
+→ Delegation Wave
+→ Analysis Children
+→ Barrier Resolution
+→ Research Agent (resumed turn)
 → Final Result
 
 ### Milestone Outcome
 
 A task can require multiple specialist capabilities and the platform can coordinate those specialists into one observable execution.
+
+### Known Boundaries
+
+- Runtime discovery and recovery activation (capability-level pull, index readers, delivery-lease recovery) belong to Issue #281 after v0.6.0. Until then, a lost wake-up hint or claim response can strand durable work.
+- The full Execution Story / execution-tree interface is not part of v0.6.0.
+
+---
+
+# Next Priority After v0.6.0 — Execution Story
+
+**Status: Next priority (milestone allocation to be reconciled after v0.6.0)**
+
+The next priority after v0.6.0 is a non-real-time Execution Story: an execution-tree view that explains, after the fact, what a collaborative task actually did, built from the authoritative lifecycle and trace evidence that v0.6.0 already records.
+
+Planning and Memory remain planned capabilities. The exact allocation of Execution Story, Planning, Memory, and hardening work across v0.7.0–v1.0.0 will be reconciled after the v0.6.0 release. The milestone descriptions below are unchanged until then and remain planning direction, not fixed promises.
 
 ---
 
@@ -423,9 +440,9 @@ Examples:
 
 # Current Position
 
-**Current published release: v0.5.0 — Tool-Using Agents**
+**Repository version: v0.6.0 — Multi-Agent Collaboration** (public availability is established by the GitHub Release, production deployment, and production smoke test)
 
-**Next planned milestone: v0.6.0 — Multi-Agent Collaboration**
+**Previous published release: v0.5.0 — Tool-Using Agents**
 
 Completed:
 
@@ -441,8 +458,10 @@ Foundation
 → Resilient Multi-Provider Inference
 → Tool-Using Agents
 
-Next major target:
+v0.6.0 release candidate:
 
-**v0.6.0 — Multi-Agent Collaboration**
+→ Multi-Agent Collaboration
 
-The next planned milestone will focus on allowing multiple specialist agents to contribute independently to a larger goal. This is planning direction, not a fixed promise.
+Next priority after v0.6.0:
+
+**Execution Story** — a non-real-time execution-tree view of what a collaborative task did. Issue #281 (runtime discovery and recovery activation) is also post-v0.6.0 work. Planning and Memory remain planned; milestone allocation for v0.7.0–v1.0.0 will be reconciled after v0.6.0. This is planning direction, not a fixed promise.

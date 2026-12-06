@@ -1297,7 +1297,7 @@ def create_app(
         if gateway is not None and hasattr(gateway, "aclose"):
             await gateway.aclose()
 
-    app = FastAPI(title="Autonomous Agent Lab", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="Tiny Agent Lab", version=__version__, lifespan=lifespan)
 
     @app.exception_handler(RequestValidationError)
     async def request_validation_exception_handler(

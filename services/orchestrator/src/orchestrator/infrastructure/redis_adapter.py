@@ -9563,6 +9563,9 @@ class RedisGateway:
                         TaskNotClaimableError,
                         CompletionConflictError,
                         WaveAlreadyResolvedError,
+                        # A concurrent authoritative transition (for example
+                        # completion) removed the active claim after it was read.
+                        ClaimNotFoundError,
                     ):
                         pass
                     except CorruptAuthoritativeRecordError:
@@ -10388,9 +10391,6 @@ class RedisGateway:
 
         if code in ("MISSING_ROOT_AUTHORITY", "CORRUPT_ROOT_AUTHORITY", "INVALID_GRANT_BOUNDS"):
             raise DelegationConflictError(f"Root authority or grant validation failed for task '{clean_task_id}': {code}")
-            raise CorruptAuthoritativeRecordError(
-                f"Corrupt or missing RootAuthorityRecord on root task '{claim.root_task_id}'"
-            )
 
         if code in ("INVALID_ROOT_AUTHORITY_BOUNDS", "INVALID_ROOT_AUTHORITY_EDGES"):
             raise TaskNotClaimableError(
@@ -14323,6 +14323,9 @@ class RedisGateway:
                             TaskNotClaimableError,
                             CompletionConflictError,
                             WaveAlreadyResolvedError,
+                            # A concurrent authoritative transition (for example
+                            # completion) removed the active claim after it was read.
+                            ClaimNotFoundError,
                         ):
                             pass
                         except CorruptAuthoritativeRecordError:

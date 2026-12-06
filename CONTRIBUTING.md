@@ -1,6 +1,6 @@
-# Contributing to Autonomous Agent Lab
+# Contributing to Tiny Agent Lab
 
-Thank you for your interest in contributing! Autonomous Agent Lab is an open-source educational project under [Tiny Robot Lab](https://tinyrobotlab.com). Tiny Robot Lab itself is currently operated as a non-commercial learning project. The repository code is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only), and the license text governs permitted use. Our goal is to explore, build, and observe autonomous agent patterns, distributed messaging, and Clean Architecture from first principles.
+Thank you for your interest in contributing! Tiny Agent Lab is an open-source educational project under [Tiny Robot Lab](https://tinyrobotlab.com). Tiny Robot Lab itself is currently operated as a non-commercial learning project. The repository code is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only), and the license text governs permitted use. Our goal is to explore, build, and observe autonomous agent patterns, distributed messaging, and Clean Architecture from first principles.
 
 ## Educational Mission
 

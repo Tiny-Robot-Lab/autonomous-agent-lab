@@ -1,7 +1,7 @@
 # ADR 0015: Durable Capability-Indexed Claimable-Work Discovery
 
 Status: Accepted
-Date accepted:
+Date accepted: 2026-12-02
 Related issue: https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/issues/277
 Supersedes: N/A
 
@@ -492,8 +492,9 @@ human acceptance.
   assignment-bound pull idempotency and platform-derived execution kind.
 - **#282** remains final adverse acceptance.
 
-The sequence is unchanged. No implementation issue may treat this Proposed
-record as accepted architecture.
+The sequence is unchanged. This record is accepted architecture; acceptance
+authorizes the architecture only, and no implementation issue may treat it as
+acceptance of that issue's implementation.
 
 Before #281 activation, #279/#280 acceptance must demonstrate that the
 introduced Redis key families and writes are covered by the applicable

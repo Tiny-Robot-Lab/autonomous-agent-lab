@@ -40,6 +40,7 @@ from orchestrator.application.ports import (
     CapabilityMismatchError,
     ChildClaimDeadlineExpiredError,
     ClaimDeadlineNotExpiredError,
+    ClaimNotFoundError,
     ClaimTimeoutConflictError,
     CompletionConflictError,
     RecoveryPreconditionFailedError,
@@ -2015,3 +2016,108 @@ async def test_redis_race_recovery_resolution_vs_pull_claim(
     finally:
         await gw1.aclose()
         await gw2.aclose()
+
+
+async def test_redis_expiry_hooks_tolerate_claim_removed_by_concurrent_completion(
+    clean_gateway: RedisGateway,
+    redis_url: str,
+) -> None:
+    """Issue #280 Increment 7 (H6): the polling expiry hooks read an expired
+    acknowledged claim, then a real authoritative completion removes it before
+    transition_expired_claim runs. The adapter still raises ClaimNotFoundError
+    internally; the hooks must not let it escape as an untyped polling 500 and
+    must not mutate the completed task.
+    """
+    inner = clean_gateway._gateway
+    original_get_active_claim = inner.get_active_claim
+    now = datetime.now(UTC)
+    expired_iso = normalize_canonical_utc_timestamp(now - timedelta(seconds=10))
+
+    async def _working_with_expired_claim(task_id: str) -> ActiveClaim:
+        await _setup_root_research_task(clean_gateway, task_id)
+        claim = ActiveClaim(
+            task_id=task_id,
+            assignment_id=f"asg-{uuid4().hex[:8]}",
+            runtime_principal_id="principal-research-1",
+            bound_agent_id="research-agent-1",
+            assigned_capability="research",
+            execution_kind="initial",
+            proof_digest="digest-h6",
+            fencing_epoch=1,
+            delivery_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=20)),
+            prior_claimable_status="pending",
+            claim_id=f"claim-{uuid4().hex[:8]}",
+            turn_id="turn-1",
+            root_task_id=task_id,
+            request_id=f"req-{uuid4().hex[:8]}",
+            claimed_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=30)),
+            state="acknowledged",
+            acknowledged_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=25)),
+            execution_expires_at=expired_iso,
+        )
+        await clean_gateway.save_active_claim(claim)
+        await clean_gateway.update_status(task_id, "working")
+        await clean_gateway._client.set(f"task.fence:{task_id}", 1)
+        return claim
+
+    def _complete_concurrently_before_transition(claim: ActiveClaim) -> None:
+        raced = False
+
+        async def racing_get_active_claim(task_id: str) -> ActiveClaim | None:
+            nonlocal raced
+            if not raced and task_id == claim.task_id:
+                raced = True
+                await clean_gateway.complete_turn(
+                    task_id=claim.task_id,
+                    command=CompletionCommand(
+                        completion_command_id=f"cmd-{uuid4().hex[:8]}",
+                        assignment_id=claim.assignment_id,
+                        execution_kind="initial",
+                        completed_result=TaskResult(task_id=claim.task_id, output="h6 done"),
+                    ),
+                    proof_digest=claim.proof_digest,
+                    fencing_epoch=1,
+                    parent_task_id=None,
+                    root_task_id=claim.task_id,
+                    completed_at=normalize_canonical_utc_timestamp(now),
+                    runtime_principal_id=claim.runtime_principal_id,
+                    bound_agent_id=claim.bound_agent_id,
+                )
+            return await original_get_active_claim(task_id)
+
+        inner.get_active_claim = racing_get_active_claim
+
+    async def _assert_completed_without_expiry(task_id: str) -> None:
+        inner.get_active_claim = original_get_active_claim
+        assert await clean_gateway._client.get(f"task.claim:{task_id}") is None
+        assert await clean_gateway._client.exists(f"task.claim_expiry:{task_id}") == 0
+        assert int(await clean_gateway._client.get(f"task.fence:{task_id}")) == 1
+        assert await clean_gateway.get_status(task_id) == "completed"
+        outcome = await clean_gateway.get_terminal_outcome(task_id)
+        assert outcome is not None and outcome.terminal_status == "completed"
+        # Internal semantics are preserved: the transition itself still reports
+        # ClaimNotFoundError rather than WaveAlreadyResolvedError.
+        with pytest.raises(ClaimNotFoundError):
+            await clean_gateway.transition_expired_claim(task_id, expired_iso)
+
+    try:
+        # 1. Public polling path: GET /api/tasks/{task_id}/result (get_result hook).
+        poll_claim = await _working_with_expired_claim(f"task-h6-poll-{uuid4().hex[:8]}")
+        _complete_concurrently_before_transition(poll_claim)
+        app = create_app(settings=Settings(redis_url=redis_url), gateway=clean_gateway)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get(f"/api/tasks/{poll_claim.task_id}/result")
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] in {"working", "completed"}
+        assert "ClaimNotFoundError" not in response.text
+        await _assert_completed_without_expiry(poll_claim.task_id)
+
+        # 2. Status read hook (get_status), used by EvaluateExpiry and status readers.
+        status_claim = await _working_with_expired_claim(f"task-h6-status-{uuid4().hex[:8]}")
+        _complete_concurrently_before_transition(status_claim)
+        assert await clean_gateway.get_status(status_claim.task_id) in {"working", "completed"}
+        await _assert_completed_without_expiry(status_claim.task_id)
+    finally:
+        inner.get_active_claim = original_get_active_claim

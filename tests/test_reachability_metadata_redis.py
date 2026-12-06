@@ -282,3 +282,65 @@ async def test_delivery_expiry_fails_closed_on_wrong_types_mismatch_and_corrupti
             await gateway.read_due_delivery_expiries("general", now)
     finally:
         await gateway.aclose()
+
+
+
+@pytest.mark.anyio
+async def test_delivery_expiry_equal_deadlines_use_canonical_full_member_order(
+    clean_reachability_redis: tuple[str, Any],
+) -> None:
+    """Issue #280 Increment 7: equal delivery deadlines are ordered deterministically.
+
+    - The index orders equal deadlines by the canonical full member (encoded task
+      ID, encoded assignment ID, fencing epoch), independent of insertion order.
+    - The inert reader's bounded window selects the first ``limit`` members in that
+      canonical full-member order.
+    - The inert reader then returns its window ordered by (deadline, decoded task
+      ID), keeping canonical member order within one task. No production reader
+      uses this index in v0.6.0; activation-time ordering belongs to Issue #281.
+
+    This pins determinism only; it makes no fairness claim.
+    """
+    redis_url, admin = clean_reachability_redis
+    gateway = make_test_gateway(redis_url)
+    try:
+        now = "2026-12-03T20:00:00Z"
+        deadline = "2026-12-03T19:59:58Z"
+        deliveries = [
+            _delivery("task-zeta", "assignment-a", deadline, epoch=1),
+            _delivery("task-alpha", "assignment-z", deadline, epoch=3),
+            _delivery("task-alpha", "assignment-b", deadline, epoch=2),
+            _delivery("task-mu", "assignment-m", deadline, epoch=9),
+            _delivery("task-beta", "assignment-a", deadline, epoch=10),
+        ]
+        by_member = {
+            delivery_expiry_member(d.task_id, d.assignment_id, d.fencing_epoch): d
+            for d in deliveries
+        }
+        canonical_members = sorted(by_member)
+        canonical = [by_member[m] for m in canonical_members]
+        # Insertion order deliberately differs from canonical member order.
+        assert deliveries != canonical
+
+        def reader_order(window: list) -> tuple:
+            # Stable sort: canonical member order is retained within one task.
+            return tuple(sorted(window, key=lambda d: d.task_id))
+
+        index_key = delivery_expiry_index_key("general")
+        for insertion_order in (deliveries, list(reversed(deliveries))):
+            await admin.flushdb()
+            for delivery in insertion_order:
+                assert await gateway.establish_delivery_expiry(delivery) is True
+
+            scored = await admin.zrange(index_key, 0, -1, withscores=True)
+            assert len({score for _, score in scored}) == 1
+            assert [member for member, _ in scored] == canonical_members
+
+            full = await gateway.read_due_delivery_expiries("general", now)
+            assert full == reader_order(canonical)
+            assert await gateway.read_due_delivery_expiries("general", now) == full
+            for limit in (1, 2, 3):
+                window = await gateway.read_due_delivery_expiries("general", now, limit=limit)
+                assert window == reader_order(canonical[:limit])
+    finally:
+        await gateway.aclose()

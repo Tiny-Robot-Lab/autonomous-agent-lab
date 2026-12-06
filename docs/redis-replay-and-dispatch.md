@@ -168,6 +168,59 @@ binding. Runtime-advertised destinations are untrusted exact strings. Custom
 deployments must inject an explicit finite contract; there is no production
 validation-disable mode.
 
+## Reachability key families (v0.6.0)
+
+Issue #280 adds six key families that ADR-0015 calls reachability metadata. They
+are maintained atomically inside the same Lua transitions that change lifecycle
+state, but **no production reader uses them in v0.6.0**. Activation, readers,
+pagination, fairness, pruning, and the controlled clean-state cutover belong to
+Issue #281. Evidence: `orchestrator/infrastructure/redis_keys.py`, the Lua
+scripts in `redis_adapter.py`, `infrastructure/redis/users.acl.template`, and
+`infrastructure/redis/replay_projection.json`.
+
+| Key family | Redis type | Classification | Written by (Lua) | Retention | Index role |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `task.claimable_v1:{capability}` | Sorted set; member = task ID, score = claimable sequence | Derived | `ZADD` when work becomes claimable (root dispatch, delegation and wave acceptance, child completion or timeout making a parent `resumable`, delivery-lease expiry, `restore_claimable`, wave resolution); `ZREM` on claim, dispatch failure, execution expiry, cancellation, and terminal transitions | Member exists only while the task is claimable | Claimable membership (discoverability, not authority) |
+| `task.claimable_sequence_v1:{capability}` | String (integer) | Derived | `SET` to the next value whenever a membership entry is added | Monotonic; never decremented or deleted | Orders claimable membership |
+| `task.pending_dispatch_v1:{capability}` | Sorted set; member = task ID, score = `0` | Derived active index | `ZADD` in root registration (`pending_dispatch`); `ZREM` on successful dispatch or `dispatch_failed` | Member exists only while the root is `pending_dispatch` | Accepted-but-undispatched roots |
+| `task.pending_dispatch_record_v1:{encoded_task_id}` | String (JSON `PendingDispatchIntent` v1) | Retained immutable evidence | `SET` once in root registration | Kept after dispatch; never deleted by the runtime | Evidence only; does not establish active reachability |
+| `task.delivery_expiry_v1:{capability}` | Sorted set; member = delivery identity (`base64url(task).base64url(assignment).epoch`), score = delivery deadline in epoch microseconds | Derived active index | `ZADD` on claim; `ZREM` on acknowledgement, delivery-lease expiry, superseding claim, and wave-child completion, timeout, or cancellation cleanup | Member exists only while that exact claim is unacknowledged | Unacknowledged deliveries ordered by deadline |
+| `task.delivery_expiry_record_v1:{delivery_identity}` | String (JSON `ClaimedUnacknowledgedDelivery` v1) | Retained immutable evidence | `SET` once on claim | Kept after the index member is removed | Evidence bound to one task, assignment, and fencing epoch |
+
+`{capability}` is one of the finite capabilities `general`, `research`, or
+`analysis`. `{encoded_task_id}` is the unpadded base64url encoding of the task
+ID, so arbitrary valid task IDs cannot collide with key syntax.
+
+**ACL ownership.** Only the `orchestrator` identity may read or write these
+families. Its sorted-set commands are restricted to the exact per-capability
+keys. Runtime identities (`worker-1`, `research-agent-*`, `analysis-agent-1`)
+and `healthcheck` have no access. The disabled `default` user holds only the
+write-only (`%W~`) replay selectors derived by the audit: `SET` on the
+sequence and both record families, and `ZADD`/`ZREM` on the three index
+families. It has no `DEL` on any of them.
+
+**Replay and audit role.** The replay audit derives these nine
+command/family pairs from production Lua and requires them to match the
+default-user selectors exactly; `replay_projection.json` records them. After
+an AOF restart the indexes and records are reconstructed exactly as written.
+Because no production reader consumes them in v0.6.0, they provide inspection
+and audit evidence only.
+
+**Equal deadlines.** Equal delivery deadlines are ordered in the index by the
+canonical full member. The inert adapter reader (`read_due_delivery_expiries`,
+which has no production caller) selects its bounded window in that order and
+returns it ordered by deadline, then task ID. This is
+deterministic but is not a fairness policy; activation-time ordering belongs to
+Issue #281.
+
+**Deployment after ACL changes.** The ACL file is rendered at Redis startup.
+v0.6.0 adds selectors for these families, so a deployment upgraded from v0.5.0
+must recreate (or at minimum restart) Redis so the entrypoint re-renders the
+ACL before the new Orchestrator runs: `docker compose up -d --force-recreate
+redis`, then recreate the application services. An Orchestrator running against
+the old ACL is expected to fail closed with `NOPERM` on its first reachability
+write rather than skip the metadata.
+
 ## Restart and replay diagnosis
 
 For pinned Redis 7.4.12:

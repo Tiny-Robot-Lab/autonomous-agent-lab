@@ -2118,7 +2118,9 @@ class EvaluateExpiry:
                         status="recovery_required",
                         expiry_record=expiry_record,
                     )
-                except (ClaimTimeoutConflictError, WaveAlreadyResolvedError):
+                except (ClaimTimeoutConflictError, WaveAlreadyResolvedError, ClaimNotFoundError):
+                    # ClaimNotFoundError: a concurrent authoritative transition removed
+                    # the active claim between the read above and this transition.
                     cur_status = await self._task_store.get_status(clean_task_id, now=now_iso) or status
                     if cur_status == "recovery_required":
                         expiry_record = await self._task_store.get_claim_expiry(clean_task_id)

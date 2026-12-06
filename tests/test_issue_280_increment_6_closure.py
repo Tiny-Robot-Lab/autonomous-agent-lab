@@ -2062,14 +2062,6 @@ def test_live_aof_bgrewriteaof_restart_increment_6_closure() -> None:
 
         cluster.restart_redis()
         assert cluster.run_healthcheck().returncode == 0
-        port_out = _run_docker(
-            ["docker", "port", cluster.redis_container, "6379/tcp"],
-            timeout=30,
-        ).stdout.strip()
-        restarted_port = int(port_out.splitlines()[0].rsplit(":", 1)[-1])
-        unregister_cluster(cluster)
-        cluster.host_port = restarted_port
-        register_cluster(cluster)
 
         async def _verify_post_restart_and_replay() -> None:
             gw = make_test_gateway(cluster.redis_url)
