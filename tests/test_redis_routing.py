@@ -1,6 +1,6 @@
 import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 from unittest.mock import call as mock_call
 
 import pytest
@@ -21,58 +21,43 @@ from worker.infrastructure.redis_bus import RedisBus
 @pytest.mark.anyio
 async def test_redis_gateway_routes_general_capability() -> None:
     gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
-    mock_pipe = MagicMock()
-    mock_pipe.set = MagicMock()
-    mock_pipe.rpush = MagicMock()
-    mock_pipe.execute = AsyncMock()
-    mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-    mock_pipe.__aexit__ = AsyncMock(return_value=None)
-    gateway._client.pipeline = MagicMock(return_value=mock_pipe)
+    gateway._client.eval = AsyncMock(return_value=[b"DISPATCHED", b"1"])
     task = TaskRequested.create("general task prompt")
 
     await gateway.enqueue(task, capability=AgentCapability.GENERAL)
 
-    mock_pipe.rpush.assert_called_once_with("agent.tasks.general", task.to_json())
-    mock_pipe.set.assert_called_once()
-    mock_pipe.execute.assert_awaited_once()
+    call_args = gateway._client.eval.await_args.args
+    assert call_args[1] == 13
+    assert call_args[14] == "agent.tasks.general"
+    assert call_args[-1] == task.to_json()
 
 
 @pytest.mark.anyio
 async def test_redis_gateway_routes_research_capability() -> None:
     gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
-    mock_pipe = MagicMock()
-    mock_pipe.set = MagicMock()
-    mock_pipe.rpush = MagicMock()
-    mock_pipe.execute = AsyncMock()
-    mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-    mock_pipe.__aexit__ = AsyncMock(return_value=None)
-    gateway._client.pipeline = MagicMock(return_value=mock_pipe)
+    gateway._client.eval = AsyncMock(return_value=[b"DISPATCHED", b"1"])
     task = TaskRequested.create("research task prompt")
 
     await gateway.enqueue(task, capability=AgentCapability.RESEARCH)
 
-    mock_pipe.rpush.assert_called_once_with("agent.tasks.research", task.to_json())
-    mock_pipe.set.assert_called_once()
-    mock_pipe.execute.assert_awaited_once()
+    call_args = gateway._client.eval.await_args.args
+    assert call_args[1] == 13
+    assert call_args[14] == "agent.tasks.research"
+    assert call_args[-1] == task.to_json()
 
 
 @pytest.mark.anyio
 async def test_redis_gateway_defaults_to_general() -> None:
     gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
-    mock_pipe = MagicMock()
-    mock_pipe.set = MagicMock()
-    mock_pipe.rpush = MagicMock()
-    mock_pipe.execute = AsyncMock()
-    mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-    mock_pipe.__aexit__ = AsyncMock(return_value=None)
-    gateway._client.pipeline = MagicMock(return_value=mock_pipe)
+    gateway._client.eval = AsyncMock(return_value=[b"DISPATCHED", b"1"])
     task = TaskRequested.create("default task prompt")
 
     await gateway.enqueue(task)
 
-    mock_pipe.rpush.assert_called_once_with("agent.tasks.general", task.to_json())
-    mock_pipe.set.assert_called_once()
-    mock_pipe.execute.assert_awaited_once()
+    call_args = gateway._client.eval.await_args.args
+    assert call_args[1] == 13
+    assert call_args[14] == "agent.tasks.general"
+    assert call_args[-1] == task.to_json()
 
 
 @pytest.mark.anyio

@@ -75,23 +75,18 @@ Layer 1: Static / Hygiene (PR CI: Ruff lint, git diff --check)
 - **What it cannot prove**: That the multi-container application stack starts up cleanly, reaches a healthy state, or maintains inter-service communication.
 
 ### Layer 5: Real Redis Integration
-- **Mechanism**: Ephemeral `redis:7-alpine` service container in PR CI running exactly four focused integration tests in [`tests/test_redis_integration.py`](../tests/test_redis_integration.py) via:
+- **Mechanism**: A disposable, ACL-enforced Redis 7.4.12 container started by [`scripts/redis_acl_live_harness.py`](../scripts/redis_acl_live_harness.py) from the session fixture in [`tests/conftest.py`](../tests/conftest.py). It renders the real `users.acl.template` through the real entrypoint and runs production gateway and Lua code against it:
   ```bash
-  # Local
-  REDIS_URL=redis://localhost:6379/15 .venv/bin/python -m pytest -q -m redis
-  # CI
-  pytest -q -m redis
+  # Local and CI
+  .venv/bin/python -m pytest -q -m redis
   ```
-- **Execution**: Runs in PR CI in a dedicated workflow step isolated from standard unit tests.
+- **Execution**: Runs in PR CI in a dedicated step, alongside the `live_redis_rotation` and `live_redis_acl` steps (see section 6).
 - **Safety & Isolation**:
-  - Requires explicit `REDIS_URL`. If `REDIS_URL` is unset, tests safely skip.
-  - Requires database 15 (`/15`). Rejects DB 0 or missing database indices before connection.
-  - Flushes DB 15 before and after each test.
-  - Generates unique queue and task identifiers.
-  - Wraps potentially blocking queue consumption in short `asyncio.wait_for` timeouts.
-  - If `REDIS_URL` is explicitly provided but unreachable, fails immediately rather than silently skipping.
-- **What it proves**: Real TCP socket connectivity, connection pool lifecycle (`aclose`), RESP wire protocol serialization/deserialization, FIFO queue transport (`rpush`/`blpop`), string result persistence, and stream operations (`xadd`/`xrevrange`) against the actual Redis 7 engine.
-- **What it cannot prove**: End-to-end multi-agent orchestration, browser console functionality, or external AI provider availability.
+  - Requires Docker. If Docker is not installed or the daemon is unavailable, the tests skip with that stated reason.
+  - The container publishes only a loopback-bound ephemeral host port and is removed after the session; a real `.secrets/redis` directory is never used.
+  - Test clients authenticate as production identities or as a fixture-admin identity that exists only inside the disposable container.
+- **What it proves**: Production Lua transitions, ACL-constrained command access, RESP serialization, queue and stream behavior, and reachability metadata writes against the actual Redis engine.
+- **What it cannot prove**: End-to-end multi-agent orchestration across real containers (see `live_compose`), browser console functionality, or external AI provider availability.
 
 ### Layer 6: External-Provider Contract Validation
 - **Mechanism**: Targeted, opt-in contract checks against live remote vendor endpoints (Cloudflare Workers AI, Google Gemini, Tavily Search API).
@@ -204,7 +199,76 @@ An agent platform must never present generated model speculation as observed run
 
 ---
 
-## 6. Summary of Validation Responsibilities
+## 6. v0.6.0 Collaboration Validation
+
+v0.6.0 adds governed multi-agent collaboration and reachability metadata. Release validation for v0.6.0 uses the gates below. Run Docker-backed suites one at a time; they create and remove their own disposable containers.
+
+### Markers
+
+All four markers below are deselected by default through `addopts` in `pyproject.toml`, so a plain `pytest` run never needs Docker.
+
+| Marker | What it exercises | Command |
+| :--- | :--- | :--- |
+| `redis` | Production Lua and gateway code against a disposable, ACL-enforced Redis 7.4.12 container started by `scripts/redis_acl_live_harness.py`. Requires Docker; skips with a stated reason when Docker is unavailable. | `.venv/bin/python -m pytest -q -m redis` |
+| `live_redis_acl` | The live ACL allow/deny matrix for every production identity. | `.venv/bin/python -m pytest -q -m live_redis_acl` |
+| `live_redis_rotation` | Credential rotation and AOF persistence across Redis recreation. | `.venv/bin/python -m pytest -q -m live_redis_rotation` |
+| `live_compose` | Real production images under Docker Compose with a fault-injecting proxy (Issue #276 reliability gaps). | `.venv/bin/python -m pytest -q -m live_compose tests/test_issue_276_live_compose_reliability_gaps.py` |
+
+The `live_compose` suite is evidence-gathering. It reproduces the known liveness boundary that Issue #281 owns: lost hints, lost claim responses, `restore_claimable` without a hint, and restart discovery gaps. Classify each result as a reproduced Issue #281 boundary, an expected limitation, an environment restriction, a new regression, or a production defect. Do not change production code to make it pass.
+
+### Replay audit and static layout
+
+```bash
+.venv/bin/python scripts/audit_redis_replay.py
+.venv/bin/python -m pytest -q tests/test_redis_connection_and_lua_keys.py tests/test_redis_acl_compose.py
+```
+
+The replay audit re-derives every production write from the gateway and Lua and requires exact agreement with the disabled-default-user replay ACL, including the six v0.6.0 reachability key families.
+
+### Deterministic collaboration E2E
+
+```bash
+.venv/bin/python -m pytest -q \
+  tests/test_e2e_orchestration.py \
+  tests/test_e2e_delegation_orchestration.py \
+  tests/test_e2e_delegation_wave_demo.py \
+  tests/test_e2e_adverse_lifecycle_demo.py
+```
+
+These run in the default suite. They use deterministic in-memory stores and production use cases, not live Redis or real models.
+
+### Default suite
+
+```bash
+.venv/bin/python -m pytest -q
+```
+
+No unexplained skips are allowed. The one accepted skip is the opt-in Run 002 real-model test (`run_002_real_model`), which skips unless external Run 002 artifacts and a worker environment are supplied (see ADR-0010). Any other skip must be explained in the validation record.
+
+### Compose configuration
+
+`docker compose config --quiet` on a workstation without the public tunnel prints a warning that `CLOUDFLARE_TUNNEL_TOKEN` is not set. That warning is expected and is not a failure. Never invent a tunnel token to silence it.
+
+### Deployment steps specific to v0.6.0
+
+1. v0.6.0 adds Redis ACL selectors for the reachability key families. Recreate Redis so the entrypoint re-renders the ACL (`docker compose up -d --force-recreate redis`) before restarting the application services. An Orchestrator running against a v0.5.0 ACL is expected to fail closed with `NOPERM`.
+2. Use the intended public demonstration configuration: `TASK_DELIVERY_MODE=authenticated_claim` with credentials from `scripts/generate_runtime_credentials.py`, and `RESEARCH_DELEGATION_MODE=delegate_analysis_wave`.
+
+### Production collaboration smoke test
+
+After deployment, verify on the public console:
+
+1. The header and footer show `v0.6.0`.
+2. A general task routes to the General Worker and completes without delegation.
+3. A research task delegates: the Collaboration Lifecycle card appears, shows a wave of three Analysis children, and the parent moves to `Waiting for Children`.
+4. The children complete (possibly one after another on the single Analysis runtime), the wave resolves, the parent shows `Research Resumed (Executing)`, and then `Completed` with a result that includes the child contributions.
+5. No credential, assignment proof, or raw provider error appears in the console or activity stream.
+
+Record anything not exercised, for example timeout or cancellation paths, as unvalidated in the release record rather than implying it was observed.
+
+---
+
+## 7. Summary of Validation Responsibilities
 
 | Validation Layer | Target Boundary | Primary Tools | Execution Cadence | Catches |
 | :--- | :--- | :--- | :--- | :--- |
@@ -212,6 +276,6 @@ An agent platform must never present generated model speculation as observed run
 | **2. Unit / Policy** | Application logic | Local `.venv/bin/python -m pytest -q`; CI `pytest -q` | Pre-commit & PR CI | Broken contracts, invalid state transitions, routing logic errors |
 | **3. Container Boundary** | Image filesystem | `docker build`, import checks | PR CI | Missing packages (`agent_policy`), bad `PYTHONPATH` |
 | **4. Compose Config** | Configuration artifact | `docker compose config` | PR CI | YAML syntax, invalid service attributes, bad variable expansions |
-| **5. Redis Integration** | External engine wire protocol | Local `.venv/bin/python -m pytest -m redis`; CI `pytest -m redis` (DB 15) | PR CI | Serialization wire errors, stream syntax, queue protocol bugs |
+| **5. Redis Integration** | External engine wire protocol and ACL | Local `.venv/bin/python -m pytest -m redis`; CI `pytest -m redis` (disposable ACL-enforced Redis 7.4.12) | PR CI | Serialization wire errors, Lua transition bugs, ACL denials, queue protocol bugs |
 | **6. Provider Contract** | Vendor API semantics | Opt-in live test scripts | Pre-release / manual | Vendor metadata quirks, alias 404s, schema discrepancies |
 | **7. Real Deployment** | Full physical stack | `compose.yaml` on `home-core` | Release validation | Latency thresholds, tunnel routing, browser UI rendering |

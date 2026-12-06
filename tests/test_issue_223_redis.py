@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
@@ -24,6 +25,7 @@ from agent_contracts import (
     ActiveClaim,
     CompletionCommand,
     RecoveryDecisionCommand,
+    RequiredCapabilityRecord,
     StageArtifact,
     TaskContinuation,
     TaskInput,
@@ -38,6 +40,7 @@ from orchestrator.application.ports import (
     CapabilityMismatchError,
     ChildClaimDeadlineExpiredError,
     ClaimDeadlineNotExpiredError,
+    ClaimNotFoundError,
     ClaimTimeoutConflictError,
     CompletionConflictError,
     RecoveryPreconditionFailedError,
@@ -54,12 +57,16 @@ from orchestrator.domain.principal import (
 )
 from orchestrator.domain.task import CorruptAuthoritativeRecordError
 from orchestrator.infrastructure.redis_adapter import RedisGateway
+from orchestrator.infrastructure.redis_keys import (
+    claimable_work_index_key,
+    claimable_work_sequence_key,
+)
 from orchestrator.presentation.api import create_app
 from research_agent.application.processor import ResearchProcessor
 from research_agent.domain.models import ResearchResult, SynthesisResult
 from research_agent.infrastructure.redis_bus import RedisBus
 
-from scripts.redis_test_support import make_test_bus, make_test_gateway
+from scripts.redis_test_support import RedisTestGateway, make_test_bus, make_test_gateway
 
 pytestmark = [pytest.mark.anyio, pytest.mark.redis]
 
@@ -161,6 +168,79 @@ async def _register_child_with_deadline(
     )
     await gateway.save_continuation(cont)
     await gateway._client.set(f"task.continuation_latest:{parent_id}", 1)
+
+
+async def _snapshot_redis(gateway: RedisGateway) -> dict[str, bytes]:
+    client = gateway._client
+    keys = sorted([key async for key in client.scan_iter()])
+    return {
+        key: await client.execute_command("DUMP", key, NEVER_DECODE=True)
+        for key in keys
+    }
+
+
+async def _assert_missing_parent_capability_is_corruption(
+    gateway: RedisTestGateway, parent_id: str, child_id: str, now: str
+) -> None:
+    await gateway._client.delete(f"task.required_capability:{parent_id}")
+    before = await _snapshot_redis(gateway)
+    original_eval = gateway.production_client.eval
+    results = []
+
+    async def record_eval(*args):
+        result = await original_eval(*args)
+        results.append(result)
+        return result
+
+    with patch.object(gateway.production_client, "eval", new=AsyncMock(side_effect=record_eval)) as mocked_eval:
+        with pytest.raises(CorruptAuthoritativeRecordError, match="MISSING_PARENT_CAPABILITY"):
+            await gateway.materialize_claim_timeout(child_id, now)
+        mocked_eval.assert_awaited_once()
+    assert results == [["MISSING_PARENT_CAPABILITY"]]
+    assert await _snapshot_redis(gateway) == before
+
+
+async def test_redis_single_timeout_missing_parent_capability_is_zero_mutation(
+    clean_gateway: RedisTestGateway,
+) -> None:
+    parent_id, child_id = "parent-missing-capability", "child-missing-capability"
+    await _setup_root_research_task(clean_gateway, parent_id)
+    now = datetime.now(UTC)
+    await _register_child_with_deadline(
+        clean_gateway, child_id, parent_id, normalize_canonical_utc_timestamp(now - timedelta(seconds=30))
+    )
+    await _assert_missing_parent_capability_is_corruption(
+        clean_gateway, parent_id, child_id, normalize_canonical_utc_timestamp(now)
+    )
+
+
+async def test_redis_wave_timeout_missing_parent_capability_is_zero_mutation(
+    clean_gateway: RedisTestGateway,
+) -> None:
+    from tests.test_issue_34_increment_4_timeout_cancellation_recovery import _accept_wave
+
+    async def set_authority(parent_id: str, record) -> None:
+        await clean_gateway._client.set(f"task.authority:{parent_id}", record.to_json())
+
+    now = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
+    ctx = await _accept_wave(
+        clean_gateway,
+        parent_id="parent-wave-missing-capability",
+        max_children=2,
+        barrier_policy="PARTIAL",
+        required_success_fraction={"numerator": 1, "denominator": 2},
+        now_dt=now,
+        child_claim_deadline_seconds=30,
+        set_authority_fn=set_authority,
+    )
+    first, decisive = ctx["children"]
+    after_deadline = normalize_canonical_utc_timestamp(
+        datetime.fromisoformat(ctx["response"].child_claim_deadline) + timedelta(seconds=1)
+    )
+    await clean_gateway.materialize_claim_timeout(first, after_deadline)
+    await _assert_missing_parent_capability_is_corruption(
+        clean_gateway, ctx["parent_id"], decisive, after_deadline
+    )
 
 
 async def test_redis_child_claim_timeout_before_deadline_rejects(clean_gateway: RedisGateway) -> None:
@@ -310,6 +390,279 @@ async def test_redis_acknowledged_claim_execution_expiry_and_fence_invariant(
     assert replayed2
     assert expiry_rec2 == expiry_rec
     assert await clean_gateway.get_fencing_epoch(task_id) == 1
+
+
+@pytest.mark.parametrize(
+    ("capability", "prior_status", "execution_kind"),
+    [
+        ("general", "pending", "initial"),
+        ("analysis", "pending", "initial"),
+        ("research", "resumable", "resumed_continuation"),
+    ],
+)
+async def test_expiry_and_recovery_restore_only_authoritative_partition(
+    clean_gateway: RedisGateway, capability: str, prior_status: str, execution_kind: str
+) -> None:
+    gateway = clean_gateway
+    task_id = f"recovery-index-{uuid4().hex}"
+    now = datetime.now(UTC)
+    task = TaskRequested(
+        task_id=task_id, root_task_id=task_id, parent_task_id=None, prompt="Recovery index",
+        created_at=normalize_canonical_utc_timestamp(now), version=2,
+    )
+    await gateway.register_root_task(task, required_capability=capability)
+    claim = ActiveClaim(
+        task_id=task_id, root_task_id=task_id, assignment_id="assignment",
+        claim_id="claim", turn_id="turn", request_id="request",
+        runtime_principal_id="principal", bound_agent_id="agent",
+        assigned_capability=capability, execution_kind=execution_kind,
+        proof_digest="digest", fencing_epoch=1, prior_claimable_status=prior_status,
+        continuation_version=1 if execution_kind == "resumed_continuation" else None,
+        claimed_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=30)),
+        delivery_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=20)),
+        state="acknowledged", acknowledged_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=25)),
+        execution_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=10)),
+    )
+    await gateway.save_active_claim(claim)
+    await gateway.update_status(task_id, "working")
+    await gateway._client.set(f"task.fence:{task_id}", 1)
+    capabilities = ("general", "research", "analysis")
+    for cap in capabilities:
+        await gateway._client.zadd(claimable_work_index_key(cap), {task_id: 1})
+    sequences = {cap: await gateway._client.get(claimable_work_sequence_key(cap)) for cap in capabilities}
+    now_iso = normalize_canonical_utc_timestamp(now)
+    expiry, replayed = await gateway.transition_expired_claim(task_id, now_iso)
+    assert not replayed
+    assert await gateway.get_status(task_id) == "recovery_required"
+    for cap in capabilities:
+        assert await gateway._client.zscore(claimable_work_index_key(cap), task_id) is None
+        assert await gateway._client.get(claimable_work_sequence_key(cap)) == sequences[cap]
+    expiry_evidence = await gateway._client.get(f"task.claim_expiry:{task_id}")
+    assert (await gateway.transition_expired_claim(task_id, now_iso))[1]
+    command = RecoveryDecisionCommand(
+        recovery_decision_id="decision", task_id=task_id, expired_claim_id=expiry.claim_id,
+        expired_assignment_id=expiry.assignment_id, expired_fencing_epoch=expiry.expired_fencing_epoch,
+        disposition="restore_claimable",
+    )
+    assert not (await gateway.resolve_expired_claim(command, "operator", now_iso))[1]
+    assert await gateway.get_status(task_id) == prior_status
+    for cap in capabilities:
+        score = await gateway._client.zscore(claimable_work_index_key(cap), task_id)
+        if cap == capability:
+            assert score == int(sequences[cap] or 0) + 1
+            assert int(await gateway._client.get(claimable_work_sequence_key(cap))) == score
+        else:
+            assert score is None
+            assert await gateway._client.get(claimable_work_sequence_key(cap)) == sequences[cap]
+    await gateway._client.zrem(claimable_work_index_key(capability), task_id)
+    await gateway.update_status(task_id, "working")
+    assert (await gateway.resolve_expired_claim(command, "operator", now_iso))[1]
+    assert await gateway._client.zscore(claimable_work_index_key(capability), task_id) is None
+    assert await gateway._client.get(f"task.claim_expiry:{task_id}") == expiry_evidence
+
+
+@pytest.mark.parametrize("bad_capability", ["general", "analysis"])
+async def test_recovery_resolution_rejects_resumable_with_non_research_capability_without_mutation(
+    clean_gateway: RedisGateway,
+    bad_capability: str,
+) -> None:
+    gateway = clean_gateway
+    task_id = f"recovery-resumable-guard-{bad_capability}"
+    now = datetime.now(UTC)
+    now_iso = normalize_canonical_utc_timestamp(now)
+    task = TaskRequested(
+        task_id=task_id,
+        root_task_id=task_id,
+        parent_task_id=None,
+        prompt="Resumable recovery capability guard",
+        created_at=now_iso,
+        version=2,
+    )
+    await gateway.register_root_task(task, required_capability="research")
+    claim = ActiveClaim(
+        task_id=task_id,
+        root_task_id=task_id,
+        assignment_id="asg-1",
+        claim_id="claim-1",
+        turn_id="turn-1",
+        request_id="req-1",
+        runtime_principal_id="principal-research-1",
+        bound_agent_id="research-agent-1",
+        assigned_capability="research",
+        execution_kind="resumed_continuation",
+        proof_digest="digest",
+        fencing_epoch=1,
+        prior_claimable_status="resumable",
+        continuation_version=1,
+        claimed_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=30)),
+        delivery_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=20)),
+        state="acknowledged",
+        acknowledged_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=25)),
+        execution_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=10)),
+    )
+    await gateway.save_active_claim(claim)
+    await gateway.update_status(task_id, "working")
+    await gateway._client.set(f"task.fence:{task_id}", 1)
+    expiry, _ = await gateway.transition_expired_claim(task_id, now_iso)
+    assert await gateway.get_status(task_id) == "recovery_required"
+
+    await gateway._client.set(
+        f"task.required_capability:{task_id}",
+        RequiredCapabilityRecord(
+            task_id=task_id,
+            required_capability=bad_capability,
+            created_at=now_iso,
+            version=1,
+        ).to_json(),
+    )
+    command = RecoveryDecisionCommand(
+        recovery_decision_id="decision-1",
+        task_id=task_id,
+        expired_claim_id=expiry.claim_id,
+        expired_assignment_id=expiry.assignment_id,
+        expired_fencing_epoch=expiry.expired_fencing_epoch,
+        disposition="restore_claimable",
+    )
+    before = await _snapshot_redis(gateway)
+    with pytest.raises(CorruptAuthoritativeRecordError):
+        await gateway.resolve_expired_claim(command, "operator", now_iso)
+    assert await _snapshot_redis(gateway) == before
+
+
+async def test_recovery_decision_replay_returns_idempotent_after_downstream_progress_and_tamper(
+    clean_gateway: RedisGateway,
+) -> None:
+    gateway = clean_gateway
+    task_id = f"recovery-replay-order-{uuid4().hex[:8]}"
+    now = datetime.now(UTC)
+    now_iso = normalize_canonical_utc_timestamp(now)
+    task = TaskRequested(
+        task_id=task_id,
+        root_task_id=task_id,
+        parent_task_id=None,
+        prompt="Recovery replay ordering",
+        created_at=now_iso,
+        version=2,
+    )
+    await gateway.register_root_task(task, required_capability="research")
+    await gateway.save_task_input(
+        TaskInput(task_id=task_id, prompt="Recovery replay ordering", created_at=now_iso)
+    )
+    cont = TaskContinuation(
+        parent_task_id=task_id,
+        child_task_id=f"{task_id}-child",
+        created_at=now_iso,
+        updated_at=now_iso,
+        stage="incorporate_analysis_child",
+        continuation_version=1,
+    )
+    await gateway.save_continuation(cont)
+    await gateway._client.set(f"task.continuation_latest:{task_id}", 1)
+
+    claim = ActiveClaim(
+        task_id=task_id,
+        root_task_id=task_id,
+        assignment_id="asg-1",
+        claim_id="claim-1",
+        turn_id="turn-1",
+        request_id="req-1",
+        runtime_principal_id="principal-research-1",
+        bound_agent_id="research-agent-1",
+        assigned_capability="research",
+        execution_kind="resumed_continuation",
+        proof_digest="digest-1",
+        fencing_epoch=1,
+        prior_claimable_status="resumable",
+        continuation_version=1,
+        claimed_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=30)),
+        delivery_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=20)),
+        state="acknowledged",
+        acknowledged_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=25)),
+        execution_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=10)),
+    )
+    await gateway.save_active_claim(claim)
+    await gateway.update_status(task_id, "working")
+    await gateway._client.set(f"task.fence:{task_id}", 1)
+    expiry, _ = await gateway.transition_expired_claim(task_id, now_iso)
+
+    command = RecoveryDecisionCommand(
+        recovery_decision_id="decision-replay-1",
+        task_id=task_id,
+        expired_claim_id=expiry.claim_id,
+        expired_assignment_id=expiry.assignment_id,
+        expired_fencing_epoch=expiry.expired_fencing_epoch,
+        disposition="restore_claimable",
+    )
+    decision, replayed = await gateway.resolve_expired_claim(command, "operator", now_iso)
+    assert not replayed
+    assert await gateway.get_status(task_id) == "resumable"
+
+    # Downstream claim, acknowledgement, and completion progress
+    next_claim = ActiveClaim(
+        task_id=task_id,
+        root_task_id=task_id,
+        assignment_id="asg-2",
+        claim_id="claim-2",
+        turn_id="turn-2",
+        request_id="req-2",
+        runtime_principal_id="principal-research-1",
+        bound_agent_id="research-agent-1",
+        assigned_capability="research",
+        execution_kind="resumed_continuation",
+        proof_digest="digest-2",
+        fencing_epoch=2,
+        prior_claimable_status="resumable",
+        continuation_version=1,
+        claimed_at=now_iso,
+        delivery_expires_at=normalize_canonical_utc_timestamp(now + timedelta(seconds=30)),
+    )
+    await gateway.atomic_claim_task(
+        task_id,
+        next_claim,
+        now=now_iso,
+        expected_continuation_version=1,
+    )
+    await gateway.acknowledge_claim(
+        task_id,
+        next_claim.assignment_id,
+        "principal-research-1",
+        now_iso,
+        execution_expires_at=normalize_canonical_utc_timestamp(now + timedelta(seconds=60)),
+    )
+    await gateway.complete_turn(
+        task_id=task_id,
+        command=CompletionCommand(
+            completion_command_id="complete-2",
+            assignment_id=next_claim.assignment_id,
+            execution_kind="resumed_continuation",
+            continuation_version=1,
+            completed_result=TaskResult(task_id=task_id, output="final output"),
+        ),
+        proof_digest="digest-2",
+        fencing_epoch=2,
+        parent_task_id=None,
+        root_task_id=task_id,
+        completed_at=now_iso,
+        runtime_principal_id="principal-research-1",
+        bound_agent_id="research-agent-1",
+    )
+    assert await gateway.get_status(task_id) == "completed"
+
+    # Decision replay after completion (even with non-research required_capability) is IDEMPOTENT
+    await gateway._client.set(
+        f"task.required_capability:{task_id}",
+        RequiredCapabilityRecord(
+            task_id=task_id,
+            required_capability="general",
+            created_at=now_iso,
+            version=1,
+        ).to_json(),
+    )
+    before = await _snapshot_redis(gateway)
+    replayed_decision, replayed2 = await gateway.resolve_expired_claim(command, "operator", now_iso)
+    assert replayed2
+    assert replayed_decision == decision
+    assert await _snapshot_redis(gateway) == before
 
 
 async def test_redis_recovery_resolution_and_subsequent_pull_claim_fence_increment(
@@ -1063,6 +1416,14 @@ async def test_redis_timeout_corruption_and_replay_hardening(
     async def _setup_valid():
         await clean_gateway._client.flushdb()
         await clean_gateway._client.set(f"task.status:{parent_id}", '{"status":"waiting_for_children"}')
+        await clean_gateway._client.set(
+            f"task.required_capability:{parent_id}",
+            RequiredCapabilityRecord(
+                task_id=parent_id,
+                required_capability="research",
+                created_at=now_iso,
+            ).to_json(),
+        )
         await clean_gateway._client.sadd(f"task.children:{parent_id}", child_id)
         cont = TaskContinuation(
             parent_task_id=parent_id,
@@ -1389,6 +1750,14 @@ async def test_redis_race_pull_claim_vs_child_timeout(
         past_iso = normalize_canonical_utc_timestamp(now_dt - timedelta(seconds=1))
 
         await gw1._client.set(f"task.status:{parent_id}", '{"status":"waiting_for_children"}')
+        await gw1._client.set(
+            f"task.required_capability:{parent_id}",
+            RequiredCapabilityRecord(
+                task_id=parent_id,
+                required_capability="research",
+                created_at=now_iso,
+            ).to_json(),
+        )
         await gw1._client.sadd(f"task.children:{parent_id}", child_id)
         cont = TaskContinuation(
             parent_task_id=parent_id,
@@ -1405,7 +1774,14 @@ async def test_redis_race_pull_claim_vs_child_timeout(
         )
         await gw1._client.set(f"task.status:{child_id}", f'{{"status":"pending","claim_deadline":"{past_iso}"}}')
         await gw1._client.set(f"task.claim_deadline:{child_id}", past_iso)
-        await gw1._client.set(f"task.required_capability:{child_id}", '{"required_capability":"analysis"}')
+        await gw1._client.set(
+            f"task.required_capability:{child_id}",
+            RequiredCapabilityRecord(
+                task_id=child_id,
+                required_capability="analysis",
+                created_at=now_iso,
+            ).to_json(),
+        )
         await gw1._client.set(f"task.fence:{child_id}", "1")
 
         child_claim = ActiveClaim(
@@ -1640,3 +2016,108 @@ async def test_redis_race_recovery_resolution_vs_pull_claim(
     finally:
         await gw1.aclose()
         await gw2.aclose()
+
+
+async def test_redis_expiry_hooks_tolerate_claim_removed_by_concurrent_completion(
+    clean_gateway: RedisGateway,
+    redis_url: str,
+) -> None:
+    """Issue #280 Increment 7 (H6): the polling expiry hooks read an expired
+    acknowledged claim, then a real authoritative completion removes it before
+    transition_expired_claim runs. The adapter still raises ClaimNotFoundError
+    internally; the hooks must not let it escape as an untyped polling 500 and
+    must not mutate the completed task.
+    """
+    inner = clean_gateway._gateway
+    original_get_active_claim = inner.get_active_claim
+    now = datetime.now(UTC)
+    expired_iso = normalize_canonical_utc_timestamp(now - timedelta(seconds=10))
+
+    async def _working_with_expired_claim(task_id: str) -> ActiveClaim:
+        await _setup_root_research_task(clean_gateway, task_id)
+        claim = ActiveClaim(
+            task_id=task_id,
+            assignment_id=f"asg-{uuid4().hex[:8]}",
+            runtime_principal_id="principal-research-1",
+            bound_agent_id="research-agent-1",
+            assigned_capability="research",
+            execution_kind="initial",
+            proof_digest="digest-h6",
+            fencing_epoch=1,
+            delivery_expires_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=20)),
+            prior_claimable_status="pending",
+            claim_id=f"claim-{uuid4().hex[:8]}",
+            turn_id="turn-1",
+            root_task_id=task_id,
+            request_id=f"req-{uuid4().hex[:8]}",
+            claimed_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=30)),
+            state="acknowledged",
+            acknowledged_at=normalize_canonical_utc_timestamp(now - timedelta(seconds=25)),
+            execution_expires_at=expired_iso,
+        )
+        await clean_gateway.save_active_claim(claim)
+        await clean_gateway.update_status(task_id, "working")
+        await clean_gateway._client.set(f"task.fence:{task_id}", 1)
+        return claim
+
+    def _complete_concurrently_before_transition(claim: ActiveClaim) -> None:
+        raced = False
+
+        async def racing_get_active_claim(task_id: str) -> ActiveClaim | None:
+            nonlocal raced
+            if not raced and task_id == claim.task_id:
+                raced = True
+                await clean_gateway.complete_turn(
+                    task_id=claim.task_id,
+                    command=CompletionCommand(
+                        completion_command_id=f"cmd-{uuid4().hex[:8]}",
+                        assignment_id=claim.assignment_id,
+                        execution_kind="initial",
+                        completed_result=TaskResult(task_id=claim.task_id, output="h6 done"),
+                    ),
+                    proof_digest=claim.proof_digest,
+                    fencing_epoch=1,
+                    parent_task_id=None,
+                    root_task_id=claim.task_id,
+                    completed_at=normalize_canonical_utc_timestamp(now),
+                    runtime_principal_id=claim.runtime_principal_id,
+                    bound_agent_id=claim.bound_agent_id,
+                )
+            return await original_get_active_claim(task_id)
+
+        inner.get_active_claim = racing_get_active_claim
+
+    async def _assert_completed_without_expiry(task_id: str) -> None:
+        inner.get_active_claim = original_get_active_claim
+        assert await clean_gateway._client.get(f"task.claim:{task_id}") is None
+        assert await clean_gateway._client.exists(f"task.claim_expiry:{task_id}") == 0
+        assert int(await clean_gateway._client.get(f"task.fence:{task_id}")) == 1
+        assert await clean_gateway.get_status(task_id) == "completed"
+        outcome = await clean_gateway.get_terminal_outcome(task_id)
+        assert outcome is not None and outcome.terminal_status == "completed"
+        # Internal semantics are preserved: the transition itself still reports
+        # ClaimNotFoundError rather than WaveAlreadyResolvedError.
+        with pytest.raises(ClaimNotFoundError):
+            await clean_gateway.transition_expired_claim(task_id, expired_iso)
+
+    try:
+        # 1. Public polling path: GET /api/tasks/{task_id}/result (get_result hook).
+        poll_claim = await _working_with_expired_claim(f"task-h6-poll-{uuid4().hex[:8]}")
+        _complete_concurrently_before_transition(poll_claim)
+        app = create_app(settings=Settings(redis_url=redis_url), gateway=clean_gateway)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get(f"/api/tasks/{poll_claim.task_id}/result")
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] in {"working", "completed"}
+        assert "ClaimNotFoundError" not in response.text
+        await _assert_completed_without_expiry(poll_claim.task_id)
+
+        # 2. Status read hook (get_status), used by EvaluateExpiry and status readers.
+        status_claim = await _working_with_expired_claim(f"task-h6-status-{uuid4().hex[:8]}")
+        _complete_concurrently_before_transition(status_claim)
+        assert await clean_gateway.get_status(status_claim.task_id) in {"working", "completed"}
+        await _assert_completed_without_expiry(status_claim.task_id)
+    finally:
+        inner.get_active_claim = original_get_active_claim

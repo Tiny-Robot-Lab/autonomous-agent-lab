@@ -304,6 +304,12 @@ class InMemoryAuthoritativeTaskStore(AuthoritativeTaskStore):
             raise ValueError("task_id must be a non-empty string")
         self.statuses[clean_id] = status.strip()
 
+    async def mark_root_dispatch_failed(self, task_id: str) -> None:
+        clean_id = task_id.strip()
+        if self.statuses.get(clean_id) not in {"pending_dispatch", "dispatch_failed"}:
+            raise RuntimeError("Root dispatch failure requires pending_dispatch status")
+        self.statuses[clean_id] = "dispatch_failed"
+
     async def get_status(self, task_id: str, now: str = "") -> str | None:
         clean_task_id = task_id.strip()
         now_iso = (
@@ -3384,18 +3390,12 @@ async def test_production_composition_wires_redis_gateway_as_authoritative_store
     settings = Settings(redis_url="redis://localhost:6379/0", app_env="test")
     gateway = RedisGateway(settings.redis_url, allow_unauthenticated_local_test=True)
 
-    # Mock client and pipeline on gateway
-    mock_pipe = MagicMock()
-    mock_pipe.set = MagicMock()
-    mock_pipe.rpush = MagicMock()
-    mock_pipe.execute = AsyncMock()
-    mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-    mock_pipe.__aexit__ = AsyncMock(return_value=None)
-
+    # Mock client on gateway
     mock_client = AsyncMock()
-    mock_client.pipeline = MagicMock(return_value=mock_pipe)
     mock_client.set = AsyncMock()
-    mock_client.eval = AsyncMock(return_value="OK")
+    mock_client.eval = AsyncMock(
+        side_effect=["OK", [b"DISPATCHED", b"1"]]
+    )
     mock_client.xadd = AsyncMock()
     mock_client.aclose = AsyncMock()
     gateway._client = mock_client
@@ -3421,10 +3421,15 @@ async def test_production_composition_wires_redis_gateway_as_authoritative_store
     assert res["status"] == "accepted"
     assert res["task_id"]
 
-    # Verify atomic Lua script was evaluated for root registration with initial status pending_dispatch
-    mock_client.eval.assert_awaited()
-    # Verify dispatch pipeline pushed task and set status to pending
-    mock_pipe.rpush.assert_called_once()
+    # Verify atomic Lua scripts handled root registration and dispatch.
+    assert mock_client.eval.await_count == 2
+    dispatch_calls = [
+        call.args
+        for call in mock_client.eval.await_args_list
+        if call.args[1] == 13
+    ]
+    assert len(dispatch_calls) == 1
+    assert dispatch_calls[0][14] == "agent.tasks.general"
 
 
 def test_create_app_fails_fast_when_task_store_provided_without_dispatch_path() -> None:
@@ -3687,34 +3692,22 @@ async def test_register_child_validates_and_normalizes_prompt() -> None:
 
 
 @pytest.mark.anyio
-async def test_redis_gateway_dispatch_uses_atomic_pipeline_with_transaction_true() -> None:
-    """Verifies that RedisGateway.dispatch executes RPUSH and status:pending inside a transaction=True pipeline."""
+async def test_redis_gateway_dispatch_uses_atomic_lifecycle_script() -> None:
+    """Verifies that RedisGateway.dispatch uses its bounded lifecycle Lua boundary."""
     gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
-
-    mock_pipe = MagicMock()
-    mock_pipe.set = MagicMock()
-    mock_pipe.rpush = MagicMock()
-    mock_pipe.execute = AsyncMock()
-    mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-    mock_pipe.__aexit__ = AsyncMock(return_value=None)
-
-    gateway._client.pipeline = MagicMock(return_value=mock_pipe)
+    gateway._client.eval = AsyncMock(return_value=[b"DISPATCHED", b"1"])
 
     task = TaskRequested.create("Execute runtime task")
     target = "agent.tasks.general"
 
     await gateway.dispatch(task, target=target, capability="general")
 
-    # Verified that pipeline was requested with transaction=True
-    gateway._client.pipeline.assert_called_once_with(transaction=True)
-
-    # Sets status: pending and pushes to target via pipeline buffer
-    mock_pipe.rpush.assert_called_once_with(target, task.to_json())
-    mock_pipe.set.assert_called_once_with(
-        f"task.status:{task.task_id}",
-        json.dumps({"task_id": task.task_id, "status": "pending"}),
-    )
-    mock_pipe.execute.assert_awaited_once()
+    gateway._client.eval.assert_awaited_once()
+    call_args = gateway._client.eval.await_args.args
+    assert call_args[1] == 13
+    assert call_args[2] == f"task.status:{task.task_id}"
+    assert call_args[14] == target
+    assert call_args[-1] == task.to_json()
 
 
 @pytest.mark.anyio
@@ -3781,26 +3774,19 @@ async def test_redis_gateway_register_root_executes_atomic_lua_script() -> None:
 
 
 @pytest.mark.anyio
-async def test_simulated_dispatch_pipeline_failure_does_not_expose_queued_task_or_pending_status() -> None:
-    """Simulated pipeline execute failure during dispatch does not expose enqueued task or pending status."""
+async def test_simulated_atomic_dispatch_failure_propagates() -> None:
+    """A Redis failure from the atomic dispatch boundary is surfaced."""
     gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
-
-    mock_pipe = MagicMock()
-    mock_pipe.set = MagicMock()
-    mock_pipe.rpush = MagicMock()
-    mock_pipe.execute = AsyncMock(side_effect=RuntimeError("Simulated pipeline commit failure"))
-    mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-    mock_pipe.__aexit__ = AsyncMock(return_value=None)
-
-    gateway._client.pipeline = MagicMock(return_value=mock_pipe)
+    gateway._client.eval = AsyncMock(
+        side_effect=RuntimeError("Simulated atomic dispatch failure")
+    )
 
     task = TaskRequested.create("Root task")
 
-    with pytest.raises(RuntimeError, match="Simulated pipeline commit failure"):
+    with pytest.raises(RuntimeError, match="Simulated atomic dispatch failure"):
         await gateway.dispatch(task, target="agent.tasks.general", capability="general")
 
-    # Gateway client pipeline was invoked with transaction=True
-    gateway._client.pipeline.assert_called_once_with(transaction=True)
+    gateway._client.eval.assert_awaited_once()
 
 
 # ==============================================================================

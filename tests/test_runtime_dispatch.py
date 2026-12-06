@@ -2,7 +2,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from agent_contracts import (
@@ -609,14 +609,9 @@ async def test_production_dynamic_dispatch_via_redis_gateway_never_depends_on_ca
         allow_unauthenticated_local_test=True,
         capability_queue_contract={"general": custom_target},
     )
-    mock_pipe = MagicMock()
-    mock_pipe.set = MagicMock()
-    mock_pipe.rpush = MagicMock()
-    mock_pipe.execute = AsyncMock()
-    mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-    mock_pipe.__aexit__ = AsyncMock(return_value=None)
-    gateway._client.pipeline = MagicMock(return_value=mock_pipe)
-    gateway._client.eval = AsyncMock(return_value="OK")
+    gateway._client.eval = AsyncMock(
+        side_effect=["OK", [b"DISPATCHED", b"1"]]
+    )
 
     candidate = make_candidate("worker-prod", capability="general", dispatch_target=custom_target)
     finder = FakeCandidateFinder({"general": [candidate]})
@@ -628,12 +623,10 @@ async def test_production_dynamic_dispatch_via_redis_gateway_never_depends_on_ca
         assert len(CAPABILITY_QUEUE_MAP) == 0
         task = await submit_task.execute("Process production event")
 
-    # Dynamic dispatch succeeded strictly using the candidate's advertised target via atomic pipeline
-    mock_pipe.rpush.assert_called_once_with(custom_target, task.to_json())
-    mock_pipe.set.assert_any_call(
-        f"task.status:{task.task_id}",
-        json.dumps({"task_id": task.task_id, "status": "pending"}),
-    )
+    # Dynamic dispatch uses the candidate's advertised target in the atomic script.
+    dispatch_call = gateway._client.eval.await_args_list[-1].args
+    assert dispatch_call[14] == custom_target
+    assert dispatch_call[-1] == task.to_json()
 
 
 @pytest.mark.anyio
@@ -685,27 +678,23 @@ async def test_legacy_non_dynamic_path_preserves_enqueue_for_isolated_callers() 
 @pytest.mark.anyio
 async def test_redis_gateway_dispatch_sets_pending_status_and_pushes_to_target() -> None:
     gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
-    mock_pipe = MagicMock()
-    mock_pipe.set = MagicMock()
-    mock_pipe.rpush = MagicMock()
-    mock_pipe.execute = AsyncMock()
-    mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-    mock_pipe.__aexit__ = AsyncMock(return_value=None)
-    gateway._client.pipeline = MagicMock(return_value=mock_pipe)
-    gateway._client.eval = AsyncMock(return_value="OK")
+    gateway._client.eval = AsyncMock(return_value=[b"DISPATCHED", b"1"])
 
     task = TaskRequested.create("Execute runtime task")
     target = "agent.tasks.general"
 
     await gateway.dispatch(task, target=target, capability="general")
 
-    # Sets status: pending and pushes to target via atomic pipeline
-    mock_pipe.set.assert_called_once_with(
-        f"task.status:{task.task_id}",
-        json.dumps({"task_id": task.task_id, "status": "pending"}),
-    )
-    mock_pipe.rpush.assert_called_once_with("agent.tasks.general", task.to_json())
-    mock_pipe.execute.assert_awaited_once()
+    gateway._client.eval.assert_awaited_once()
+    call_args = gateway._client.eval.await_args.args
+    assert call_args[1] == 13
+    assert call_args[2] == f"task.status:{task.task_id}"
+    assert call_args[14] == "agent.tasks.general"
+    assert json.loads(call_args[-2]) == {
+        "status": "pending",
+        "task_id": task.task_id,
+    }
+    assert call_args[-1] == task.to_json()
 
 
 @pytest.mark.anyio
@@ -741,11 +730,12 @@ async def test_redis_gateway_dispatch_rejects_malformed_or_cross_capability_targ
     gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
     task = TaskRequested.create("Execute general task")
 
-    gateway._client.pipeline = MagicMock(
-        side_effect=AssertionError("invalid destination must not construct a pipeline")
+    gateway._client.eval = AsyncMock(
+        side_effect=AssertionError("invalid destination must not execute a script")
     )
     with pytest.raises(ValueError):
         await gateway.dispatch(task, target=target, capability="general")  # type: ignore[arg-type]
+    gateway._client.eval.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -755,13 +745,7 @@ async def test_redis_gateway_dispatch_accepts_injected_finite_custom_contract() 
         allow_unauthenticated_local_test=True,
         capability_queue_contract={"general": "agent.tasks.custom-general"},
     )
-    mock_pipe = MagicMock()
-    mock_pipe.set = MagicMock()
-    mock_pipe.rpush = MagicMock()
-    mock_pipe.execute = AsyncMock()
-    mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-    mock_pipe.__aexit__ = AsyncMock(return_value=None)
-    gateway._client.pipeline = MagicMock(return_value=mock_pipe)
+    gateway._client.eval = AsyncMock(return_value=[b"DISPATCHED", b"1"])
 
     task = TaskRequested.create("Execute custom task")
     await gateway.dispatch(
@@ -770,10 +754,9 @@ async def test_redis_gateway_dispatch_accepts_injected_finite_custom_contract() 
         capability="general",
     )
 
-    mock_pipe.rpush.assert_called_once_with(
-        "agent.tasks.custom-general",
-        task.to_json(),
-    )
+    call_args = gateway._client.eval.await_args.args
+    assert call_args[14] == "agent.tasks.custom-general"
+    assert call_args[-1] == task.to_json()
 
 
 @pytest.mark.anyio
@@ -1116,12 +1099,7 @@ async def test_dispatch_hint_rejects_invalid_custom_contract(
 @pytest.mark.anyio
 async def test_submit_task_preserves_raw_whitespace_padded_target_and_fails_closed() -> None:
     gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
-    gateway._client.eval = AsyncMock(return_value="OK")
-    gateway._client.set = AsyncMock(return_value=True)
-    gateway._client.pipeline = MagicMock(
-        side_effect=AssertionError("whitespace-padded target must never construct a pipeline")
-    )
-
+    gateway._client.eval = AsyncMock(side_effect=["OK", ["FAILED"]])
     candidate = make_candidate(
         "worker-padded",
         capability="general",
@@ -1133,10 +1111,10 @@ async def test_submit_task_preserves_raw_whitespace_padded_target_and_fails_clos
     with pytest.raises(ValueError, match="does not match authoritative capability"):
         await submit_task.execute("Execute general task")
 
-    gateway._client.set.assert_awaited_once()
-    set_key, set_val = gateway._client.set.call_args.args
-    assert set_key.startswith("task.status:")
-    assert json.loads(set_val)["status"] == "dispatch_failed"
+    assert gateway._client.eval.await_count == 2
+    failure_call = gateway._client.eval.await_args_list[-1].args
+    assert failure_call[1] == 9
+    assert json.loads(failure_call[-1])["status"] == "dispatch_failed"
 
 
 @pytest.mark.anyio

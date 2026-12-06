@@ -19,12 +19,14 @@ from datetime import UTC, datetime
 
 import pytest
 from agent_contracts import (
+    MAX_CLAIMABLE_SEQUENCE,
     ArtifactReference,
     CompletionCommand,
     TaskRequested,
     TaskResult,
 )
 from orchestrator.application.ports import (
+    ClaimableWorkIndexWriteError,
     ClaimNotFoundError,
     CompletionConflictError,
     TaskAlreadyClaimedError,
@@ -44,6 +46,40 @@ from orchestrator.infrastructure.redis_adapter import (
 pytestmark = [pytest.mark.anyio, pytest.mark.redis]
 
 PROOF_PEPPER = "test_completion_redis_proof_pepper_4567890123456789"
+CLAIMABLE_INDEX_KEYS = (
+    "task.claimable_v1:general",
+    "task.claimable_v1:research",
+    "task.claimable_v1:analysis",
+)
+
+
+async def _seed_claimable_membership(gateway: RedisGateway, task_id: str) -> None:
+    for key in CLAIMABLE_INDEX_KEYS:
+        await gateway._client.zadd(key, {task_id: 1})
+
+
+async def _assert_not_claimable(gateway: RedisGateway, task_id: str) -> None:
+    for key in CLAIMABLE_INDEX_KEYS:
+        assert await gateway._client.zscore(key, task_id) is None
+
+
+async def _redis_snapshot(gateway: RedisGateway, keys: tuple[str, ...]) -> dict[str, tuple[str, object]]:
+    client = gateway._client
+    snapshot: dict[str, tuple[str, object]] = {}
+    for key in keys:
+        key_type = await client.type(key)
+        if key_type == "string":
+            value: object = await client.get(key)
+        elif key_type == "zset":
+            value = await client.zrange(key, 0, -1, withscores=True)
+        elif key_type == "list":
+            value = await client.lrange(key, 0, -1)
+        elif key_type == "set":
+            value = await client.smembers(key)
+        else:
+            value = None
+        snapshot[key] = (key_type, value)
+    return snapshot
 
 
 def _research_principal() -> RuntimePrincipal:
@@ -193,6 +229,7 @@ async def test_redis_first_completed_commits_canonical_records(clean_gateway: Re
     task_id = f"task-redis-ok-{uuid.uuid4().hex[:8]}"
     await _register_pending(clean_gateway, task_id, "general")
     assignment_id, _proof, digest = await _claimed_turn(clean_gateway, task_id, "general", _worker_principal())
+    await _seed_claimable_membership(clean_gateway, task_id)
 
     outcome, result, replayed = await clean_gateway.complete_turn(
         task_id=task_id,
@@ -217,12 +254,14 @@ async def test_redis_first_completed_commits_canonical_records(clean_gateway: Re
     raw_status = await client.get(f"task.status:{task_id}")
     assert raw_status is not None and '"completed"' in raw_status
     assert await client.get(f"task.claim:{task_id}") is None
+    await _assert_not_claimable(clean_gateway, task_id)
 
 
 async def test_redis_first_failed_writes_no_result(clean_gateway: RedisGateway) -> None:
     task_id = f"task-redis-fail-{uuid.uuid4().hex[:8]}"
     await _register_pending(clean_gateway, task_id, "general")
     assignment_id, _proof, digest = await _claimed_turn(clean_gateway, task_id, "general", _worker_principal())
+    await _seed_claimable_membership(clean_gateway, task_id)
 
     command = CompletionCommand(
         completion_command_id=f"cmd-{task_id}",
@@ -245,6 +284,7 @@ async def test_redis_first_failed_writes_no_result(clean_gateway: RedisGateway) 
     assert outcome.terminal_status == "failed"
     assert result is None
     assert await clean_gateway._client.get(f"task.result:{task_id}") is None
+    await _assert_not_claimable(clean_gateway, task_id)
 
 
 # --- Replay and conflict ----------------------------------------------------------------------
@@ -401,6 +441,10 @@ async def test_redis_child_completed_projection_emits_single_hint(clean_gateway:
     parent_id = f"task-redis-parent-{uuid.uuid4().hex[:8]}"
     ctx = await _delegated_child_turn(clean_gateway, parent_id)
     child_id = ctx["child_id"]
+    await _seed_claimable_membership(clean_gateway, child_id)
+    await clean_gateway._client.set("task.claimable_sequence_v1:general", "19")
+    await clean_gateway._client.set("task.claimable_sequence_v1:research", "40")
+    await clean_gateway._client.set("task.claimable_sequence_v1:analysis", "23")
     command = _completed_command(child_id, ctx["child_assignment_id"], "delegated_child", output="report")
 
     outcome, result, replayed = await clean_gateway.complete_turn(
@@ -432,12 +476,65 @@ async def test_redis_child_completed_projection_emits_single_hint(clean_gateway:
     parent_hints = [h for h in hints if f'"{parent_id}"' in h]
     assert len(parent_hints) == 1
     assert '"expected_continuation_version":1' in parent_hints[0]
+    await _assert_not_claimable(clean_gateway, child_id)
+    assert await client.zscore("task.claimable_v1:research", parent_id) == 41
+    assert await client.zscore("task.claimable_v1:general", parent_id) is None
+    assert await client.zscore("task.claimable_v1:analysis", parent_id) is None
+    assert await client.get("task.claimable_sequence_v1:research") == "41"
+    assert await client.get("task.claimable_sequence_v1:general") == "19"
+    assert await client.get("task.claimable_sequence_v1:analysis") == "23"
+
+    parent_assignment, _parent_proof, parent_digest = await _claimed_turn(
+        clean_gateway,
+        parent_id,
+        "research",
+        _research_principal(),
+        execution_kind="resumed_continuation",
+        expected_continuation_version=1,
+    )
+    parent_fencing_epoch = int(await client.get(f"task.fence:{parent_id}"))
+    await _assert_not_claimable(clean_gateway, parent_id)
+    replay_outcome, _replay_result, replayed = await clean_gateway.complete_turn(
+        task_id=child_id,
+        command=command,
+        proof_digest=ctx["child_digest"],
+        fencing_epoch=1,
+        parent_task_id=parent_id,
+        root_task_id=parent_id,
+        completed_at=datetime.now(UTC).isoformat(),
+        runtime_principal_id="principal-analysis-1",
+        bound_agent_id="analysis-agent-1",
+    )
+    assert replayed is True
+    assert replay_outcome == outcome
+    assert await client.get("task.claimable_sequence_v1:research") == "41"
+    assert await client.llen("agent.hints.research") == 1
+    await clean_gateway.complete_turn(
+        task_id=parent_id,
+        command=CompletionCommand(
+            completion_command_id=f"cmd-resumed-{parent_id}",
+            assignment_id=parent_assignment,
+            execution_kind="resumed_continuation",
+            continuation_version=1,
+            completed_result=TaskResult(task_id=parent_id, output="resumed output"),
+        ),
+        proof_digest=parent_digest,
+        fencing_epoch=parent_fencing_epoch,
+        parent_task_id=None,
+        root_task_id=parent_id,
+        completed_at=datetime.now(UTC).isoformat(),
+        runtime_principal_id="principal-research-1",
+        bound_agent_id="research-agent-1",
+    )
+    await _assert_not_claimable(clean_gateway, parent_id)
 
 
 async def test_redis_child_failed_projection_writes_no_result(clean_gateway: RedisGateway) -> None:
     parent_id = f"task-redis-parentf-{uuid.uuid4().hex[:8]}"
     ctx = await _delegated_child_turn(clean_gateway, parent_id)
     child_id = ctx["child_id"]
+    await _seed_claimable_membership(clean_gateway, child_id)
+    await clean_gateway._client.set("task.claimable_sequence_v1:research", "73")
     command = CompletionCommand(
         completion_command_id=f"cmd-{child_id}",
         assignment_id=ctx["child_assignment_id"],
@@ -461,6 +558,141 @@ async def test_redis_child_failed_projection_writes_no_result(clean_gateway: Red
     assert await clean_gateway._client.get(f"task.result:{child_id}") is None
     raw_parent = await clean_gateway._client.get(f"task.status:{parent_id}")
     assert raw_parent is not None and '"resumable"' in raw_parent
+    await _assert_not_claimable(clean_gateway, child_id)
+    assert await clean_gateway._client.zscore("task.claimable_v1:research", parent_id) == 74
+    assert await clean_gateway._client.get("task.claimable_sequence_v1:research") == "74"
+
+    parent_assignment, _parent_proof, parent_digest = await _claimed_turn(
+        clean_gateway,
+        parent_id,
+        "research",
+        _research_principal(),
+        execution_kind="resumed_continuation",
+        expected_continuation_version=1,
+    )
+    parent_fencing_epoch = int(await clean_gateway._client.get(f"task.fence:{parent_id}"))
+    await _seed_claimable_membership(clean_gateway, parent_id)
+    await clean_gateway.complete_turn(
+        task_id=parent_id,
+        command=CompletionCommand(
+            completion_command_id=f"cmd-resumed-fail-{parent_id}",
+            assignment_id=parent_assignment,
+            execution_kind="resumed_continuation",
+            continuation_version=1,
+            failure_code="EXECUTION_FAILED",
+        ),
+        proof_digest=parent_digest,
+        fencing_epoch=parent_fencing_epoch,
+        parent_task_id=None,
+        root_task_id=parent_id,
+        completed_at=datetime.now(UTC).isoformat(),
+        runtime_principal_id="principal-research-1",
+        bound_agent_id="research-agent-1",
+    )
+    await _assert_not_claimable(clean_gateway, parent_id)
+
+
+@pytest.mark.parametrize(
+    ("corruption", "expected_error"),
+    [
+        ("wrong_index_type", CorruptAuthoritativeRecordError),
+        ("parent_in_general", CorruptAuthoritativeRecordError),
+        ("parent_in_research", CorruptAuthoritativeRecordError),
+        ("parent_in_analysis", CorruptAuthoritativeRecordError),
+        ("missing_capability", CorruptAuthoritativeRecordError),
+        ("malformed_capability", CorruptAuthoritativeRecordError),
+        ("mismatched_capability_task", CorruptAuthoritativeRecordError),
+        ("wrong_parent_capability", CorruptAuthoritativeRecordError),
+        ("wrong_continuation_capability", CorruptAuthoritativeRecordError),
+        ("wrong_sequence_type", CorruptAuthoritativeRecordError),
+        ("noncanonical_sequence", CorruptAuthoritativeRecordError),
+        ("sequence_overflow", ClaimableWorkIndexWriteError),
+    ],
+)
+async def test_redis_completion_membership_preflight_is_zero_mutation(
+    clean_gateway: RedisGateway,
+    corruption: str,
+    expected_error: type[Exception],
+) -> None:
+    parent_id = f"task-redis-preflight-{uuid.uuid4().hex[:8]}"
+    ctx = await _delegated_child_turn(clean_gateway, parent_id)
+    child_id = ctx["child_id"]
+    command = _completed_command(child_id, ctx["child_assignment_id"], "delegated_child")
+    client = clean_gateway._client
+
+    if corruption == "wrong_index_type":
+        await client.set(CLAIMABLE_INDEX_KEYS[0], "not-a-zset")
+    elif corruption.startswith("parent_in_"):
+        partition = corruption.removeprefix("parent_in_")
+        await client.zadd(f"task.claimable_v1:{partition}", {parent_id: 1})
+    elif corruption == "missing_capability":
+        await client.delete(f"task.required_capability:{parent_id}")
+    elif corruption == "malformed_capability":
+        await client.set(f"task.required_capability:{parent_id}", "{malformed")
+    elif corruption == "mismatched_capability_task":
+        await client.set(
+            f"task.required_capability:{parent_id}",
+            json.dumps({
+                "version": 1,
+                "task_id": "different-parent",
+                "required_capability": "research",
+            }),
+        )
+    elif corruption == "wrong_parent_capability":
+        await client.set(
+            f"task.required_capability:{parent_id}",
+            json.dumps({
+                "version": 1,
+                "task_id": parent_id,
+                "required_capability": "analysis",
+            }),
+        )
+    elif corruption == "wrong_continuation_capability":
+        continuation_key = f"task.continuation:{parent_id}:1"
+        continuation = json.loads(await client.get(continuation_key))
+        continuation["continuation_capability"] = "analysis"
+        await client.set(continuation_key, json.dumps(continuation))
+    elif corruption == "wrong_sequence_type":
+        sequence_key = "task.claimable_sequence_v1:research"
+        await client.rpush(sequence_key, "1")
+    elif corruption == "noncanonical_sequence":
+        await client.set("task.claimable_sequence_v1:research", "01")
+    elif corruption == "sequence_overflow":
+        await client.set(
+            "task.claimable_sequence_v1:research",
+            str(MAX_CLAIMABLE_SEQUENCE),
+        )
+
+    snapshot_keys = (
+        f"task.status:{child_id}",
+        f"task.status:{parent_id}",
+        f"task.claim:{child_id}",
+        f"task.fence:{child_id}",
+        f"task.outcome:{child_id}",
+        f"task.result:{child_id}",
+        f"task.completion:{child_id}:cmd-{child_id}",
+        f"task.assignment_completion:{child_id}:{ctx['child_assignment_id']}",
+        f"task.child_completion:{child_id}",
+        f"task.continuation:{parent_id}:1",
+        f"task.required_capability:{parent_id}",
+        *CLAIMABLE_INDEX_KEYS,
+        "task.claimable_sequence_v1:research",
+        "agent.hints.research",
+    )
+    before = await _redis_snapshot(clean_gateway, snapshot_keys)
+    with pytest.raises(expected_error):
+        await clean_gateway.complete_turn(
+            task_id=child_id,
+            command=command,
+            proof_digest=ctx["child_digest"],
+            fencing_epoch=1,
+            parent_task_id=parent_id,
+            root_task_id=parent_id,
+            completed_at=datetime.now(UTC).isoformat(),
+            runtime_principal_id="principal-analysis-1",
+            bound_agent_id="analysis-agent-1",
+        )
+    assert await _redis_snapshot(clean_gateway, snapshot_keys) == before
 
 
 # --- Zero mutation ----------------------------------------------------------------------------------
@@ -656,6 +888,11 @@ async def _eval_complete_turn_raw(
         f"task.continuation_latest:{task_id}",
         f"task.child_completion:{task_id}",
         "agent.hints.research",
+        f"task.required_capability:{parent_task_id or task_id}",
+        "task.claimable_v1:general",
+        "task.claimable_v1:research",
+        "task.claimable_v1:analysis",
+        "task.claimable_sequence_v1:research",
     ]
     argv = [
         task_id,
@@ -680,6 +917,7 @@ async def _eval_complete_turn_raw(
         "",
         status_json,
         "",
+        str(MAX_CLAIMABLE_SEQUENCE),
     ]
     raw = await gateway.production_client.eval(
         COMPLETE_TURN_LUA,

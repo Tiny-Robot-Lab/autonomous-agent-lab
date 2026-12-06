@@ -20,7 +20,7 @@ A dedicated **Monitoring and Alerting Lane** operates passively alongside these 
 
 The documented public request path reaches Tiny Agent Lab through Cloudflare and Cloudflare Tunnel:
 
-1. **Step 1 — Public Ingress Request**: A client browser or evaluator submits an HTTPS request to [agents.tinyrobotlab.com](https://[agents.tinyrobotlab.com](https://agents.[tinyrobotlab.com](https://tinyrobotlab.com) (Prototype Console UI or REST API).
+1. **Step 1 — Public Ingress Request**: A client browser or evaluator submits an HTTPS request to [agents.tinyrobotlab.com](https://agents.tinyrobotlab.com) (Prototype Console UI or REST API).
 2. **Step 2 — Cloudflare Edge Processing**: Cloudflare Edge provides authoritative DNS routing for `tinyrobotlab.com`, terminates public HTTPS, and directs agent traffic privately to Cloudflare Tunnel.
 3. **Step 3 — Encrypted Tunnel Transit**: Cloudflare Tunnel carries the encrypted request privately from Cloudflare Edge to `home-core`.
 4. **Step 4 — Host Ingress and Reverse Proxy**: Cloudflare Tunnel on `home-core` forwards the request locally to Orchestrator.
@@ -29,15 +29,15 @@ The documented public request path reaches Tiny Agent Lab through Cloudflare and
 
 ### Secondary Public Path: Separately Hosted Website
 
-Traffic intended for [tinyrobotlab.com](https://[tinyrobotlab.com](https://tinyrobotlab.com) resolves to an independent static host. This secondary path does not enter `home-core` and is not part of the numbered agent request flow.
+Traffic intended for [tinyrobotlab.com](https://tinyrobotlab.com) resolves to an independent static host. This secondary path does not enter `home-core` and is not part of the numbered agent request flow.
 
 ## 3. Hosting Boundaries
 
 ### Separation Between Website and `home-core`
 
-The umbrella website [tinyrobotlab.com](https://[tinyrobotlab.com](https://tinyrobotlab.com) and Tiny Agent Lab [agents.tinyrobotlab.com](https://[agents.tinyrobotlab.com](https://agents.[tinyrobotlab.com](https://tinyrobotlab.com) maintain distinct operational and physical hosting boundaries:
+The umbrella website [tinyrobotlab.com](https://tinyrobotlab.com) and Tiny Agent Lab [agents.tinyrobotlab.com](https://agents.tinyrobotlab.com) maintain distinct operational and physical hosting boundaries:
 
-- **Tiny Robot Lab Website**: Hosted on an independent static platform at [tinyrobotlab.com](https://[tinyrobotlab.com](https://tinyrobotlab.com) to publish project context, notes, and lab links. The website does not participate in Tiny Agent Lab task execution or state management. Routine website updates do not require changes to the Tiny Agent Lab deployment on `home-core`, and Tiny Agent Lab runtime activity is not served by the website host.
+- **Tiny Robot Lab Website**: Hosted on an independent static platform at [tinyrobotlab.com](https://tinyrobotlab.com) to publish project context, notes, and lab links. The website does not participate in Tiny Agent Lab task execution or state management. Routine website updates do not require changes to the Tiny Agent Lab deployment on `home-core`, and Tiny Agent Lab runtime activity is not served by the website host.
 - **Tiny Agent Lab (`home-core`)**: Hosted on an on-premises physical server running containerized subsystem services defined in `compose.yaml` (Cloudflare Tunnel, Orchestrator, Redis Store, and Agent Runtimes).
 
 ### Cloudflare Edge versus Cloudflare Tunnel
@@ -54,6 +54,9 @@ Development and delivery follow an independent engineering lifecycle strictly se
 3. **Review Governance and Human Acceptance Gate**: Acceptance criteria are frozen at kickoff per `AGENTS.md`. The human maintainer remains the sole acceptance and merge authority.
 4. **Approved delivery targets**:
    - **Approved `home-core` deployment**: Approved releases on `main` are delivered to `home-core` through a deliberate, human-mediated release pull and service restart.
+   - **Redis ACL changes**: When a release changes the Redis ACL template (v0.6.0 does, for the reachability key families), recreate Redis so its entrypoint re-renders the ACL (`docker compose up -d --force-recreate redis`) before restarting the application services. Restarting only the application services leaves the old ACL in place.
+   - **Production collaboration smoke test**: After deploying v0.6.0, run the collaboration smoke test in [Testing Strategy §6](testing-strategy.md#production-collaboration-smoke-test) on the public console before treating the release as publicly available.
+   - **Workstation tunnel warning**: `cloudflared` runs only usefully on `home-core`. On a workstation without the public tunnel, Compose warns that `CLOUDFLARE_TUNNEL_TOKEN` is unset and the `cloudflared` container cannot connect. This is expected; no token should be invented locally.
    - **Website content delivery**: Static documentation updates are delivered independently to the website host.
 
 ## 5. Monitoring and Alerting Architecture

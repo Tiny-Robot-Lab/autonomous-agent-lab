@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
@@ -62,6 +63,7 @@ from orchestrator.domain.principal import (
 from orchestrator.domain.task import CorruptAuthoritativeRecordError, TaskLineage
 from orchestrator.presentation.api import create_app
 
+from scripts.redis_test_support import fixture_admin_client, make_test_gateway
 from tests.test_authoritative_task_store import (
     InMemoryAuthoritativeTaskStore,
 )
@@ -229,6 +231,223 @@ async def _claim_and_ack_child(
         clock=lambda: now_dt + timedelta(seconds=1),
     ).execute(ap, child_id, claimed.assignment.assignment_id, claimed.assignment_proof)
     return ap, claimed
+
+
+@pytest.mark.redis
+@pytest.mark.anyio
+@pytest.mark.parametrize("boundary", ["complete", "claim_timeout", "wave_timeout", "cancel"])
+@pytest.mark.parametrize("acknowledged", [False, True])
+@pytest.mark.parametrize("unicode_assignment", [False, True])
+async def test_residual_wave_delivery_cleanup(
+    redis_url: str, boundary: str, acknowledged: bool, unicode_assignment: bool
+) -> None:
+    from orchestrator.infrastructure.redis_keys import (
+        delivery_expiry_index_key,
+        delivery_expiry_member,
+        delivery_expiry_record_key,
+    )
+
+    admin = fixture_admin_client(redis_url)
+    gateway = make_test_gateway(redis_url)
+    await admin.flushdb()
+    try:
+        dt = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
+
+        async def set_authority(task_id: str, record: RootAuthorityRecord) -> None:
+            await admin.set(f"task.authority:{task_id}", record.to_json())
+
+        ctx = await _accept_wave(
+            gateway,
+            parent_id=f"residual-{boundary}",
+            max_children=2,
+            barrier_policy="PARTIAL",
+            required_success_fraction=(
+                {"numerator": 1, "denominator": 2}
+                if boundary == "complete"
+                else {"numerator": 2, "denominator": 2}
+            ),
+            now_dt=dt,
+            child_claim_deadline_seconds=30,
+            set_authority_fn=set_authority,
+        )
+        target, sibling = ctx["children"]
+        principal = _principal("unack-principal", "unack-agent", ("analysis",))
+        claimed = await ClaimTask(gateway, PEPPER, clock=lambda: dt + timedelta(seconds=5)).execute(
+            principal, sibling, "unack-request", "analysis", "delegated_child"
+        )
+        if acknowledged:
+            await AcknowledgeAssignment(gateway, PEPPER, clock=lambda: dt + timedelta(seconds=6)).execute(
+                principal, sibling, claimed.assignment.assignment_id, claimed.assignment_proof
+            )
+        assignment = claimed.assignment
+        assignment_id = assignment.assignment_id
+        index = delivery_expiry_index_key("analysis")
+        if unicode_assignment and not acknowledged:
+            claim_key = f"task.claim:{sibling}"
+            claim_data = json.loads(await admin.get(claim_key))
+            record_data = json.loads(await admin.get(
+                delivery_expiry_record_key(sibling, assignment_id, assignment.fencing_epoch)
+            ))
+            await admin.zrem(index, delivery_expiry_member(sibling, assignment_id, assignment.fencing_epoch))
+            assignment_id = "\u0fff:分析.ab"
+            claim_data["assignment_id"] = assignment_id
+            record_data["assignment_id"] = assignment_id
+            await admin.set(claim_key, json.dumps(claim_data))
+            await admin.zadd(index, {delivery_expiry_member(sibling, assignment_id, assignment.fencing_epoch): 1})
+            await admin.set(
+                delivery_expiry_record_key(sibling, assignment_id, assignment.fencing_epoch),
+                json.dumps(record_data),
+            )
+        member = delivery_expiry_member(sibling, assignment_id, assignment.fencing_epoch)
+        other = delivery_expiry_member(sibling, assignment_id + "-other", assignment.fencing_epoch)
+        record = delivery_expiry_record_key(sibling, assignment_id, assignment.fencing_epoch)
+        record_before = await admin.get(record)
+        assert record_before is not None
+        assert (await admin.zscore(index, member) is None) is acknowledged
+        await admin.zadd(index, {other: 1})
+
+        if boundary == "complete":
+            target_principal, target_claim = await _claim_and_ack_child(
+                gateway, target, dt + timedelta(seconds=6)
+            )
+            command = CompletionCommand(
+                completion_command_id="complete-residual",
+                assignment_id=target_claim.assignment.assignment_id,
+                execution_kind="delegated_child",
+                completed_result=TaskResult(task_id=target, output="complete"),
+            )
+
+            async def close() -> Any:
+                return await CompleteTurn(
+                    gateway, gateway, PEPPER, clock=lambda: dt + timedelta(seconds=10)
+                ).execute(target_principal, target, command.to_dict(), target_claim.assignment_proof)
+
+        elif boundary == "claim_timeout":
+            async def close() -> Any:
+                return await gateway.materialize_claim_timeout(
+                    target, now=normalize_canonical_utc_timestamp(dt + timedelta(seconds=40))
+                )
+        elif boundary == "wave_timeout":
+            async def close() -> Any:
+                return await EvaluateWaveTimeout(gateway).execute(
+                    _principal("recovery", "recovery-agent", ("recovery_operator",)),
+                    ctx["parent_id"], ctx["wave_id"], now=ctx["response"].wave_deadline,
+                )
+        else:
+            cancel_command = WaveCancellationCommand(
+                cancellation_decision_id="cancel-residual",
+                parent_task_id=ctx["parent_id"],
+                wave_id=ctx["wave_id"],
+            )
+
+            async def close() -> Any:
+                return await CancelDelegationWave(
+                    gateway, clock=lambda: dt + timedelta(seconds=10)
+                ).execute(_principal("cancel", "cancel-agent", ("wave_cancel_operator",)), cancel_command)
+
+        claim_key = f"task.claim:{sibling}"
+        original = await admin.get(claim_key)
+        index_dump = await admin.dump(index)
+        await admin.set(index, "wrong type")
+        before = {key: await admin.dump(key) for key in await admin.keys("*")}
+        with pytest.raises(CorruptAuthoritativeRecordError):
+            await close()
+        assert before == {key: await admin.dump(key) for key in await admin.keys("*")}
+        await admin.restore(index, 0, index_dump, replace=True)
+        invalid_fields = [("task_id", "foreign-task")]
+        if not acknowledged:
+            invalid_fields.extend([
+                ("assignment_id", ""), ("fencing_epoch", 0), ("assigned_capability", "research")
+            ])
+        for field, value in invalid_fields:
+            corrupt = json.loads(original)
+            corrupt[field] = value
+            await admin.set(claim_key, json.dumps(corrupt))
+            before = {key: await admin.dump(key) for key in await admin.keys("*")}
+            with pytest.raises(CorruptAuthoritativeRecordError):
+                await close()
+            assert before == {key: await admin.dump(key) for key in await admin.keys("*")}
+        await admin.set(claim_key, original)
+
+        await close()
+        assert await admin.zscore(index, member) is None
+        assert await admin.zscore(index, other) == 1
+        assert await admin.get(record) == record_before
+        after = {key: await admin.dump(key) for key in await admin.keys("*")}
+        await close()
+        assert after == {key: await admin.dump(key) for key in await admin.keys("*")}
+        await admin.set(index, "wrong type after closure")
+        replay_state = {key: await admin.dump(key) for key in await admin.keys("*")}
+        await close()
+        assert replay_state == {key: await admin.dump(key) for key in await admin.keys("*")}
+    finally:
+        await gateway.aclose()
+        await admin.flushdb()
+        await admin.aclose()
+
+
+@pytest.mark.redis
+@pytest.mark.anyio
+async def test_wave_child_expiry_recovery_index_and_replay(redis_url: str) -> None:
+    from orchestrator.infrastructure.redis_keys import (
+        claimable_work_index_key,
+        claimable_work_sequence_key,
+    )
+
+    admin = fixture_admin_client(redis_url)
+    gateway = make_test_gateway(redis_url)
+    await admin.flushdb()
+    try:
+        dt = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
+
+        async def set_authority(task_id: str, record: RootAuthorityRecord) -> None:
+            await admin.set(f"task.authority:{task_id}", record.to_json())
+
+        ctx = await _accept_wave(
+            gateway, parent_id="wave-child-recovery-index", max_children=2, now_dt=dt,
+            set_authority_fn=set_authority,
+        )
+        child = ctx["children"][0]
+        _, claimed = await _claim_and_ack_child(
+            gateway, child, dt + timedelta(seconds=5), execution_claim_timeout_seconds=15
+        )
+        caps = ("general", "research", "analysis")
+        for cap in caps:
+            await admin.zadd(claimable_work_index_key(cap), {child: 1})
+        sequences = {cap: await admin.get(claimable_work_sequence_key(cap)) for cap in caps}
+        now = normalize_canonical_utc_timestamp(dt + timedelta(seconds=40))
+        expiry, replayed = await gateway.transition_expired_claim(child, now)
+        assert not replayed
+        assert await gateway.get_status(child) == "recovery_required"
+        for cap in caps:
+            assert await admin.zscore(claimable_work_index_key(cap), child) is None
+            assert await admin.get(claimable_work_sequence_key(cap)) == sequences[cap]
+        assert (await gateway.transition_expired_claim(child, now))[1]
+        evidence = await admin.get(f"task.claim_expiry:{child}")
+        command = RecoveryDecisionCommand(
+            recovery_decision_id="wave-recovery", task_id=child,
+            expired_claim_id=expiry.claim_id, expired_assignment_id=expiry.assignment_id,
+            expired_fencing_epoch=expiry.expired_fencing_epoch, disposition="restore_claimable",
+        )
+        assert not (await gateway.resolve_expired_claim(command, "operator", now))[1]
+        for cap in caps:
+            score = await admin.zscore(claimable_work_index_key(cap), child)
+            if cap == "analysis":
+                assert score == int(sequences[cap] or 0) + 1
+                assert int(await admin.get(claimable_work_sequence_key(cap))) == score
+            else:
+                assert score is None
+                assert await admin.get(claimable_work_sequence_key(cap)) == sequences[cap]
+        await admin.zrem(claimable_work_index_key("analysis"), child)
+        await gateway.update_status(child, "working")
+        assert (await gateway.resolve_expired_claim(command, "operator", now))[1]
+        assert await admin.zscore(claimable_work_index_key("analysis"), child) is None
+        assert await admin.get(f"task.claim_expiry:{child}") == evidence
+        assert claimed.assignment.fencing_epoch == expiry.expired_fencing_epoch
+    finally:
+        await gateway.aclose()
+        await admin.flushdb()
+        await admin.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -1122,6 +1341,20 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         async def _set_admin_auth(pid: str, rec: RootAuthorityRecord) -> None:
             await admin.set(f"task.authority:{pid}", rec.to_json())
 
+        index_keys = (
+            "task.claimable_v1:general",
+            "task.claimable_v1:research",
+            "task.claimable_v1:analysis",
+        )
+
+        async def _seed_membership(task_id: str) -> None:
+            for key in index_keys:
+                await admin.zadd(key, {task_id: 1})
+
+        async def _assert_absent(task_id: str) -> None:
+            for key in index_keys:
+                assert await admin.zscore(key, task_id) is None
+
         # ------------------------------------------------------------------
         # 1. Four-child TIMED_OUT lifecycle + fence zero preservation + replay + resumed v2 claim
         # ------------------------------------------------------------------
@@ -1188,11 +1421,20 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         await admin.set(f"task.continuation:{tp}:2", saved_cont_raw)
 
         # Resolve TIMED_OUT on 4-child wave at deadline
+        for cid in (tc2, tc3, tc4):
+            await _seed_membership(cid)
+        timeout_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         rw_to, to_rep = await EvaluateWaveTimeout(gw).execute(rec_op, tp, tw, now=tw_dl)
         assert to_rep is False
         assert rw_to.resolution == "TIMED_OUT"
         assert rw_to.residual_child_task_ids == (tc2, tc3, tc4)
         assert await admin.llen("agent.hints.research") == hints_before + 1
+        assert int(await admin.get("task.claimable_sequence_v1:research")) == timeout_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:research", tp) == timeout_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:general", tp) is None
+        assert await admin.zscore("task.claimable_v1:analysis", tp) is None
+        for cid in (tc2, tc3, tc4):
+            await _assert_absent(cid)
         assert await gw.get_status(tc2) == "ended / barrier_resolved"
         assert await gw.get_status(tc3) == "ended / barrier_resolved"
         assert await gw.get_status(tc4) == "ended / barrier_resolved"
@@ -1305,9 +1547,18 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         await admin.delete(rw_key)
 
         # c4_2 claim timeout (1 fail -> still 3 left, unresolved); c4_3 claim timeout (2 fails -> max 2 < 3 -> UNSATISFIABLE)
+        await _seed_membership(c4_2)
+        timeout_child_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         out_42, _ = await gw.materialize_claim_timeout(c4_2, now=after_cc)
         assert out_42.terminal_status == "claim_timed_out"
         assert await gw.get_status(cp) == "waiting_for_children"
+        await _assert_absent(c4_2)
+        assert await admin.zscore("task.claimable_v1:research", cp) is None
+        assert int(await admin.get("task.claimable_sequence_v1:research") or "0") == timeout_child_sequence_before
+        await _seed_membership(c4_3)
+        await _seed_membership(c4_1)
+        await _seed_membership(c4_4)
+        timeout_child_sequence_before = int(await admin.get("task.claimable_sequence_v1:research") or "0")
         out_43, _ = await gw.materialize_claim_timeout(c4_3, now=after_cc)
         assert out_43.terminal_status == "claim_timed_out"
         rw_ct = await gw.get_resolved_delegation_wave(cp, cw)
@@ -1316,6 +1567,10 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         assert await gw.get_status(c4_4) == "ended / barrier_resolved"
         assert await gw.get_fencing_epoch(c4_1) == 2
         assert await gw.get_fencing_epoch(c4_4) == 0  # never-claimed fence zero preserved!
+        assert int(await admin.get("task.claimable_sequence_v1:research")) == timeout_child_sequence_before + 1
+        assert await admin.zscore("task.claimable_v1:research", cp) == timeout_child_sequence_before + 1
+        for cid in (c4_1, c4_2, c4_3, c4_4):
+            await _assert_absent(cid)
 
         # Wrong Redis type on resolved_wave key AFTER UNSATISFIABLE fails read_resumed_continuation_v2_context without mutation
         ru_p = _principal("prin-live-res-unsat", "agent-res-unsat", ("research",))
@@ -1390,6 +1645,10 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         await _claim_and_ack_child(gw, kc2, dt + timedelta(seconds=46), principal_suffix="k2")
 
         cancel_op = _principal("prin-live-cancel", "agent-live-cancel", ("wave_cancel_operator",))
+        for cid in (kc1, kc2, kc3, kc4):
+            await _seed_membership(cid)
+        await _seed_membership(kp)
+        cancel_sequence_before = await admin.get("task.claimable_sequence_v1:research")
         hints_pre_can = await admin.llen("agent.hints.research")
         cdec, crw, crep = await CancelDelegationWave(gw, clock=lambda: dt + timedelta(seconds=50)).execute(
             cancel_op,
@@ -1403,12 +1662,23 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
         assert crw.resolution == "CANCELLED"
         assert cdec.terminal_parent_status == "cancelled"
         assert await admin.llen("agent.hints.research") == hints_pre_can
+        assert await admin.get("task.claimable_sequence_v1:research") == cancel_sequence_before
+        await _assert_absent(kp)
+        for cid in (kc2, kc3, kc4):
+            await _assert_absent(cid)
+        for key in index_keys:
+            assert await admin.zscore(key, kc1) == 1
         assert await gw.get_status(kp) == "cancelled"
         assert await gw.get_result(kp) == {"task_id": kp, "status": "cancelled", "output": None}
         assert await gw.get_fencing_epoch(kc2) == 2
         assert await gw.get_fencing_epoch(kc3) == 0 and await gw.get_fencing_epoch(kc4) == 0
 
         # Exact replay + acceptance replay after CANCELLED
+        await admin.zadd("task.claimable_v1:general", {kp: 999})
+        replay_membership_before = {
+            key: await admin.zrange(key, 0, -1, withscores=True)
+            for key in index_keys
+        }
         cdec2, crw2, crep2 = await CancelDelegationWave(gw, clock=lambda: dt + timedelta(seconds=55)).execute(
             cancel_op,
             WaveCancellationCommand(
@@ -1418,6 +1688,10 @@ async def test_live_redis_gateway_increment_4_timeout_cancellation_expiry_recove
             ),
         )
         assert crep2 is True and cdec2 == cdec and crw2 == crw
+        assert {
+            key: await admin.zrange(key, 0, -1, withscores=True)
+            for key in index_keys
+        } == replay_membership_before
         rep_can = await AcceptDelegationWave(gw, PEPPER, clock=lambda: dt + timedelta(seconds=2)).execute(
             can_ctx["principal"], kp, can_ctx["assign_id"], can_ctx["proof"], can_ctx["proposal"]
         )

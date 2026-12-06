@@ -1521,6 +1521,7 @@ class DelegationWaveProposalRecord:
     accepted_at: str
     wave_deadline: str
     child_claim_deadline: str
+    proposed_child_task_ids: tuple[str, ...] | None = None
     required_success_fraction: RequiredSuccessFraction | None = None
     required_success_count: int | None = None
     continuation_version: int = 2
@@ -1560,6 +1561,52 @@ class DelegationWaveProposalRecord:
                 f"required_child_task_ids must contain {MIN_WAVE_CHILDREN} to {MAX_WAVE_CHILDREN} children"
             )
         object.__setattr__(self, "required_child_task_ids", clean_children)
+
+        if self.proposed_child_task_ids is not None:
+            raw_proposed_ids = self.proposed_child_task_ids
+            if isinstance(raw_proposed_ids, (str, bytes)) or not isinstance(
+                raw_proposed_ids, Sequence
+            ):
+                raise TypeError(
+                    "proposed_child_task_ids must be a sequence of strings, "
+                    f"got {type(raw_proposed_ids).__name__}"
+                )
+            if not (MIN_WAVE_CHILDREN <= len(raw_proposed_ids) <= MAX_WAVE_CHILDREN):
+                raise ValueError(
+                    f"proposed_child_task_ids must contain {MIN_WAVE_CHILDREN} to "
+                    f"{MAX_WAVE_CHILDREN} children"
+                )
+            clean_proposed_ids: list[str] = []
+            seen_proposed_ids: set[str] = set()
+            for idx, child_id in enumerate(raw_proposed_ids):
+                if not isinstance(child_id, str) or not child_id.strip():
+                    raise ValueError(
+                        f"proposed_child_task_ids[{idx}] must be a non-empty string"
+                    )
+                clean_child_id = child_id.strip()
+                _require_utf8_bound(
+                    clean_child_id,
+                    f"proposed_child_task_ids[{idx}]",
+                    MAX_WAVE_IDENTIFIER_BYTES,
+                )
+                if clean_child_id == self.parent_task_id:
+                    raise ValueError(
+                        "proposed_child_task_ids must not contain parent_task_id: "
+                        f"'{self.parent_task_id}'"
+                    )
+                if clean_child_id in seen_proposed_ids:
+                    raise ValueError(
+                        "Duplicate child task ID in proposed_child_task_ids: "
+                        f"'{clean_child_id}'"
+                    )
+                seen_proposed_ids.add(clean_child_id)
+                clean_proposed_ids.append(clean_child_id)
+            if tuple(sorted(clean_proposed_ids)) != clean_children:
+                raise ValueError(
+                    "proposed_child_task_ids must be an exact permutation of "
+                    "required_child_task_ids"
+                )
+            object.__setattr__(self, "proposed_child_task_ids", tuple(clean_proposed_ids))
 
         clean_policy, parsed_fraction, derived_count = _validate_barrier_and_threshold(
             self.barrier_policy,
@@ -1609,6 +1656,8 @@ class DelegationWaveProposalRecord:
             "wave_deadline": self.wave_deadline,
             "wave_id": self.wave_id,
         }
+        if self.proposed_child_task_ids is not None:
+            data["proposed_child_task_ids"] = list(self.proposed_child_task_ids)
         check_no_credential_bearing_keys(data, "DelegationWaveProposalRecord.to_dict")
         return data
 
@@ -1634,6 +1683,7 @@ class DelegationWaveProposalRecord:
             "proof_digest",
             "proposal_fingerprint",
             "proposal_id",
+            "proposed_child_task_ids",
             "required_child_task_ids",
             "required_success_count",
             "required_success_fraction",
@@ -1647,6 +1697,7 @@ class DelegationWaveProposalRecord:
             raise TypeError(f"Unexpected fields in DelegationWaveProposalRecord: {sorted(unexpected)}")
         for req in allowed - {
             "continuation_version",
+            "proposed_child_task_ids",
             "required_success_count",
             "required_success_fraction",
             "version",
@@ -1670,6 +1721,7 @@ class DelegationWaveProposalRecord:
             accepted_at=data["accepted_at"],
             wave_deadline=data["wave_deadline"],
             child_claim_deadline=data["child_claim_deadline"],
+            proposed_child_task_ids=data.get("proposed_child_task_ids"),
             required_success_fraction=data.get("required_success_fraction"),
             required_success_count=data.get("required_success_count"),
             continuation_version=data.get("continuation_version", 2),

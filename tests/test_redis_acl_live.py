@@ -1,13 +1,15 @@
 """Live disposable-Docker Redis 7.4.12 ACL enforcement matrix (Issue #229 Increment 3).
 
-Runs against the pinned redis:7.4.12-alpine image with users.acl rendered through
-the real infrastructure/redis/redis-acl-entrypoint.sh and isolated non-root service
-containers on an internal Docker network (zero host-published ports, zero persistent
-volumes, and temporary synthetic secrets only).
+The ACL matrix uses isolated non-root service containers on an internal Docker
+network with no host-published ports or persistent volumes. The focused
+host-side reachability check uses a Redis-only container bound to a loopback
+ephemeral port. Both use temporary synthetic secrets and the production ACL
+entrypoint.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Generator
@@ -59,6 +61,51 @@ def _assert_auth_denied(result_text: str, *, context: str) -> None:
         token in result_text for token in ("WRONGPASS", "NOAUTH", "NOPERM", "ERR")
     ), f"Expected auth denial for {context}, got: {result_text!r}"
     assert "PONG" not in result_text, f"Unexpected PONG for {context}: {result_text!r}"
+
+
+def test_orchestrator_can_use_inert_reachability_metadata() -> None:
+    from agent_contracts import ClaimedUnacknowledgedDelivery, PendingDispatchIntent
+    from orchestrator.infrastructure.redis_adapter import RedisGateway
+
+    cluster = LiveRedisAclCluster.start(
+        build_service_images=False,
+        publish_host_port=True,
+    )
+
+    async def main() -> None:
+        gateway = RedisGateway(
+            cluster.redis_url,
+            username="orchestrator",
+            password=cluster.secrets_map["orchestrator"],
+        )
+        try:
+            intent = PendingDispatchIntent(1, "task-live-intent", "general")
+            delivery = ClaimedUnacknowledgedDelivery(
+                version=1,
+                task_id="task-live-delivery",
+                assignment_id="assignment-live-delivery",
+                fencing_epoch=3,
+                delivery_expires_at="2026-12-03T19:00:00Z",
+                prior_claimable_status="resumable",
+                required_capability="research",
+                continuation_version=2,
+            )
+            assert await gateway.establish_pending_dispatch(intent)
+            assert await gateway.read_pending_dispatch("general") == (intent,)
+            assert await gateway.establish_delivery_expiry(delivery)
+            assert await gateway.read_due_delivery_expiries(
+                "research", "2026-12-03T20:00:00Z"
+            ) == (delivery,)
+            assert await gateway.clear_pending_dispatch(intent)
+            assert await gateway.clear_delivery_expiry(delivery)
+        finally:
+            await gateway.aclose()
+
+    try:
+        cluster.reset_db()
+        asyncio.run(main())
+    finally:
+        cluster.cleanup()
 
 
 def _other_runtime_targets(identity: str) -> tuple[list[str], list[str], list[str]]:
@@ -427,6 +474,20 @@ def test_runtime_identities_negative_commands_and_task_isolation(
         ("SISMEMBER", "task.recovery_decisions:t1", "rec-1"),
         ("GET", "task.recovery_decisions:t1"),
         ("SET", "task.routing:t1", "{}"),
+        ("GET", "task.pending_dispatch_v1:general"),
+        ("ZADD", "task.pending_dispatch_v1:general", "0", "t1"),
+        ("ZRANGE", "task.pending_dispatch_v1:general", "0", "1"),
+        ("ZSCORE", "task.pending_dispatch_v1:general", "t1"),
+        ("GET", "task.pending_dispatch_record_v1:dDE"),
+        ("SET", "task.pending_dispatch_record_v1:dDE", "{}"),
+        ("DEL", "task.pending_dispatch_record_v1:dDE"),
+        ("GET", "task.delivery_expiry_v1:general"),
+        ("ZADD", "task.delivery_expiry_v1:general", "1", "t1"),
+        ("ZRANGEBYSCORE", "task.delivery_expiry_v1:general", "-inf", "+inf"),
+        ("ZSCORE", "task.delivery_expiry_v1:general", "t1"),
+        ("GET", "task.delivery_expiry_record_v1:dDE"),
+        ("SET", "task.delivery_expiry_record_v1:dDE", "{}"),
+        ("DEL", "task.delivery_expiry_record_v1:dDE"),
         ("RPUSH", "task.children:t1", "c1"),
         ("BLPOP", "task.status:t1", "1"),
         # Cross-role queues & hints

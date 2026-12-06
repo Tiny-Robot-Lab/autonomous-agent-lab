@@ -7,14 +7,21 @@ import os
 import traceback
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from agent_contracts import (
+    MAX_CLAIMABLE_SEQUENCE,
     ActiveClaim,
+    ClaimExpiryRecord,
     DelegationGrant,
+    RecoveryDecisionCommand,
+    RecoveryDecisionRecord,
     RedisConnectionConfig,
     StageArtifact,
+    TaskContinuationV2,
+    TaskRequested,
     read_redis_password_file,
     resolve_client_connection_kwargs,
     resolve_redis_connection_from_env,
@@ -25,9 +32,28 @@ from analysis_agent.infrastructure.redis_bus import RedisBus as AnalysisRedisBus
 from fastapi import FastAPI
 from orchestrator.config import Settings
 from orchestrator.infrastructure.redis_adapter import (
+    ACCEPT_DELEGATION_LUA,
+    ACCEPT_DELEGATION_WAVE_LUA,
+    ACKNOWLEDGE_CLAIM_LUA,
     CLAIM_TASK_LUA,
+    EXPIRE_DELIVERY_LEASE_LUA,
+    REGISTER_ROOT_TASK_LUA,
+    RESOLVE_WAVE_CHILD_EXPIRED_CLAIM_LUA,
+    ROOT_DISPATCH_FAILED_LUA,
+    ROOT_DISPATCH_LUA,
     SAVE_STAGE_ARTIFACT_LUA,
+    TRANSITION_EXPIRED_CLAIM_LUA,
+    TRANSITION_WAVE_CHILD_EXPIRED_CLAIM_LUA,
     RedisGateway,
+)
+from orchestrator.infrastructure.redis_keys import (
+    claimable_work_index_key,
+    claimable_work_sequence_key,
+    delivery_expiry_index_key,
+    delivery_expiry_member,
+    delivery_expiry_record_key,
+    pending_dispatch_index_key,
+    pending_dispatch_record_key,
 )
 from orchestrator.presentation.api import create_app
 from research_agent.infrastructure.redis_bus import RedisBus as ResearchRedisBus
@@ -428,9 +454,9 @@ async def test_atomic_claim_task_never_passes_empty_lua_keys() -> None:
 
     call_args = gateway._client.eval.call_args.args
     assert call_args[0] == CLAIM_TASK_LUA
-    assert call_args[1] == 7
-    keys_no_grant = list(call_args[2 : 2 + 7])
-    assert keys_no_grant == [
+    assert call_args[1] == 18
+    keys_no_grant = list(call_args[2 : 2 + 18])
+    assert keys_no_grant[:7] == [
         "task.status:task-1",
         "task.claim:task-1",
         "task.fence:task-1",
@@ -438,6 +464,23 @@ async def test_atomic_claim_task_never_passes_empty_lua_keys() -> None:
         "task.continuation_latest:task-1",
         "task.authority:task-1",
         "task.claim_deadline:task-1",
+    ]
+    assert keys_no_grant[7:10] == [
+        "task.authority_grant:task-1:unused",
+        "task.continuation:task-1:_unused",
+        "task.delegation_wave_resolution:task-1:_unused",
+    ]
+    assert keys_no_grant[10:13] == [
+        "task.claimable_v1:general",
+        "task.claimable_v1:research",
+        "task.claimable_v1:analysis",
+    ]
+    assert keys_no_grant[13] == "task.delivery_expiry_v1:general"
+    assert keys_no_grant[14].startswith("task.delivery_expiry_record_v1:")
+    assert keys_no_grant[15:18] == [
+        "task.delivery_expiry_v1:general",
+        "task.delivery_expiry_v1:research",
+        "task.delivery_expiry_v1:analysis",
     ]
     assert "" not in keys_no_grant
 
@@ -472,18 +515,14 @@ async def test_atomic_claim_task_never_passes_empty_lua_keys() -> None:
     await gateway.atomic_claim_task("task-1", claim_with_grant, grant=grant, now=now)
 
     call_args_grant = gateway._client.eval.call_args.args
-    assert call_args_grant[1] == 8
-    keys_with_grant = list(call_args_grant[2 : 2 + 8])
-    assert keys_with_grant == [
-        "task.status:task-1",
-        "task.claim:task-1",
-        "task.fence:task-1",
-        "task.required_capability:task-1",
-        "task.continuation_latest:task-1",
-        "task.authority:task-1",
-        "task.claim_deadline:task-1",
-        "task.authority_grant:task-1:grant-1",
-    ]
+    assert call_args_grant[1] == 18
+    keys_with_grant = list(call_args_grant[2 : 2 + 18])
+    assert keys_with_grant[:7] == keys_no_grant[:7]
+    assert keys_with_grant[7] == "task.authority_grant:task-1:grant-1"
+    assert keys_with_grant[8:13] == keys_no_grant[8:13]
+    assert keys_with_grant[13] == "task.delivery_expiry_v1:research"
+    assert keys_with_grant[14] == keys_no_grant[14]
+    assert keys_with_grant[15:18] == keys_no_grant[15:18]
     assert "" not in keys_with_grant
 
 
@@ -551,6 +590,118 @@ def test_claim_task_lua_declares_stable_seven_required_keys_plus_optional_grant(
         "local grant_key = KEYS[8]"
     )
     assert expected_header in CLAIM_TASK_LUA
+
+
+@pytest.mark.anyio
+async def test_delegation_acceptance_eval_keys_are_explicit_and_ordered() -> None:
+    gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
+    now = datetime.now(UTC).isoformat()
+    artifact = SimpleNamespace(
+        producing_task_id="parent-1",
+        artifact_id="artifact-1",
+        artifact_version=1,
+    )
+    child_input = lambda task_id: SimpleNamespace(
+        task_id=task_id,
+        artifact_references=(artifact,),
+        to_json=lambda: "{}",
+    )
+    hint = lambda task_id: SimpleNamespace(task_id=task_id, to_json=lambda: "{}")
+
+    gateway._client.eval = AsyncMock(return_value=["OK", "{}"])
+    proposal = SimpleNamespace(
+        child_task_id="child-single",
+        proposal_id="proposal-single",
+        delegation_grant_id="grant-1",
+        assignment_id="assignment-1",
+        runtime_principal_id="principal-1",
+        proposal_fingerprint="fingerprint",
+        delegation_decision_id="decision-1",
+        child_claim_deadline="2099-01-01T00:00:00Z",
+        bound_agent_id="agent-1",
+        to_json=lambda: "{}",
+    )
+    await gateway.accept_delegation_proposal(
+        "parent-1",
+        proposal,
+        child_input("child-single"),
+        SimpleNamespace(
+            continuation_version=1,
+            input_version=1,
+            to_json=lambda: "{}",
+        ),
+        SimpleNamespace(assignment_id="assignment-1", to_json=lambda: "{}"),
+        hint("child-single"),
+        expected_fencing_epoch=1,
+        now=now,
+    )
+    single_call = gateway._client.eval.call_args.args
+    assert single_call[0] == ACCEPT_DELEGATION_LUA
+    assert single_call[1] == 27
+    assert single_call[2 + 23 : 2 + 27] == (
+        "task.claimable_v1:general",
+        "task.claimable_v1:research",
+        "task.claimable_v1:analysis",
+        "task.claimable_sequence_v1:analysis",
+    )
+    assert "local claimable_general_key = KEYS[24]" in ACCEPT_DELEGATION_LUA
+    assert "local claimable_sequence_key = KEYS[27]" in ACCEPT_DELEGATION_LUA
+
+    gateway._client.eval = AsyncMock(return_value=["OK", "{}"])
+    children = ("child-z", "child-a")
+    wave_proposal = SimpleNamespace(
+        proposal_id="proposal-wave",
+        wave_id="wave-1",
+        assignment_id="assignment-1",
+        runtime_principal_id="principal-1",
+        bound_agent_id="agent-1",
+        proposal_fingerprint="fingerprint",
+        delegation_grant_id="grant-1",
+        delegation_decision_id="decision-1",
+        child_claim_deadline="2099-01-01T00:00:00Z",
+        required_child_task_ids=tuple(sorted(children)),
+        proposed_child_task_ids=children,
+        to_json=lambda: "{}",
+    )
+    accepted_wave = SimpleNamespace(
+        wave_id="wave-1",
+        required_child_task_ids=tuple(sorted(children)),
+        barrier_policy="WAIT_ALL",
+        required_success_count=None,
+        required_success_fraction=None,
+        to_json=lambda: "{}",
+    )
+    await gateway.accept_delegation_wave(
+        "parent-1",
+        wave_proposal,
+        accepted_wave,
+        [child_input(task_id) for task_id in children],
+        SimpleNamespace(
+            required_child_task_ids=tuple(sorted(children)),
+            wave_id="wave-1",
+            parent_task_id="parent-1",
+            continuation_version=2,
+            version=2,
+            input_version=1,
+            to_json=lambda: "{}",
+        ),
+        SimpleNamespace(assignment_id="assignment-1", to_json=lambda: "{}"),
+        [hint(task_id) for task_id in children],
+        expected_fencing_epoch=1,
+        now=now,
+    )
+    wave_call = gateway._client.eval.call_args.args
+    assert wave_call[0] == ACCEPT_DELEGATION_WAVE_LUA
+    assert wave_call[1] == 49
+    assert wave_call[2 + 45 : 2 + 49] == (
+        "task.claimable_v1:general",
+        "task.claimable_v1:research",
+        "task.claimable_v1:analysis",
+        "task.claimable_sequence_v1:analysis",
+    )
+    assert "local claimable_general_key = KEYS[46]" in ACCEPT_DELEGATION_WAVE_LUA
+    assert "local claimable_sequence_key = KEYS[49]" in ACCEPT_DELEGATION_WAVE_LUA
+    await gateway.aclose()
 
 
 def test_service_requirements_pin_exact_redis_version() -> None:
@@ -759,11 +910,9 @@ def test_create_app_fails_closed_for_unauthenticated_test_config() -> None:
 
 
 def test_claim_task_lua_grant_key_uses_explicit_type_check() -> None:
-    assert (
-        'local has_grant_key = (type(grant_key) == "string" and grant_key ~= "")'
-        in CLAIM_TASK_LUA
-    )
-    assert "grant_key ~= nil" not in CLAIM_TASK_LUA
+    assert "local grant_expected = ARGV[16]" in CLAIM_TASK_LUA
+    assert "local has_grant_key = grant_expected == '1'" in CLAIM_TASK_LUA
+    assert "grant_expected ~= '0' and grant_expected ~= '1'" in CLAIM_TASK_LUA
 
 
 def test_api_module_import_has_no_redis_side_effect(
@@ -801,3 +950,407 @@ def test_api_lazy_binding_caches_app_and_resolves_module_attribute() -> None:
             mock_create.assert_called_once_with()
     finally:
         api_module._default_app = previous
+
+
+@pytest.mark.anyio
+async def test_remaining_high_risk_wrappers_preserve_eval_key_and_argv_layouts() -> None:
+    gateway = RedisGateway("redis://localhost:6379/0", allow_unauthenticated_local_test=True)
+    now = "2026-12-01T00:00:00.000000Z"
+    exp_past = "2026-11-30T23:59:00.000000Z"
+    exp_future = "2026-12-01T00:05:00.000000Z"
+    task_id = "task-layout-1"
+    parent_id = "parent-layout-1"
+    child_id = "child-layout-1"
+    wave_id = "wave-layout-1"
+
+    try:
+        # 1. register_root_task -> REGISTER_ROOT_TASK_LUA (8 keys, 8 ARGV)
+        task = TaskRequested(
+            task_id=task_id,
+            root_task_id=task_id,
+            parent_task_id=None,
+            prompt="Layout pin",
+            created_at=now,
+            version=2,
+        )
+        gateway._client.eval = AsyncMock(return_value="OK")
+        await gateway.register_root_task(task, required_capability="research")
+        assert gateway._client.eval.await_count == 1
+        call = gateway._client.eval.call_args.args
+        assert call[0] == REGISTER_ROOT_TASK_LUA
+        assert call[1] == 8
+        reg_legacy_keys = (
+            f"task.registration:{task_id}",
+            f"task.status:{task_id}",
+            f"task.lineage:{task_id}",
+            f"task.input:{task_id}:1",
+            f"task.authority:{task_id}",
+            f"task.required_capability:{task_id}",
+        )
+        reg_reach_keys = (
+            pending_dispatch_index_key("research"),
+            pending_dispatch_record_key(task_id),
+        )
+        assert call[2 : 2 + 8] == reg_legacy_keys + reg_reach_keys
+        assert len(call[10:]) == 8
+        assert call[10 + 5] == task_id
+        assert "local capability_key = KEYS[6]" in REGISTER_ROOT_TASK_LUA
+        assert "local intent_index_key = KEYS[7]" in REGISTER_ROOT_TASK_LUA
+        assert "local intent_record_key = KEYS[8]" in REGISTER_ROOT_TASK_LUA
+
+        # 2. dispatch -> ROOT_DISPATCH_LUA (13 keys, 8 ARGV)
+        gateway._client.eval = AsyncMock(return_value=[b"DISPATCHED", b"1"])
+        await gateway.dispatch(task, "agent.tasks.research", capability="research")
+        assert gateway._client.eval.await_count == 1
+        call = gateway._client.eval.call_args.args
+        assert call[0] == ROOT_DISPATCH_LUA
+        assert call[1] == 13
+        expected_dispatch_keys = (
+            f"task.status:{task_id}",
+            f"task.required_capability:{task_id}",
+            pending_dispatch_record_key(task_id),
+            claimable_work_index_key("general"),
+            claimable_work_index_key("research"),
+            claimable_work_index_key("analysis"),
+            claimable_work_sequence_key("general"),
+            claimable_work_sequence_key("research"),
+            claimable_work_sequence_key("analysis"),
+            pending_dispatch_index_key("general"),
+            pending_dispatch_index_key("research"),
+            pending_dispatch_index_key("analysis"),
+            "agent.tasks.research",
+        )
+        assert call[2 : 2 + 13] == expected_dispatch_keys
+        assert len(call[15:]) == 8
+        assert call[15] == task_id
+        assert call[16] == "research"
+        assert call[20] == str(MAX_CLAIMABLE_SEQUENCE)
+        assert "local sequence_research_key = KEYS[8]" in ROOT_DISPATCH_LUA
+        assert "local delivery_key = KEYS[13]" in ROOT_DISPATCH_LUA
+
+        # 3. mark_root_dispatch_failed -> ROOT_DISPATCH_FAILED_LUA (9 keys, 2 ARGV)
+        gateway._client.eval = AsyncMock(return_value=[b"FAILED"])
+        await gateway.mark_root_dispatch_failed(task_id)
+        assert gateway._client.eval.await_count == 1
+        call = gateway._client.eval.call_args.args
+        assert call[0] == ROOT_DISPATCH_FAILED_LUA
+        assert call[1] == 9
+        expected_fail_keys = (
+            f"task.status:{task_id}",
+            f"task.required_capability:{task_id}",
+            pending_dispatch_record_key(task_id),
+            pending_dispatch_index_key("general"),
+            pending_dispatch_index_key("research"),
+            pending_dispatch_index_key("analysis"),
+            claimable_work_index_key("general"),
+            claimable_work_index_key("research"),
+            claimable_work_index_key("analysis"),
+        )
+        assert call[2 : 2 + 9] == expected_fail_keys
+        assert len(call[11:]) == 2
+        assert call[11] == task_id
+        assert "local claimable_analysis_key = KEYS[9]" in ROOT_DISPATCH_FAILED_LUA
+
+        # 4. _eval_claim_resumed_v2 -> CLAIM_TASK_LUA (18 keys, 16 ARGV; stale peek fallback)
+        from agent_contracts import ClaimedUnacknowledgedDelivery
+
+        resumed_claim = ActiveClaim(
+            task_id=task_id,
+            root_task_id=task_id,
+            assignment_id="asg-v2",
+            claim_id="claim-v2",
+            turn_id="turn-v2",
+            request_id="req-v2",
+            runtime_principal_id="principal-research-1",
+            bound_agent_id="research-agent-1",
+            assigned_capability="research",
+            execution_kind="resumed_continuation",
+            proof_digest="digest",
+            fencing_epoch=2,
+            prior_claimable_status="resumable",
+            continuation_version=2,
+            claimed_at=now,
+            delivery_expires_at=exp_future,
+        )
+        delivery = ClaimedUnacknowledgedDelivery(
+            version=1,
+            task_id=task_id,
+            assignment_id="asg-v2",
+            fencing_epoch=2,
+            delivery_expires_at=exp_future,
+            prior_claimable_status="resumable",
+            required_capability="research",
+            continuation_version=2,
+        )
+        d_member = delivery_expiry_member(task_id, "asg-v2", 2)
+        gateway._client.type = AsyncMock(return_value="string")
+        gateway._client.get = AsyncMock(return_value=None)  # missing/stale continuation -> _missing
+        gateway._client.eval = AsyncMock(return_value=["OK"])
+        await gateway._eval_claim_resumed_v2(
+            clean_task_id=task_id,
+            claim=resumed_claim,
+            now_iso=now,
+            working_status_json="{}",
+            claim_payload="{}",
+            expected_continuation_version=2,
+            is_root=True,
+            delivery=delivery,
+            delivery_member=d_member,
+            delivery_score=999,
+        )
+        assert gateway._client.eval.await_count == 1
+        call = gateway._client.eval.call_args.args
+        assert call[0] == CLAIM_TASK_LUA
+        assert call[1] == 18
+        v2_prefix_keys = (
+            f"task.status:{task_id}",
+            f"task.claim:{task_id}",
+            f"task.fence:{task_id}",
+            f"task.required_capability:{task_id}",
+            f"task.continuation_latest:{task_id}",
+            f"task.authority:{task_id}",
+            f"task.claim_deadline:{task_id}",
+            f"task.authority_grant:{task_id}:unused",
+            f"task.continuation:{task_id}:2",
+            f"task.delegation_wave_resolution:{task_id}:_missing",
+        )
+        v2_reach_keys = (
+            claimable_work_index_key("general"),
+            claimable_work_index_key("research"),
+            claimable_work_index_key("analysis"),
+            delivery_expiry_index_key("research"),
+            delivery_expiry_record_key(task_id, "asg-v2", 2),
+            delivery_expiry_index_key("general"),
+            delivery_expiry_index_key("research"),
+            delivery_expiry_index_key("analysis"),
+        )
+        assert call[2 : 2 + 18] == v2_prefix_keys + v2_reach_keys
+        assert len(call[20:]) == 16
+        assert call[20] == task_id
+        assert call[20 + 7] == "2"
+        assert call[20 + 8] == "research"
+        assert call[20 + 9] == "resumed_continuation"
+        assert call[20 + 11] == "2"
+        assert call[20 + 13] == d_member
+        assert call[20 + 15] == "0"
+        assert "local delivery_expiry_analysis_key = KEYS[18]" in CLAIM_TASK_LUA
+
+        # 5. acknowledge_claim -> ACKNOWLEDGE_CLAIM_LUA (4 keys, 5 ARGV)
+        gateway._client.eval = AsyncMock(return_value=["OK", resumed_claim.to_json()])
+        await gateway.acknowledge_claim(
+            task_id, "asg-v2", "principal-research-1", now, execution_expires_at=exp_future
+        )
+        assert gateway._client.eval.await_count == 1
+        call = gateway._client.eval.call_args.args
+        assert call[0] == ACKNOWLEDGE_CLAIM_LUA
+        assert call[1] == 4
+        assert call[2 : 2 + 4] == (
+            f"task.claim:{task_id}",
+            delivery_expiry_index_key("general"),
+            delivery_expiry_index_key("research"),
+            delivery_expiry_index_key("analysis"),
+        )
+        assert len(call[6:]) == 5
+        assert call[6:8] == ("asg-v2", "principal-research-1")
+        assert call[10] == task_id
+        assert "local delivery_analysis_key = KEYS[4]" in ACKNOWLEDGE_CLAIM_LUA
+
+        # 6. expire_delivery_lease -> EXPIRE_DELIVERY_LEASE_LUA (12 keys, 2 ARGV)
+        gateway._client.eval = AsyncMock(return_value=["EXPIRED"])
+        assert await gateway.expire_delivery_lease(task_id, now=now)
+        assert gateway._client.eval.await_count == 1
+        call = gateway._client.eval.call_args.args
+        assert call[0] == EXPIRE_DELIVERY_LEASE_LUA
+        assert call[1] == 12
+        assert call[2 : 2 + 12] == (
+            f"task.claim:{task_id}",
+            f"task.status:{task_id}",
+            claimable_work_index_key("general"),
+            claimable_work_index_key("research"),
+            claimable_work_index_key("analysis"),
+            claimable_work_sequence_key("general"),
+            claimable_work_sequence_key("research"),
+            claimable_work_sequence_key("analysis"),
+            delivery_expiry_index_key("general"),
+            delivery_expiry_index_key("research"),
+            delivery_expiry_index_key("analysis"),
+            f"task.required_capability:{task_id}",
+        )
+        assert len(call[14:]) == 2
+        assert call[14:16] == (now, task_id)
+        assert "local required_capability_key = KEYS[12]" in EXPIRE_DELIVERY_LEASE_LUA
+
+        # 7. transition_expired_claim (root) -> TRANSITION_EXPIRED_CLAIM_LUA (10 keys, 5 ARGV)
+        ack_root_claim = ActiveClaim(
+            task_id=task_id,
+            root_task_id=task_id,
+            assignment_id="asg-root-exp",
+            claim_id="claim-root-exp",
+            turn_id="turn-root-exp",
+            request_id="req-root-exp",
+            runtime_principal_id="principal-research-1",
+            bound_agent_id="research-agent-1",
+            assigned_capability="research",
+            execution_kind="initial",
+            proof_digest="digest",
+            fencing_epoch=1,
+            prior_claimable_status="pending",
+            claimed_at=exp_past,
+            delivery_expires_at=exp_past,
+            state="acknowledged",
+            acknowledged_at=exp_past,
+            execution_expires_at=exp_past,
+        )
+        exp_record = ClaimExpiryRecord(
+            task_id=task_id,
+            claim_id="claim-root-exp",
+            assignment_id="asg-root-exp",
+            principal_id="principal-research-1",
+            bound_agent_id="research-agent-1",
+            execution_kind="initial",
+            expired_fencing_epoch=1,
+            acknowledged_at=exp_past,
+            execution_expires_at=exp_past,
+            expired_at=now,
+            prior_claimable_status="pending",
+        )
+        gateway.get_active_claim = AsyncMock(return_value=ack_root_claim)  # type: ignore[method-assign]
+        gateway._client.eval = AsyncMock(return_value=["OK", exp_record.to_json()])
+        await gateway.transition_expired_claim(task_id, now=now)
+        assert gateway._client.eval.await_count == 1
+        call = gateway._client.eval.call_args.args
+        assert call[0] == TRANSITION_EXPIRED_CLAIM_LUA
+        assert call[1] == 10
+        assert call[2 : 2 + 10] == (
+            f"task.status:{task_id}",
+            f"task.claim:{task_id}",
+            f"task.fence:{task_id}",
+            f"task.claim_expiry:{task_id}",
+            f"task.outcome:{task_id}",
+            f"task.result:{task_id}",
+            "agent.events",
+            claimable_work_index_key("general"),
+            claimable_work_index_key("research"),
+            claimable_work_index_key("analysis"),
+        )
+        assert len(call[12:]) == 5
+        assert call[12:14] == (task_id, now)
+        assert "local claimable_analysis_key = KEYS[10]" in TRANSITION_EXPIRED_CLAIM_LUA
+
+        # 8. _transition_wave_child_expired_claim -> TRANSITION_WAVE_CHILD_EXPIRED_CLAIM_LUA
+        cont_v2 = TaskContinuationV2(
+            parent_task_id=parent_id,
+            wave_id=wave_id,
+            required_child_task_ids=(child_id, f"{child_id}-2"),
+            created_at=now,
+            updated_at=now,
+            input_version=1,
+            continuation_capability="research",
+            stage="incorporate_analysis_child",
+            control_fields={},
+            artifact_references=(),
+            continuation_version=2,
+            state="active",
+            wave_resolution=None,
+        )
+        gateway.get_continuation = AsyncMock(return_value=cont_v2)  # type: ignore[method-assign]
+        gateway._client.eval = AsyncMock(return_value=["OK", exp_record.to_json()])
+        await gateway._transition_wave_child_expired_claim(
+            clean_task=child_id,
+            clean_parent=parent_id,
+            now_iso=now,
+            expiry_record=exp_record,
+            recovery_status_json="{}",
+            event_payload="{}",
+        )
+        assert gateway._client.eval.await_count == 1
+        call = gateway._client.eval.call_args.args
+        assert call[0] == TRANSITION_WAVE_CHILD_EXPIRED_CLAIM_LUA
+        assert call[1] == 18
+        assert call[2 : 2 + 18] == (
+            f"task.status:{child_id}",
+            f"task.claim:{child_id}",
+            f"task.fence:{child_id}",
+            f"task.claim_expiry:{child_id}",
+            f"task.outcome:{child_id}",
+            f"task.result:{child_id}",
+            "agent.events",
+            f"task.lineage:{child_id}",
+            f"task.child_completion:{child_id}",
+            f"task.status:{parent_id}",
+            f"task.children:{parent_id}",
+            f"task.continuation:{parent_id}:2",
+            f"task.continuation_latest:{parent_id}",
+            f"task.delegation_wave:{parent_id}:{wave_id}",
+            f"task.delegation_wave_resolution:{parent_id}:{wave_id}",
+            claimable_work_index_key("general"),
+            claimable_work_index_key("research"),
+            claimable_work_index_key("analysis"),
+        )
+        assert len(call[20:]) == 7
+        assert call[20:24] == (child_id, parent_id, wave_id, now)
+        assert "local claimable_analysis_key = KEYS[18]" in TRANSITION_WAVE_CHILD_EXPIRED_CLAIM_LUA
+
+        # 9. _resolve_wave_child_expired_claim -> RESOLVE_WAVE_CHILD_EXPIRED_CLAIM_LUA
+        rec_cmd = RecoveryDecisionCommand(
+            recovery_decision_id="rec-wc-layout",
+            task_id=child_id,
+            expired_claim_id="claim-wc",
+            expired_assignment_id="asg-wc",
+            expired_fencing_epoch=1,
+            disposition="restore_claimable",
+        )
+        rec_record = RecoveryDecisionRecord(
+            recovery_decision_id="rec-wc-layout",
+            task_id=child_id,
+            expired_claim_id="claim-wc",
+            expired_assignment_id="asg-wc",
+            expired_fencing_epoch=1,
+            disposition="restore_claimable",
+            prior_status="pending",
+            restored_status="pending",
+            operator_principal_id="operator-1",
+            resolved_at=now,
+            semantic_fingerprint=rec_cmd.semantic_fingerprint(),
+        )
+        gateway._client.eval = AsyncMock(return_value=["OK", rec_record.to_json(), "pending"])
+        await gateway._resolve_wave_child_expired_claim(
+            command=rec_cmd,
+            clean_task=child_id,
+            clean_parent=parent_id,
+            clean_dec_id="rec-wc-layout",
+            decision_rec=rec_record,
+            fp=rec_cmd.semantic_fingerprint(),
+            restored_status_json="{}",
+        )
+        assert gateway._client.eval.await_count == 1
+        call = gateway._client.eval.call_args.args
+        assert call[0] == RESOLVE_WAVE_CHILD_EXPIRED_CLAIM_LUA
+        assert call[1] == 20
+        assert call[2 : 2 + 20] == (
+            f"task.status:{child_id}",
+            f"task.claim:{child_id}",
+            f"task.fence:{child_id}",
+            f"task.claim_expiry:{child_id}",
+            f"task.recovery_decision:{child_id}:rec-wc-layout",
+            f"task.outcome:{child_id}",
+            f"task.lineage:{child_id}",
+            f"task.child_completion:{child_id}",
+            f"task.status:{parent_id}",
+            f"task.children:{parent_id}",
+            f"task.continuation:{parent_id}:2",
+            f"task.continuation_latest:{parent_id}",
+            f"task.delegation_wave:{parent_id}:{wave_id}",
+            f"task.delegation_wave_resolution:{parent_id}:{wave_id}",
+            f"task.recovery_decisions:{child_id}",
+            f"task.required_capability:{child_id}",
+            claimable_work_index_key("general"),
+            claimable_work_index_key("research"),
+            claimable_work_index_key("analysis"),
+            claimable_work_sequence_key("analysis"),
+        )
+        assert len(call[22:]) == 11
+        assert call[22:26] == (child_id, parent_id, wave_id, "rec-wc-layout")
+        assert "local sequence_analysis_key = KEYS[20]" in RESOLVE_WAVE_CHILD_EXPIRED_CLAIM_LUA
+    finally:
+        await gateway.aclose()

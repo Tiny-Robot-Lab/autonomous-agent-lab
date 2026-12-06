@@ -387,7 +387,7 @@ class SubmitTask:
                     )
                     return message
                 except Exception:
-                    await self._task_store.update_status(message.task_id, "dispatch_failed")
+                    await self._task_store.mark_root_dispatch_failed(message.task_id)
                     raise
 
             # Preserve backward compatibility only where required for older isolated test doubles
@@ -396,7 +396,7 @@ class SubmitTask:
                 try:
                     await self._queue.enqueue(message, resolved_capability, target=target)
                 except Exception:
-                    await self._task_store.update_status(message.task_id, "dispatch_failed")
+                    await self._task_store.mark_root_dispatch_failed(message.task_id)
                     raise
                 await self._task_store.update_status(message.task_id, "pending")
                 return message
@@ -438,7 +438,7 @@ class SubmitTask:
                 try:
                     await self._queue.enqueue(message, resolved_capability)
                 except Exception:
-                    await self._task_store.update_status(message.task_id, "dispatch_failed")
+                    await self._task_store.mark_root_dispatch_failed(message.task_id)
                     raise
                 await self._task_store.update_status(message.task_id, "pending")
                 return message
@@ -453,7 +453,7 @@ class SubmitTask:
                     )
                     return message
                 except Exception:
-                    await self._task_store.update_status(message.task_id, "dispatch_failed")
+                    await self._task_store.mark_root_dispatch_failed(message.task_id)
                     raise
 
         raise RuntimeError("No task queue configured for legacy enqueue")
@@ -1540,6 +1540,7 @@ class AcceptDelegationWave:
                 proposal_fingerprint=fp,
                 delegation_grant_id=claim.delegation_grant_id,
                 required_child_task_ids=sorted_child_ids,
+                proposed_child_task_ids=tuple(child_ids),
                 barrier_policy=accepted_wave.barrier_policy,
                 required_success_fraction=accepted_wave.required_success_fraction,
                 required_success_count=accepted_wave.required_success_count,
@@ -1558,8 +1559,6 @@ class AcceptDelegationWave:
                 )
                 for child_id, item in zip(child_ids, request.items, strict=True)
             ]
-            # Order child inputs and wake-up hints canonically by child_task_id
-            child_inputs.sort(key=lambda ti: ti.task_id)
             wake_up_hints = [
                 WakeUpHint(
                     hint_id=f"hint-{uuid4()}",
@@ -2119,7 +2118,9 @@ class EvaluateExpiry:
                         status="recovery_required",
                         expiry_record=expiry_record,
                     )
-                except (ClaimTimeoutConflictError, WaveAlreadyResolvedError):
+                except (ClaimTimeoutConflictError, WaveAlreadyResolvedError, ClaimNotFoundError):
+                    # ClaimNotFoundError: a concurrent authoritative transition removed
+                    # the active claim between the read above and this transition.
                     cur_status = await self._task_store.get_status(clean_task_id, now=now_iso) or status
                     if cur_status == "recovery_required":
                         expiry_record = await self._task_store.get_claim_expiry(clean_task_id)

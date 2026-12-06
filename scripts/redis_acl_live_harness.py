@@ -265,17 +265,24 @@ class LiveRedisAclCluster:
             else:
                 cluster._start_redis_container(admin_hash_file)
             if publish_host_port:
-                port_result = _run_docker(
-                    ["docker", "port", cluster.redis_container, "6379/tcp"]
-                )
-                match = re.fullmatch(r"127\.0\.0\.1:(\d+)\s*", port_result.stdout)
-                if match is None:
-                    raise HarnessError("Disposable Redis host port was not loopback-bound")
-                cluster.host_port = int(match.group(1))
+                cluster._refresh_published_host_port()
             return cluster
         except BaseException:
             cluster.cleanup()
             raise
+
+    def _refresh_published_host_port(self) -> None:
+        """Read the loopback host port Docker currently publishes for Redis.
+
+        Docker may assign a different ephemeral host port when the container
+        restarts, so every start or restart of a published-port cluster must
+        refresh it rather than retaining a stale value.
+        """
+        port_result = _run_docker(["docker", "port", self.redis_container, "6379/tcp"])
+        match = re.fullmatch(r"127\.0\.0\.1:(\d+)\s*", port_result.stdout)
+        if match is None:
+            raise HarnessError("Disposable Redis host port was not loopback-bound")
+        self.host_port = int(match.group(1))
 
     @property
     def redis_url(self) -> str:
@@ -556,6 +563,8 @@ class LiveRedisAclCluster:
         else:
             _run_docker(["docker", "restart", self.redis_container], timeout=60)
         self._wait_until_healthy()
+        if self.publish_host_port:
+            self._refresh_published_host_port()
 
     def recreate_redis(self) -> None:
         if self.compose_file is not None:

@@ -14,6 +14,7 @@ from agent_contracts import (
     CONTINUATION_V2_STATE_RELEASED,
     MAX_CLAIMABLE_READ_LIMIT,
     MAX_CLAIMABLE_SEQUENCE,
+    MAX_REACHABILITY_READ_LIMIT,
     MAX_WAVE_CHILDREN,
     MIN_WAVE_CHILDREN,
     AcceptedDelegationWave,
@@ -22,6 +23,7 @@ from agent_contracts import (
     AssignmentCompletionRecord,
     AssignmentYieldRecord,
     ClaimableWorkCandidate,
+    ClaimedUnacknowledgedDelivery,
     ClaimExpiryRecord,
     CompletionCommand,
     CompletionRecord,
@@ -31,6 +33,7 @@ from agent_contracts import (
     DelegationWaveProposalRecord,
     FallbackTransition,
     InferenceExecutionTelemetry,
+    PendingDispatchIntent,
     RecoveryDecisionCommand,
     RecoveryDecisionRecord,
     RedisConnectionConfig,
@@ -62,8 +65,10 @@ from agent_contracts import (
     normalize_canonical_utc_timestamp,
     normalize_required_capability,
     resolve_client_connection_kwargs,
+    timestamp_to_epoch_microseconds,
     validate_claimable_read_limit,
     validate_claimable_task_id,
+    validate_reachability_read_limit,
 )
 from redis.exceptions import AuthenticationError, NoPermissionError, ResponseError
 
@@ -85,6 +90,9 @@ from orchestrator.application.ports import (
     FencingEpochRaceError,
     GrantAlreadyConsumedError,
     InvalidClaimProofError,
+    ReachabilityRecordConflictError,
+    ReachabilityRecordCorruptionError,
+    ReachabilityRecordWriteError,
     RecoveryConflictError,
     RecoveryPreconditionFailedError,
     TaskAlreadyClaimedError,
@@ -119,6 +127,12 @@ from orchestrator.domain.task import (
 from orchestrator.infrastructure.redis_keys import (
     claimable_work_index_key,
     claimable_work_sequence_key,
+    decode_delivery_expiry_member,
+    delivery_expiry_index_key,
+    delivery_expiry_member,
+    delivery_expiry_record_key,
+    pending_dispatch_index_key,
+    pending_dispatch_record_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -209,6 +223,77 @@ def _decode_claimable_script_value(raw: Any) -> str:
     raise ClaimableWorkIndexCorruptionError(
         "Claimable-work Redis script returned an invalid response"
     )
+
+
+def _decode_reachability_text(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability metadata contains invalid UTF-8"
+            ) from exc
+    if isinstance(raw, str):
+        return raw
+    raise ReachabilityRecordCorruptionError(
+        "Reachability metadata has an invalid Redis response type"
+    )
+
+
+def _decode_reachability_response(raw: Any) -> tuple[str, tuple[Any, ...]]:
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ReachabilityRecordCorruptionError(
+            "Reachability Redis script returned an invalid response"
+        )
+    code = _decode_reachability_text(raw[0])
+    return code, tuple(raw[1:])
+
+
+def _raise_reachability_script_error(code: str) -> None:
+    if code.startswith("CORRUPT_"):
+        raise ReachabilityRecordCorruptionError(
+            f"Reachability metadata corruption detected ({code})"
+        )
+    if code == "CONFLICT":
+        raise ReachabilityRecordConflictError(
+            "Reachability identity is already bound to different semantics"
+        )
+    if code == "WRITE_FAILED":
+        raise ReachabilityRecordWriteError(
+            "Reachability metadata update failed without retaining a partial record"
+        )
+    raise ReachabilityRecordCorruptionError(
+        "Reachability Redis script returned an unexpected result"
+    )
+
+
+def _parse_reachability_score(raw: Any) -> int:
+    if isinstance(raw, bytes):
+        try:
+            value = raw.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability index score is not ASCII"
+            ) from exc
+    elif isinstance(raw, str):
+        value = raw
+    elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        value = str(raw)
+    else:
+        raise ReachabilityRecordCorruptionError(
+            "Reachability index score has an invalid type"
+        )
+    try:
+        score = Decimal(value)
+    except InvalidOperation as exc:
+        raise ReachabilityRecordCorruptionError(
+            "Reachability index score is not numeric"
+        ) from exc
+    if not score.is_finite() or score != score.to_integral_value() or score < 0:
+        raise ReachabilityRecordCorruptionError(
+            "Reachability index score is outside the supported integer range"
+        )
+    return int(score)
 
 
 _TRACE_STREAM_ID_PATTERN = re.compile(r"\d+-\d+")
@@ -516,6 +601,262 @@ end
 return {'REMOVED', redis.call('ZREM', index_key, ARGV[1])}
 """
 
+ESTABLISH_PENDING_DISPATCH_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_id = ARGV[1]
+local record = ARGV[2]
+local index_type = redis.call('TYPE', index_key)['ok']
+local record_type = redis.call('TYPE', record_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+if record_type ~= 'none' and record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+
+local score = redis.call('ZSCORE', index_key, task_id)
+local existing = redis.call('GET', record_key)
+if score and not existing then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+if existing and not score then
+    if existing ~= record then
+        return {'CONFLICT'}
+    end
+    return {'RETIRED'}
+end
+if existing then
+    if existing ~= record then
+        return {'CONFLICT'}
+    end
+    if tonumber(score) ~= 0 then
+        return {'CORRUPT_INDEX_SCORE'}
+    end
+    return {'EXISTS'}
+end
+
+local added = redis.pcall('ZADD', index_key, 'NX', '0', task_id)
+if type(added) == 'table' and added.err then
+    return {'WRITE_FAILED'}
+end
+if added ~= 1 then
+    return {'CORRUPT_INDEX_STATE'}
+end
+local set_result = redis.pcall('SET', record_key, record)
+if type(set_result) == 'table' and set_result.err then
+    redis.pcall('ZREM', index_key, task_id)
+    return {'WRITE_FAILED'}
+end
+return {'CREATED'}
+"""
+
+CLEAR_PENDING_DISPATCH_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_id = ARGV[1]
+local expected_record = ARGV[2]
+local index_type = redis.call('TYPE', index_key)['ok']
+local record_type = redis.call('TYPE', record_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+if record_type ~= 'none' and record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+
+local score = redis.call('ZSCORE', index_key, task_id)
+local record = redis.call('GET', record_key)
+if not score and not record then
+    return {'ABSENT'}
+end
+if not score then
+    if record ~= expected_record then
+        return {'CONFLICT'}
+    end
+    return {'ABSENT'}
+end
+if not record then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+if record ~= expected_record then
+    return {'CONFLICT'}
+end
+if tonumber(score) ~= 0 then
+    return {'CORRUPT_INDEX_SCORE'}
+end
+
+local removed = redis.pcall('ZREM', index_key, task_id)
+if type(removed) == 'table' and removed.err then
+    return {'WRITE_FAILED'}
+end
+if removed ~= 1 then
+    return {'CORRUPT_INDEX_STATE'}
+end
+return {'REMOVED'}
+"""
+
+READ_PENDING_DISPATCH_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_id = ARGV[1]
+local index_type = redis.call('TYPE', index_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+local score = redis.call('ZSCORE', index_key, task_id)
+if not score then
+    return {'ABSENT'}
+end
+if tonumber(score) ~= 0 then
+    return {'CORRUPT_INDEX_SCORE'}
+end
+local record_type = redis.call('TYPE', record_key)['ok']
+if record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+local record = redis.call('GET', record_key)
+if not record then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+return {'OK', record}
+"""
+
+ESTABLISH_DELIVERY_EXPIRY_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_member = ARGV[1]
+local record = ARGV[2]
+local deadline_score = tonumber(ARGV[3])
+local index_type = redis.call('TYPE', index_key)['ok']
+local record_type = redis.call('TYPE', record_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+if record_type ~= 'none' and record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+if not deadline_score or deadline_score < 1 or math.floor(deadline_score) ~= deadline_score then
+    return {'CORRUPT_DEADLINE'}
+end
+
+local score = redis.call('ZSCORE', index_key, task_member)
+local existing = redis.call('GET', record_key)
+if score and not existing then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+if existing and not score then
+    if existing ~= record then
+        return {'CONFLICT'}
+    end
+    return {'RETIRED'}
+end
+if existing then
+    if existing ~= record then
+        return {'CONFLICT'}
+    end
+    if tonumber(score) ~= deadline_score then
+        return {'CORRUPT_INDEX_SCORE'}
+    end
+    return {'EXISTS'}
+end
+
+local added = redis.pcall('ZADD', index_key, 'NX', ARGV[3], task_member)
+if type(added) == 'table' and added.err then
+    return {'WRITE_FAILED'}
+end
+if added ~= 1 then
+    return {'CORRUPT_INDEX_STATE'}
+end
+local set_result = redis.pcall('SET', record_key, record)
+if type(set_result) == 'table' and set_result.err then
+    redis.pcall('ZREM', index_key, task_member)
+    return {'WRITE_FAILED'}
+end
+return {'CREATED'}
+"""
+
+CLEAR_DELIVERY_EXPIRY_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local task_member = ARGV[1]
+local expected_record = ARGV[2]
+local expected_score = tonumber(ARGV[3])
+local index_type = redis.call('TYPE', index_key)['ok']
+local record_type = redis.call('TYPE', record_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+if record_type ~= 'none' and record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+
+local score = redis.call('ZSCORE', index_key, task_member)
+local record = redis.call('GET', record_key)
+if not score and not record then
+    return {'ABSENT'}
+end
+if not score then
+    if record ~= expected_record then
+        return {'CONFLICT'}
+    end
+    return {'ABSENT'}
+end
+if not record then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+if record ~= expected_record then
+    return {'CONFLICT'}
+end
+if not expected_score or tonumber(score) ~= expected_score then
+    return {'CORRUPT_INDEX_SCORE'}
+end
+
+local removed = redis.pcall('ZREM', index_key, task_member)
+if type(removed) == 'table' and removed.err then
+    return {'WRITE_FAILED'}
+end
+if removed ~= 1 then
+    return {'CORRUPT_INDEX_STATE'}
+end
+return {'REMOVED'}
+"""
+
+READ_DUE_DELIVERY_EXPIRIES_LUA = """
+local index_key = KEYS[1]
+local record_key = KEYS[2]
+local now_score = tonumber(ARGV[1])
+if not now_score then
+    return {'CORRUPT_DEADLINE'}
+end
+local index_type = redis.call('TYPE', index_key)['ok']
+if index_type ~= 'none' and index_type ~= 'zset' then
+    return {'CORRUPT_INDEX_TYPE'}
+end
+local task_member = ARGV[2]
+local score = redis.call('ZSCORE', index_key, task_member)
+if not score then
+    return {'ABSENT'}
+end
+local numeric_score = tonumber(score)
+if not numeric_score or numeric_score < 1 or
+   math.floor(numeric_score) ~= numeric_score then
+    return {'CORRUPT_INDEX_SCORE'}
+end
+if numeric_score > now_score then
+    return {'NOT_DUE'}
+end
+local record_type = redis.call('TYPE', record_key)['ok']
+if record_type ~= 'string' then
+    return {'CORRUPT_RECORD_TYPE'}
+end
+local record = redis.call('GET', record_key)
+if not record then
+    return {'CORRUPT_INDEX_RECORD_MISMATCH'}
+end
+return {'OK', score, record}
+"""
+
 
 REGISTER_ROOT_TASK_LUA = """
 local marker_key = KEYS[1]
@@ -524,6 +865,8 @@ local lineage_key = KEYS[3]
 local input_key = KEYS[4]
 local authority_key = KEYS[5]
 local capability_key = KEYS[6]
+local intent_index_key = KEYS[7]
+local intent_record_key = KEYS[8]
 
 local marker_payload = ARGV[1]
 local initial_status_json = ARGV[2]
@@ -532,6 +875,25 @@ local input_json = ARGV[4]
 local authority_json = ARGV[5]
 local expected_task_id = ARGV[6]
 local capability_json = ARGV[7]
+local intent_payload = ARGV[8]
+
+local record_keys = {
+    marker_key, status_key, lineage_key, input_key, authority_key, capability_key
+}
+for _, key in ipairs(record_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'string' then
+        return 'CORRUPT_RECORD_TYPE'
+    end
+end
+local intent_index_type = redis.call('TYPE', intent_index_key)['ok']
+local intent_record_type = redis.call('TYPE', intent_record_key)['ok']
+if intent_index_type ~= 'none' and intent_index_type ~= 'zset' then
+    return 'CORRUPT_INTENT_INDEX_TYPE'
+end
+if intent_record_type ~= 'none' and intent_record_type ~= 'string' then
+    return 'CORRUPT_INTENT_RECORD_TYPE'
+end
 
 local exists_marker = redis.call('EXISTS', marker_key)
 local exists_status = redis.call('EXISTS', status_key)
@@ -539,14 +901,41 @@ local exists_lineage = redis.call('EXISTS', lineage_key)
 local exists_input = redis.call('EXISTS', input_key)
 local exists_authority = redis.call('EXISTS', authority_key)
 local exists_capability = redis.call('EXISTS', capability_key)
+local intent_score = redis.call('ZSCORE', intent_index_key, expected_task_id)
+local existing_intent = redis.call('GET', intent_record_key)
+
+if intent_score and not existing_intent then
+    return 'CORRUPT_INTENT_INDEX_RECORD_MISMATCH'
+end
+if existing_intent and existing_intent ~= intent_payload then
+    return 'CONFLICT'
+end
 
 if exists_marker == 0 and exists_status == 0 and exists_lineage == 0 and exists_input == 0 and exists_authority == 0 and exists_capability == 0 then
+    if intent_score or existing_intent then
+        return 'CONFLICT'
+    end
     redis.call('SET', marker_key, marker_payload)
     redis.call('SET', status_key, initial_status_json)
     redis.call('SET', lineage_key, lineage_json)
     redis.call('SET', input_key, input_json)
     redis.call('SET', authority_key, authority_json)
     redis.call('SET', capability_key, capability_json)
+    local status_ok, initial_status = pcall(cjson.decode, initial_status_json)
+    if status_ok and type(initial_status) == 'table' and initial_status['status'] == 'pending_dispatch' then
+        local added = redis.pcall('ZADD', intent_index_key, 'NX', '0', expected_task_id)
+        if type(added) == 'table' and added.err then
+            return 'INTENT_WRITE_FAILED'
+        end
+        if added ~= 1 then
+            return 'CORRUPT_INTENT_INDEX_STATE'
+        end
+        local set_result = redis.pcall('SET', intent_record_key, intent_payload)
+        if type(set_result) == 'table' and set_result.err then
+            redis.pcall('ZREM', intent_index_key, expected_task_id)
+            return 'INTENT_WRITE_FAILED'
+        end
+    end
     return 'OK'
 end
 
@@ -560,6 +949,19 @@ if exists_marker == 1 and exists_status == 1 and exists_lineage == 1 and exists_
         local cur_status = redis.call('GET', status_key)
         local ok, status_tbl = pcall(cjson.decode, cur_status)
         if ok and type(status_tbl) == 'table' and status_tbl['task_id'] == expected_task_id and type(status_tbl['status']) == 'string' then
+            if existing_intent and existing_intent ~= intent_payload then
+                return 'CONFLICT'
+            end
+            if intent_score and (tonumber(intent_score) ~= 0 or existing_intent ~= intent_payload) then
+                return 'CORRUPT_INTENT_INDEX_STATE'
+            end
+            if status_tbl['status'] == 'pending_dispatch' then
+                if not intent_score or existing_intent ~= intent_payload then
+                    return 'CORRUPT_INTENT_INDEX_STATE'
+                end
+            elseif intent_score then
+                return 'CORRUPT_INTENT_INDEX_STATE'
+            end
             return 'IDEMPOTENT'
         end
     end
@@ -567,6 +969,345 @@ if exists_marker == 1 and exists_status == 1 and exists_lineage == 1 and exists_
 end
 
 return 'PARTIAL_CONFLICT'
+"""
+
+ROOT_DISPATCH_LUA = """
+local status_key = KEYS[1]
+local capability_key = KEYS[2]
+local intent_record_key = KEYS[3]
+local claimable_general_key = KEYS[4]
+local claimable_research_key = KEYS[5]
+local claimable_analysis_key = KEYS[6]
+local sequence_general_key = KEYS[7]
+local sequence_research_key = KEYS[8]
+local sequence_analysis_key = KEYS[9]
+local intent_general_key = KEYS[10]
+local intent_research_key = KEYS[11]
+local intent_analysis_key = KEYS[12]
+local delivery_key = KEYS[13]
+
+local task_id = ARGV[1]
+local requested_capability = ARGV[2]
+local intent_general = ARGV[3]
+local intent_research = ARGV[4]
+local intent_analysis = ARGV[5]
+local max_sequence = tonumber(ARGV[6])
+local status_payload = ARGV[7]
+local queue_payload = ARGV[8]
+
+local status_type = redis.call('TYPE', status_key)['ok']
+local capability_type = redis.call('TYPE', capability_key)['ok']
+local intent_record_type = redis.call('TYPE', intent_record_key)['ok']
+if status_type ~= 'string' or capability_type ~= 'string' or intent_record_type ~= 'string' then
+    return {'CORRUPT_REQUIRED_RECORD'}
+end
+
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(claimable_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+
+local status_ok, status_tbl = pcall(cjson.decode, redis.call('GET', status_key))
+if not status_ok or type(status_tbl) ~= 'table' or status_tbl['task_id'] ~= task_id or
+   type(status_tbl['status']) ~= 'string' then
+    return {'CORRUPT_STATUS'}
+end
+local capability_ok, capability_tbl = pcall(cjson.decode, redis.call('GET', capability_key))
+if not capability_ok or type(capability_tbl) ~= 'table' or
+   capability_tbl['version'] ~= 1 or capability_tbl['task_id'] ~= task_id then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+local capability = capability_tbl['required_capability']
+if capability ~= 'general' and capability ~= 'research' and capability ~= 'analysis' then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+if capability ~= requested_capability then
+    return {'CAPABILITY_MISMATCH'}
+end
+
+local claimable_index_key = claimable_general_key
+local sequence_key = sequence_general_key
+local intent_index_key = intent_general_key
+local expected_intent = intent_general
+local other_claimable_keys = {claimable_research_key, claimable_analysis_key}
+if capability == 'research' then
+    claimable_index_key = claimable_research_key
+    sequence_key = sequence_research_key
+    intent_index_key = intent_research_key
+    expected_intent = intent_research
+    other_claimable_keys = {claimable_general_key, claimable_analysis_key}
+elseif capability == 'analysis' then
+    claimable_index_key = claimable_analysis_key
+    sequence_key = sequence_analysis_key
+    intent_index_key = intent_analysis_key
+    expected_intent = intent_analysis
+    other_claimable_keys = {claimable_general_key, claimable_research_key}
+end
+
+local intent_index_type = redis.call('TYPE', intent_index_key)['ok']
+if intent_index_type ~= 'none' and intent_index_type ~= 'zset' then
+    return {'CORRUPT_INTENT_INDEX_TYPE'}
+end
+local intent_score = redis.call('ZSCORE', intent_index_key, task_id)
+local intent_raw = redis.call('GET', intent_record_key)
+if intent_raw ~= expected_intent then
+    return {'CORRUPT_INTENT_RECORD'}
+end
+if status_tbl['status'] == 'pending_dispatch' then
+    if not intent_score or tonumber(intent_score) ~= 0 then
+        return {'CORRUPT_INTENT_INDEX_STATE'}
+    end
+    for _, key in ipairs(claimable_keys) do
+        if redis.call('ZSCORE', key, task_id) then
+            return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+        end
+    end
+    local sequence_type = redis.call('TYPE', sequence_key)['ok']
+    if sequence_type ~= 'none' and sequence_type ~= 'string' then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+    end
+    local sequence_raw = redis.call('GET', sequence_key)
+    local current_sequence = 0
+    if sequence_raw then
+        if not string.match(sequence_raw, '^%d+$') or
+           (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+        current_sequence = tonumber(sequence_raw)
+        if not current_sequence or current_sequence < 0 or current_sequence > max_sequence or
+           math.floor(current_sequence) ~= current_sequence then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+    end
+    if current_sequence >= max_sequence then
+        return {'SEQUENCE_OVERFLOW'}
+    end
+    local delivery_type = redis.call('TYPE', delivery_key)['ok']
+    if delivery_type ~= 'none' and delivery_type ~= 'list' then
+        return {'CORRUPT_DELIVERY_QUEUE_TYPE'}
+    end
+    local next_sequence = string.format('%.0f', current_sequence + 1)
+    local sequence_result
+    local added
+    if capability == 'general' then
+        sequence_result = redis.pcall('SET', sequence_general_key, next_sequence)
+        if type(sequence_result) == 'table' and sequence_result.err then
+            return {'SEQUENCE_WRITE_FAILED'}
+        end
+        added = redis.pcall(
+            'ZADD', claimable_general_key, 'NX', next_sequence, task_id
+        )
+    elseif capability == 'research' then
+        sequence_result = redis.pcall('SET', sequence_research_key, next_sequence)
+        if type(sequence_result) == 'table' and sequence_result.err then
+            return {'SEQUENCE_WRITE_FAILED'}
+        end
+        added = redis.pcall(
+            'ZADD', claimable_research_key, 'NX', next_sequence, task_id
+        )
+    else
+        sequence_result = redis.pcall('SET', sequence_analysis_key, next_sequence)
+        if type(sequence_result) == 'table' and sequence_result.err then
+            return {'SEQUENCE_WRITE_FAILED'}
+        end
+        added = redis.pcall(
+            'ZADD', claimable_analysis_key, 'NX', next_sequence, task_id
+        )
+    end
+    if type(sequence_result) == 'table' and sequence_result.err then
+        return {'SEQUENCE_WRITE_FAILED'}
+    end
+    if type(added) == 'table' and added.err then
+        return {'MEMBERSHIP_WRITE_FAILED'}
+    end
+    if added ~= 1 then
+        return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+    end
+    local status_result = redis.pcall('SET', status_key, status_payload)
+    if type(status_result) == 'table' and status_result.err then
+        if capability == 'general' then
+            redis.pcall('ZREM', claimable_general_key, task_id)
+        elseif capability == 'research' then
+            redis.pcall('ZREM', claimable_research_key, task_id)
+        else
+            redis.pcall('ZREM', claimable_analysis_key, task_id)
+        end
+        return {'STATUS_WRITE_FAILED'}
+    end
+    local removed_intent
+    if capability == 'general' then
+        removed_intent = redis.pcall('ZREM', intent_general_key, task_id)
+    elseif capability == 'research' then
+        removed_intent = redis.pcall('ZREM', intent_research_key, task_id)
+    else
+        removed_intent = redis.pcall('ZREM', intent_analysis_key, task_id)
+    end
+    if type(removed_intent) == 'table' and removed_intent.err then
+        return {'INTENT_CLEAR_FAILED'}
+    end
+    if removed_intent ~= 1 then
+        return {'CORRUPT_INTENT_INDEX_STATE'}
+    end
+    local pushed = redis.pcall('RPUSH', delivery_key, queue_payload)
+    if type(pushed) == 'table' and pushed.err then
+        return {'DELIVERY_WRITE_FAILED'}
+    end
+    return {'DISPATCHED', next_sequence}
+elseif status_tbl['status'] == 'pending' then
+    if intent_score then
+        return {'CORRUPT_INTENT_INDEX_STATE'}
+    end
+    local sequence_type = redis.call('TYPE', sequence_key)['ok']
+    if sequence_type ~= 'none' and sequence_type ~= 'string' then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+    end
+    local membership_score = redis.call('ZSCORE', claimable_index_key, task_id)
+    if not membership_score then
+        return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+    end
+    local numeric_score = tonumber(membership_score)
+    if not numeric_score or numeric_score < 1 or numeric_score > max_sequence or
+       math.floor(numeric_score) ~= numeric_score then
+        return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+    end
+    for _, key in ipairs(other_claimable_keys) do
+        if redis.call('ZSCORE', key, task_id) then
+            return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+        end
+    end
+    local delivery_type = redis.call('TYPE', delivery_key)['ok']
+    if delivery_type ~= 'none' and delivery_type ~= 'list' then
+        return {'CORRUPT_DELIVERY_QUEUE_TYPE'}
+    end
+    local pushed = redis.pcall('RPUSH', delivery_key, queue_payload)
+    if type(pushed) == 'table' and pushed.err then
+        return {'DELIVERY_WRITE_FAILED'}
+    end
+    return {'REPLAYED'}
+end
+return {'INVALID_STATUS'}
+"""
+
+ROOT_DISPATCH_FAILED_LUA = """
+local status_key = KEYS[1]
+local capability_key = KEYS[2]
+local intent_record_key = KEYS[3]
+local intent_general_key = KEYS[4]
+local intent_research_key = KEYS[5]
+local intent_analysis_key = KEYS[6]
+local claimable_general_key = KEYS[7]
+local claimable_research_key = KEYS[8]
+local claimable_analysis_key = KEYS[9]
+
+local task_id = ARGV[1]
+local failed_status = ARGV[2]
+
+if redis.call('TYPE', status_key)['ok'] ~= 'string' or
+   redis.call('TYPE', capability_key)['ok'] ~= 'string' or
+   redis.call('TYPE', intent_record_key)['ok'] ~= 'string' then
+    return {'CORRUPT_REQUIRED_RECORD'}
+end
+local intent_keys = {intent_general_key, intent_research_key, intent_analysis_key}
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(intent_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'zset' then
+        return {'CORRUPT_INTENT_INDEX_TYPE'}
+    end
+end
+for _, key in ipairs(claimable_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+
+local status_ok, status_tbl = pcall(cjson.decode, redis.call('GET', status_key))
+if not status_ok or type(status_tbl) ~= 'table' or status_tbl['task_id'] ~= task_id or
+   type(status_tbl['status']) ~= 'string' then
+    return {'CORRUPT_STATUS'}
+end
+local capability_ok, capability_tbl = pcall(cjson.decode, redis.call('GET', capability_key))
+if not capability_ok or type(capability_tbl) ~= 'table' or
+   capability_tbl['version'] ~= 1 or capability_tbl['task_id'] ~= task_id then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+local capability = capability_tbl['required_capability']
+local intent_index_key = nil
+if capability == 'general' then
+    intent_index_key = intent_general_key
+elseif capability == 'research' then
+    intent_index_key = intent_research_key
+elseif capability == 'analysis' then
+    intent_index_key = intent_analysis_key
+else
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+
+local intent_ok, intent_tbl = pcall(cjson.decode, redis.call('GET', intent_record_key))
+if not intent_ok or type(intent_tbl) ~= 'table' or intent_tbl['version'] ~= 1 or
+   intent_tbl['task_id'] ~= task_id or intent_tbl['required_capability'] ~= capability then
+    return {'CORRUPT_INTENT_RECORD'}
+end
+local active_score = redis.call('ZSCORE', intent_index_key, task_id)
+if active_score and tonumber(active_score) ~= 0 then
+    return {'CORRUPT_INTENT_INDEX_STATE'}
+end
+if status_tbl['status'] == 'pending_dispatch' and not active_score then
+    return {'CORRUPT_INTENT_INDEX_STATE'}
+end
+if status_tbl['status'] ~= 'pending_dispatch' and status_tbl['status'] ~= 'dispatch_failed' then
+    return {'INVALID_STATUS'}
+end
+
+local changed = status_tbl['status'] == 'pending_dispatch'
+if changed then
+    local status_result = redis.pcall('SET', status_key, failed_status)
+    if type(status_result) == 'table' and status_result.err then
+        return {'STATUS_WRITE_FAILED'}
+    end
+end
+local removed_intent_general = redis.pcall('ZREM', intent_general_key, task_id)
+if type(removed_intent_general) == 'table' and removed_intent_general.err then
+    return {'INTENT_CLEAR_FAILED'}
+end
+local removed_intent_research = redis.pcall('ZREM', intent_research_key, task_id)
+if type(removed_intent_research) == 'table' and removed_intent_research.err then
+    return {'INTENT_CLEAR_FAILED'}
+end
+local removed_intent_analysis = redis.pcall('ZREM', intent_analysis_key, task_id)
+if type(removed_intent_analysis) == 'table' and removed_intent_analysis.err then
+    return {'INTENT_CLEAR_FAILED'}
+end
+local removed_claimable_general = redis.pcall(
+    'ZREM', claimable_general_key, task_id
+)
+if type(removed_claimable_general) == 'table' and removed_claimable_general.err then
+    return {'MEMBERSHIP_CLEAR_FAILED'}
+end
+local removed_claimable_research = redis.pcall(
+    'ZREM', claimable_research_key, task_id
+)
+if type(removed_claimable_research) == 'table' and removed_claimable_research.err then
+    return {'MEMBERSHIP_CLEAR_FAILED'}
+end
+local removed_claimable_analysis = redis.pcall(
+    'ZREM', claimable_analysis_key, task_id
+)
+if type(removed_claimable_analysis) == 'table' and removed_claimable_analysis.err then
+    return {'MEMBERSHIP_CLEAR_FAILED'}
+end
+if changed then
+    return {'FAILED'}
+end
+return {'REPLAYED'}
 """
 
 REGISTER_CHILD_TASK_LUA = """
@@ -828,6 +1569,14 @@ local deadline_key = KEYS[7]
 local grant_key = KEYS[8]
 local continuation_key = KEYS[9]
 local wave_resolution_key = KEYS[10]
+local claimable_general_key = KEYS[11]
+local claimable_research_key = KEYS[12]
+local claimable_analysis_key = KEYS[13]
+local delivery_expiry_index_key = KEYS[14]
+local delivery_expiry_record_key = KEYS[15]
+local delivery_expiry_general_key = KEYS[16]
+local delivery_expiry_research_key = KEYS[17]
+local delivery_expiry_analysis_key = KEYS[18]
 
 local task_id = ARGV[1]
 local now_iso = ARGV[2]
@@ -841,6 +1590,10 @@ local requested_capability = ARGV[9]
 local execution_kind = ARGV[10]
 local is_root = ARGV[11]
 local exp_cont_ver = tonumber(ARGV[12])
+local delivery_expiry_payload = ARGV[13]
+local delivery_expiry_member = ARGV[14]
+local delivery_expiry_score = tonumber(ARGV[15])
+local grant_expected = ARGV[16]
 
 -- =============================================================================
 -- PHASE 1: Reads and Validations (Strictly Read-Only, Zero Mutations)
@@ -868,11 +1621,14 @@ if redis.call('EXISTS', capability_key) == 0 then
 end
 local cur_cap_raw = redis.call('GET', capability_key)
 local ok_cap, cap_tbl = pcall(cjson.decode, cur_cap_raw)
-if not ok_cap or type(cap_tbl) ~= 'table' then
+if not ok_cap or type(cap_tbl) ~= 'table' or cap_tbl['version'] ~= 1 or
+   cap_tbl['task_id'] ~= task_id then
     return {'CORRUPT_REQUIRED_CAPABILITY'}
 end
 local task_required_cap = cap_tbl['required_capability']
-if type(task_required_cap) ~= 'string' or task_required_cap == '' then
+if type(task_required_cap) ~= 'string' or
+   (task_required_cap ~= 'general' and task_required_cap ~= 'research' and
+    task_required_cap ~= 'analysis') then
     return {'CORRUPT_REQUIRED_CAPABILITY'}
 end
 if task_required_cap ~= requested_capability then
@@ -882,6 +1638,8 @@ end
 -- 4. Existing claim JSON is valid and structurally complete
 local effective_status = cur_status
 local has_expired_claim = false
+local superseded_assignment_id = nil
+local superseded_fencing_epoch = nil
 
 if redis.call('EXISTS', claim_key) == 1 then
     local cur_claim_raw = redis.call('GET', claim_key)
@@ -910,13 +1668,21 @@ if redis.call('EXISTS', claim_key) == 1 then
     if type(c_expires_at) ~= 'string' or c_expires_at == '' then
         return {'CORRUPT_CLAIM'}
     end
-    if type(c_fencing_epoch) ~= 'number' or c_fencing_epoch < 1 or math.floor(c_fencing_epoch) ~= c_fencing_epoch then
+    if cur_claim['task_id'] ~= task_id or type(c_fencing_epoch) ~= 'number' or
+       c_fencing_epoch < 1 or c_fencing_epoch > 9007199254740991 or
+       math.floor(c_fencing_epoch) ~= c_fencing_epoch then
         return {'CORRUPT_CLAIM'}
     end
     if type(c_state) ~= 'string' or (c_state ~= 'claimed_unacknowledged' and c_state ~= 'acknowledged') then
         return {'CORRUPT_CLAIM'}
     end
     if c_prior_status ~= nil and c_prior_status ~= 'pending' and c_prior_status ~= 'resumable' then
+        return {'CORRUPT_CLAIM'}
+    end
+    local c_assigned_capability = cur_claim['assigned_capability']
+    if c_assigned_capability ~= nil and
+       (type(c_assigned_capability) ~= 'string' or
+        (c_assigned_capability ~= 'general' and c_assigned_capability ~= 'research' and c_assigned_capability ~= 'analysis')) then
         return {'CORRUPT_CLAIM'}
     end
 
@@ -937,6 +1703,8 @@ if redis.call('EXISTS', claim_key) == 1 then
             else
                 has_expired_claim = true
                 effective_status = resolved_prior
+                superseded_assignment_id = c_assignment_id
+                superseded_fencing_epoch = c_fencing_epoch
             end
         end
     else
@@ -944,9 +1712,14 @@ if redis.call('EXISTS', claim_key) == 1 then
         if c_state == 'claimed_unacknowledged' and c_expires_at <= now_iso then
             has_expired_claim = true
             effective_status = resolved_prior
+            superseded_assignment_id = c_assignment_id
+            superseded_fencing_epoch = c_fencing_epoch
         else
             return {'ALREADY_CLAIMED', cur_claim_raw}
         end
+    end
+    if has_expired_claim and c_assigned_capability ~= task_required_cap then
+        return {'CORRUPT_CLAIM'}
     end
 end
 
@@ -1094,9 +1867,12 @@ if cur_fence + 1 ~= expected_epoch then
 end
 
 -- 9. Grant key and payload pairing: both absent/empty or both present/nonempty
-local has_grant_key = (type(grant_key) == "string" and grant_key ~= "")
+local has_grant_key = grant_expected == '1'
 local has_grant_payload = (grant_payload ~= nil and grant_payload ~= '')
 
+if grant_expected ~= '0' and grant_expected ~= '1' then
+    return {'CORRUPT_GRANT_INPUT'}
+end
 if execution_kind == 'resumed_continuation' then
     if has_grant_payload then
         return {'CORRUPT_GRANT_INPUT'}
@@ -1222,9 +1998,105 @@ if type(working_status_json) ~= 'string' or working_status_json == '' then
     return {'CORRUPT_STATUS_INPUT'}
 end
 
+-- Reachability metadata is preflighted after canonical claim replay so replay
+-- returns remain read-only and never become a repair operation.
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(claimable_keys) do
+    local key_type = redis.call('TYPE', key)['ok']
+    if key_type ~= 'none' and key_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+local delivery_index_type = redis.call('TYPE', delivery_expiry_index_key)['ok']
+local delivery_record_type = redis.call('TYPE', delivery_expiry_record_key)['ok']
+if delivery_index_type ~= 'none' and delivery_index_type ~= 'zset' then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_TYPE'}
+end
+if has_expired_claim then
+    for _, key in ipairs({delivery_expiry_general_key, delivery_expiry_research_key, delivery_expiry_analysis_key}) do
+        local key_type = redis.call('TYPE', key)['ok']
+        if key_type ~= 'none' and key_type ~= 'zset' then
+            return {'CORRUPT_DELIVERY_EXPIRY_INDEX_TYPE'}
+        end
+    end
+end
+if delivery_record_type ~= 'none' and delivery_record_type ~= 'string' then
+    return {'CORRUPT_DELIVERY_EXPIRY_RECORD_TYPE'}
+end
+if type(delivery_expiry_payload) ~= 'string' or delivery_expiry_payload == '' or
+   type(delivery_expiry_member) ~= 'string' or delivery_expiry_member == '' or
+   not delivery_expiry_score or delivery_expiry_score < 1 or
+   math.floor(delivery_expiry_score) ~= delivery_expiry_score then
+    return {'CORRUPT_DELIVERY_EXPIRY_INPUT'}
+end
+local delivery_score = redis.call('ZSCORE', delivery_expiry_index_key, delivery_expiry_member)
+local existing_delivery_raw = redis.call('GET', delivery_expiry_record_key)
+if delivery_score and not existing_delivery_raw then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_RECORD_MISMATCH'}
+end
+if existing_delivery_raw then
+    local ok_delivery, existing_delivery = pcall(cjson.decode, existing_delivery_raw)
+    if not ok_delivery or type(existing_delivery) ~= 'table' or
+       existing_delivery['version'] ~= 1 or existing_delivery['task_id'] ~= task_id or
+       type(existing_delivery['assignment_id']) ~= 'string' or
+       type(existing_delivery['fencing_epoch']) ~= 'number' or
+       type(existing_delivery['delivery_expires_at']) ~= 'string' or
+       type(existing_delivery['prior_claimable_status']) ~= 'string' or
+       type(existing_delivery['required_capability']) ~= 'string' then
+        return {'CORRUPT_DELIVERY_EXPIRY_RECORD'}
+    end
+    if existing_delivery_raw ~= delivery_expiry_payload then
+        return {'CONFLICTING_DELIVERY_EXPIRY_INCARNATION'}
+    end
+    if not delivery_score or tonumber(delivery_score) ~= delivery_expiry_score then
+        return {'CORRUPT_DELIVERY_EXPIRY_INDEX_STATE'}
+    end
+    return {'CONFLICTING_DELIVERY_EXPIRY_INCARNATION'}
+end
+if delivery_score then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_RECORD_MISMATCH'}
+end
+local delivery_ok, delivery_tbl = pcall(cjson.decode, delivery_expiry_payload)
+if not delivery_ok or type(delivery_tbl) ~= 'table' or
+   delivery_tbl['version'] ~= 1 or delivery_tbl['task_id'] ~= task_id or
+   delivery_tbl['assignment_id'] ~= cand_claim['assignment_id'] or
+   delivery_tbl['fencing_epoch'] ~= expected_epoch or
+   delivery_tbl['delivery_expires_at'] ~= cand_claim['delivery_expires_at'] or
+   delivery_tbl['prior_claimable_status'] ~= effective_status or
+   delivery_tbl['required_capability'] ~= task_required_cap then
+    return {'CORRUPT_DELIVERY_EXPIRY_INPUT'}
+end
+if effective_status == 'resumable' then
+    if delivery_tbl['continuation_version'] ~= exp_cont_ver then
+        return {'CORRUPT_DELIVERY_EXPIRY_INPUT'}
+    end
+elseif delivery_tbl['continuation_version'] ~= cjson.null then
+    return {'CORRUPT_DELIVERY_EXPIRY_INPUT'}
+end
+
 -- =============================================================================
 -- PHASE 2: State Commit (Atomic Mutations; No Failures Permitted After First Mutation)
 -- =============================================================================
+
+-- Establish delivery-expiry tracking before authoritative mutation so an
+-- expected tracker write rejection cannot leave a successful-looking claim.
+local delivery_added = redis.pcall(
+    'ZADD', delivery_expiry_index_key, 'NX', tostring(delivery_expiry_score),
+    delivery_expiry_member
+)
+if type(delivery_added) == 'table' and delivery_added.err then
+    return {'DELIVERY_EXPIRY_WRITE_FAILED'}
+end
+if delivery_added ~= 1 then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_STATE'}
+end
+local delivery_set = redis.pcall('SET', delivery_expiry_record_key, delivery_expiry_payload)
+if type(delivery_set) == 'table' and delivery_set.err then
+    redis.pcall('ZREM', delivery_expiry_index_key, delivery_expiry_member)
+    return {'DELIVERY_EXPIRY_WRITE_FAILED'}
+end
 
 -- 1. Advance fencing epoch (First mutating command in successful path)
 redis.call('SET', fence_key, tostring(expected_epoch))
@@ -1235,10 +2107,54 @@ redis.call('SET', status_key, working_status_json)
 -- 3. Store active claim (replaces any previous claim, expired or otherwise)
 redis.call('SET', claim_key, claim_payload)
 
+if has_expired_claim and superseded_assignment_id and superseded_fencing_epoch then
+    local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    local encoded_task = {}
+    local task_bytes = {}
+    for i = 1, #task_id do task_bytes[#task_bytes + 1] = string.byte(task_id, i) end
+    local i = 1
+    while i <= #task_bytes do
+        local b0 = task_bytes[i] or 0
+        local b1 = task_bytes[i + 1] or 0
+        local b2 = task_bytes[i + 2] or 0
+        local val = (b0 * 65536) + (b1 * 256) + b2
+        encoded_task[#encoded_task + 1] = string.sub(alphabet, math.floor(val / 262144) + 1, math.floor(val / 262144) + 1)
+        encoded_task[#encoded_task + 1] = string.sub(alphabet, math.floor((val % 262144) / 4096) + 1, math.floor((val % 262144) / 4096) + 1)
+        if i + 1 <= #task_bytes then encoded_task[#encoded_task + 1] = string.sub(alphabet, math.floor((val % 4096) / 64) + 1, math.floor((val % 4096) / 64) + 1) end
+        if i + 2 <= #task_bytes then encoded_task[#encoded_task + 1] = string.sub(alphabet, (val % 64) + 1, (val % 64) + 1) end
+        i = i + 3
+    end
+    local encoded_assignment = {}
+    local assignment_bytes = {}
+    for j = 1, #superseded_assignment_id do assignment_bytes[#assignment_bytes + 1] = string.byte(superseded_assignment_id, j) end
+    local j = 1
+    while j <= #assignment_bytes do
+        local b0 = assignment_bytes[j] or 0
+        local b1 = assignment_bytes[j + 1] or 0
+        local b2 = assignment_bytes[j + 2] or 0
+        local val = (b0 * 65536) + (b1 * 256) + b2
+        encoded_assignment[#encoded_assignment + 1] = string.sub(alphabet, math.floor(val / 262144) + 1, math.floor(val / 262144) + 1)
+        encoded_assignment[#encoded_assignment + 1] = string.sub(alphabet, math.floor((val % 262144) / 4096) + 1, math.floor((val % 262144) / 4096) + 1)
+        if j + 1 <= #assignment_bytes then encoded_assignment[#encoded_assignment + 1] = string.sub(alphabet, math.floor((val % 4096) / 64) + 1, math.floor((val % 4096) / 64) + 1) end
+        if j + 2 <= #assignment_bytes then encoded_assignment[#encoded_assignment + 1] = string.sub(alphabet, (val % 64) + 1, (val % 64) + 1) end
+        j = j + 3
+    end
+    local superseded_member = table.concat(encoded_task) .. '.' .. table.concat(encoded_assignment) .. '.' .. string.format('%.0f', superseded_fencing_epoch)
+    redis.call('ZREM', delivery_expiry_general_key, superseded_member)
+    redis.call('ZREM', delivery_expiry_research_key, superseded_member)
+    redis.call('ZREM', delivery_expiry_analysis_key, superseded_member)
+end
+
 -- 4. Store authority grant if present
 if has_grant then
     redis.call('SET', grant_key, grant_payload)
 end
+
+-- Membership is derived only: missing removals are expected and all three
+-- fixed partitions are cleaned without reading candidates or sequence keys.
+redis.call('ZREM', claimable_general_key, task_id)
+redis.call('ZREM', claimable_research_key, task_id)
+redis.call('ZREM', claimable_analysis_key, task_id)
 
 return {'OK', tostring(expected_epoch)}
 """
@@ -1267,6 +2183,10 @@ local child_input_key = KEYS[20]
 local child_deadline_key = KEYS[21]
 local child_fence_key = KEYS[22]
 local hint_queue_key = KEYS[23]
+local claimable_general_key = KEYS[24]
+local claimable_research_key = KEYS[25]
+local claimable_analysis_key = KEYS[26]
+local claimable_sequence_key = KEYS[27]
 
 local parent_task_id = ARGV[1]
 local proposal_id = ARGV[2]
@@ -1292,6 +2212,7 @@ local pre_serialized_continuation_json = ARGV[21]
 local pre_serialized_parent_status_json = ARGV[22]
 local pre_serialized_yield_json = ARGV[23]
 local pre_serialized_hint_json = ARGV[24]
+local max_claimable_sequence = tonumber(ARGV[25])
 
 -- =============================================================================
 -- PHASE 1: Strictly Read-Only Validations (Zero Mutations)
@@ -1317,6 +2238,11 @@ if redis.call('EXISTS', proposal_key) == 1 then
     else
         return {'PROPOSAL_CONFLICT'}
     end
+end
+
+if child_task_id == '' or string.match(child_task_id, '^%s*$') or
+   string.len(child_task_id) > 256 then
+    return {'CORRUPT_CHILD_TASK_ID'}
 end
 
 -- 2. Validate Parent Task Existence & Status
@@ -1685,6 +2611,58 @@ if pinput['artifact_references'] ~= nil and type(pinput['artifact_references']) 
     return {'CORRUPT_PARENT_INPUT'}
 end
 
+-- 13. Validate candidate child records and claimable-work projection
+local ok_child_status, child_status = pcall(cjson.decode, pre_serialized_child_status_json)
+local ok_child_capability, child_capability = pcall(cjson.decode, pre_serialized_child_capability_json)
+if not ok_child_status or type(child_status) ~= 'table' or
+   child_status['task_id'] ~= child_task_id or child_status['status'] ~= 'pending' or
+   child_status['claim_deadline'] ~= child_deadline_iso then
+    return {'CORRUPT_CHILD_STATUS'}
+end
+if not ok_child_capability or type(child_capability) ~= 'table' or
+   child_capability['task_id'] ~= child_task_id or
+   child_capability['required_capability'] ~= 'analysis' or child_capability['version'] ~= 1 then
+    return {'CORRUPT_CHILD_CAPABILITY'}
+end
+
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(claimable_keys) do
+    local index_type = redis.call('TYPE', key)['ok']
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+    if redis.call('ZSCORE', key, child_task_id) then
+        return {'CHILD_ALREADY_CLAIMABLE'}
+    end
+end
+local sequence_type = redis.call('TYPE', claimable_sequence_key)['ok']
+if sequence_type ~= 'none' and sequence_type ~= 'string' then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+end
+if not max_claimable_sequence or max_claimable_sequence < 1 or
+   math.floor(max_claimable_sequence) ~= max_claimable_sequence then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+end
+local sequence_raw = redis.call('GET', claimable_sequence_key)
+local current_sequence = 0
+if sequence_raw then
+    if not string.match(sequence_raw, '^%d+$') or
+       (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    current_sequence = tonumber(sequence_raw)
+    if not current_sequence or current_sequence < 0 or
+       current_sequence > max_claimable_sequence or
+       math.floor(current_sequence) ~= current_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+end
+if current_sequence >= max_claimable_sequence then
+    return {'SEQUENCE_OVERFLOW'}
+end
+
 -- =============================================================================
 -- PHASE 2: Mechanically Non-Failing Writes (Atomic Commit)
 -- =============================================================================
@@ -1692,6 +2670,9 @@ redis.call('SET', proposal_key, pre_serialized_proposal_json)
 redis.call('SET', child_status_key, pre_serialized_child_status_json)
 redis.call('SET', child_lineage_key, pre_serialized_child_lineage_json)
 redis.call('SET', child_capability_key, pre_serialized_child_capability_json)
+local next_claimable_sequence = string.format('%.0f', current_sequence + 1)
+redis.call('SET', claimable_sequence_key, next_claimable_sequence)
+redis.call('ZADD', claimable_analysis_key, 'NX', next_claimable_sequence, child_task_id)
 redis.call('SET', child_input_key, pre_serialized_child_input_json)
 redis.call('SET', child_deadline_key, child_deadline_iso)
 redis.call('SET', child_fence_key, '0')
@@ -1760,6 +2741,10 @@ local art1_key = KEYS[42]
 local art2_key = KEYS[43]
 local art3_key = KEYS[44]
 local art4_key = KEYS[45]
+local claimable_general_key = KEYS[46]
+local claimable_research_key = KEYS[47]
+local claimable_analysis_key = KEYS[48]
+local claimable_sequence_key = KEYS[49]
 
 local parent_task_id = ARGV[1]
 local proposal_id = ARGV[2]
@@ -1821,6 +2806,7 @@ local c4_art_ver = tonumber(ARGV[52])
 
 local expected_frac_num_raw = ARGV[53]
 local expected_frac_den_raw = ARGV[54]
+local max_claimable_sequence = tonumber(ARGV[55])
 
 local function key_type(key)
     local t = redis.call('TYPE', key)
@@ -1899,7 +2885,8 @@ end
 local function validate_candidate_child(
     cid, expected_cid, status_json, lineage_json, cap_json, input_json, hint_json, art_id, art_ver_raw
 )
-    if type(cid) ~= 'string' or cid == '' or cid ~= expected_cid or cid == parent_task_id then
+    if type(cid) ~= 'string' or cid == '' or string.len(cid) > 256 or
+       string.match(cid, '^%s*$') or cid ~= expected_cid or cid == parent_task_id then
         return 'WAVE_CONSISTENCY_MISMATCH'
     end
     local art_ver = tonumber(art_ver_raw)
@@ -1968,6 +2955,32 @@ if redis.call('EXISTS', proposal_key) == 1 then
        type(s_children) ~= 'table' or #s_children < 2 or #s_children > 4 or
        type(s_deadline) ~= 'string' or s_deadline == '' then
         return {'CORRUPT_PROPOSAL'}
+    end
+
+    local s_proposed = stored['proposed_child_task_ids']
+    if s_proposed ~= nil and s_proposed ~= cjson.null then
+        if type(s_proposed) ~= 'table' or #s_proposed ~= #s_children then
+            return {'CORRUPT_PROPOSAL'}
+        end
+        local required_set = {}
+        for idx = 1, #s_children do
+            local cid = s_children[idx]
+            if type(cid) ~= 'string' or cid == '' or string.match(cid, '^%s*$') or
+               string.len(cid) > 256 or cid == parent_task_id or required_set[cid] then
+                return {'CORRUPT_PROPOSAL'}
+            end
+            required_set[cid] = true
+        end
+        local proposed_set = {}
+        for idx = 1, #s_proposed do
+            local cid = s_proposed[idx]
+            if type(cid) ~= 'string' or cid == '' or string.match(cid, '^%s*$') or
+               string.len(cid) > 256 or cid == parent_task_id or
+               not required_set[cid] or proposed_set[cid] then
+                return {'CORRUPT_PROPOSAL'}
+            end
+            proposed_set[cid] = true
+        end
     end
 
     local s_wave_key = 'task.delegation_wave:' .. parent_task_id .. ':' .. s_wave_id
@@ -2239,6 +3252,39 @@ for idx = 1, child_count do
         return {'WAVE_CONSISTENCY_MISMATCH'}
     end
 end
+local acceptance_child_ids = {}
+local proposed_child_ids = p_pre['proposed_child_task_ids']
+if proposed_child_ids == nil or proposed_child_ids == cjson.null then
+    for idx = 1, child_count do
+        acceptance_child_ids[idx] = p_pre['required_child_task_ids'][idx]
+    end
+else
+    if type(proposed_child_ids) ~= 'table' or #proposed_child_ids ~= child_count then
+        return {'WAVE_CONSISTENCY_MISMATCH'}
+    end
+    local required_child_set = {}
+    for idx = 1, child_count do
+        local required_id = p_pre['required_child_task_ids'][idx]
+        if type(required_id) ~= 'string' or required_id == '' or
+           string.len(required_id) > 256 or string.match(required_id, '^%s*$') or
+           required_child_set[required_id] then
+            return {'WAVE_CONSISTENCY_MISMATCH'}
+        end
+        required_child_set[required_id] = true
+    end
+    local seen_proposed_ids = {}
+    for idx = 1, child_count do
+        local proposed_id = proposed_child_ids[idx]
+        if type(proposed_id) ~= 'string' or proposed_id == '' or
+           string.len(proposed_id) > 256 or string.match(proposed_id, '^%s*$') or
+           proposed_id == parent_task_id or not required_child_set[proposed_id] or
+           seen_proposed_ids[proposed_id] then
+            return {'WAVE_CONSISTENCY_MISMATCH'}
+        end
+        seen_proposed_ids[proposed_id] = true
+        acceptance_child_ids[idx] = proposed_id
+    end
+end
 if barrier_policy == 'PARTIAL' then
     local req_sc = tonumber(req_success_count_raw)
     if not req_sc or req_sc < 1 or req_sc > child_count or w_pre['required_success_count'] ~= req_sc or p_pre['required_success_count'] ~= req_sc then
@@ -2250,18 +3296,18 @@ if not validate_fraction_value(w_pre['required_success_fraction'], barrier_polic
     return {'POLICY_BOUNDS_VIOLATION'}
 end
 
-local cand_err = validate_candidate_child(c1_id, w_pre['required_child_task_ids'][1], c1_status_json, c1_lineage_json, c1_cap_json, c1_input_json, c1_hint_json, c1_art_id, c1_art_ver)
+local cand_err = validate_candidate_child(c1_id, acceptance_child_ids[1], c1_status_json, c1_lineage_json, c1_cap_json, c1_input_json, c1_hint_json, c1_art_id, c1_art_ver)
 if cand_err then return {cand_err} end
-cand_err = validate_candidate_child(c2_id, w_pre['required_child_task_ids'][2], c2_status_json, c2_lineage_json, c2_cap_json, c2_input_json, c2_hint_json, c2_art_id, c2_art_ver)
+cand_err = validate_candidate_child(c2_id, acceptance_child_ids[2], c2_status_json, c2_lineage_json, c2_cap_json, c2_input_json, c2_hint_json, c2_art_id, c2_art_ver)
 if cand_err then return {cand_err} end
 if c1_id == c2_id then return {'WAVE_CONSISTENCY_MISMATCH'} end
 if child_count >= 3 then
-    cand_err = validate_candidate_child(c3_id, w_pre['required_child_task_ids'][3], c3_status_json, c3_lineage_json, c3_cap_json, c3_input_json, c3_hint_json, c3_art_id, c3_art_ver)
+    cand_err = validate_candidate_child(c3_id, acceptance_child_ids[3], c3_status_json, c3_lineage_json, c3_cap_json, c3_input_json, c3_hint_json, c3_art_id, c3_art_ver)
     if cand_err then return {cand_err} end
     if c3_id == c1_id or c3_id == c2_id then return {'WAVE_CONSISTENCY_MISMATCH'} end
 end
 if child_count >= 4 then
-    cand_err = validate_candidate_child(c4_id, w_pre['required_child_task_ids'][4], c4_status_json, c4_lineage_json, c4_cap_json, c4_input_json, c4_hint_json, c4_art_id, c4_art_ver)
+    cand_err = validate_candidate_child(c4_id, acceptance_child_ids[4], c4_status_json, c4_lineage_json, c4_cap_json, c4_input_json, c4_hint_json, c4_art_id, c4_art_ver)
     if cand_err then return {cand_err} end
     if c4_id == c1_id or c4_id == c2_id or c4_id == c3_id then return {'WAVE_CONSISTENCY_MISMATCH'} end
 end
@@ -2456,11 +3502,59 @@ if type(pinput['created_at']) ~= 'string' or pinput['created_at'] == '' then
     return {'CORRUPT_PARENT_INPUT'}
 end
 
+-- 14. Preflight every claimable partition and the complete wave sequence range
+local claimable_keys = {
+    claimable_general_key, claimable_research_key, claimable_analysis_key
+}
+for _, key in ipairs(claimable_keys) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+local claimable_children = {c1_id, c2_id}
+if child_count >= 3 then table.insert(claimable_children, c3_id) end
+if child_count >= 4 then table.insert(claimable_children, c4_id) end
+for _, cid in ipairs(claimable_children) do
+    for _, key in ipairs(claimable_keys) do
+        if redis.call('ZSCORE', key, cid) then
+            return {'CHILD_ALREADY_CLAIMABLE'}
+        end
+    end
+end
+if not max_claimable_sequence or max_claimable_sequence < 1 or
+   math.floor(max_claimable_sequence) ~= max_claimable_sequence then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+end
+local sequence_type = key_type(claimable_sequence_key)
+if sequence_type ~= 'none' and sequence_type ~= 'string' then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+end
+local sequence_raw = redis.call('GET', claimable_sequence_key)
+local current_sequence = 0
+if sequence_raw then
+    if not string.match(sequence_raw, '^%d+$') or
+       (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    current_sequence = tonumber(sequence_raw)
+    if not current_sequence or current_sequence < 0 or
+       current_sequence > max_claimable_sequence or
+       math.floor(current_sequence) ~= current_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+end
+if max_claimable_sequence - current_sequence < child_count then
+    return {'SEQUENCE_OVERFLOW'}
+end
+
 -- =============================================================================
 -- PHASE 2: Mechanically Non-Failing Writes (Atomic Commit)
 -- =============================================================================
 redis.call('SET', proposal_key, pre_proposal_json)
 redis.call('SET', wave_key, pre_wave_json)
+local final_claimable_sequence = string.format('%.0f', current_sequence + child_count)
+redis.call('SET', claimable_sequence_key, final_claimable_sequence)
 
 redis.call('SET', c1_status_key, c1_status_json)
 redis.call('SET', c1_lineage_key, c1_lineage_json)
@@ -2470,6 +3564,10 @@ redis.call('SET', c1_deadline_key, child_deadline_iso)
 redis.call('SET', c1_fence_key, '0')
 redis.call('SADD', parent_children_key, c1_id)
 redis.call('RPUSH', hint_queue_key, c1_hint_json)
+redis.call(
+    'ZADD', claimable_analysis_key, 'NX',
+    string.format('%.0f', current_sequence + 1), c1_id
+)
 
 redis.call('SET', c2_status_key, c2_status_json)
 redis.call('SET', c2_lineage_key, c2_lineage_json)
@@ -2479,6 +3577,10 @@ redis.call('SET', c2_deadline_key, child_deadline_iso)
 redis.call('SET', c2_fence_key, '0')
 redis.call('SADD', parent_children_key, c2_id)
 redis.call('RPUSH', hint_queue_key, c2_hint_json)
+redis.call(
+    'ZADD', claimable_analysis_key, 'NX',
+    string.format('%.0f', current_sequence + 2), c2_id
+)
 
 if child_count >= 3 then
     redis.call('SET', c3_status_key, c3_status_json)
@@ -2489,6 +3591,10 @@ if child_count >= 3 then
     redis.call('SET', c3_fence_key, '0')
     redis.call('SADD', parent_children_key, c3_id)
     redis.call('RPUSH', hint_queue_key, c3_hint_json)
+    redis.call(
+        'ZADD', claimable_analysis_key, 'NX',
+        string.format('%.0f', current_sequence + 3), c3_id
+    )
 end
 
 if child_count >= 4 then
@@ -2500,6 +3606,10 @@ if child_count >= 4 then
     redis.call('SET', c4_fence_key, '0')
     redis.call('SADD', parent_children_key, c4_id)
     redis.call('RPUSH', hint_queue_key, c4_hint_json)
+    redis.call(
+        'ZADD', claimable_analysis_key, 'NX',
+        string.format('%.0f', current_sequence + 4), c4_id
+    )
 end
 
 redis.call('SET', continuation_key, pre_continuation_json)
@@ -2529,6 +3639,11 @@ local continuation_key = KEYS[11]
 local continuation_latest_key = KEYS[12]
 local child_marker_key = KEYS[13]
 local hint_queue_key = KEYS[14]
+local parent_capability_key = KEYS[15]
+local claimable_general_key = KEYS[16]
+local claimable_research_key = KEYS[17]
+local claimable_analysis_key = KEYS[18]
+local claimable_research_sequence_key = KEYS[19]
 
 local task_id = ARGV[1]
 local assignment_id = ARGV[2]
@@ -2552,6 +3667,7 @@ local hint_json = ARGV[19]
 local marker_json = ARGV[20]
 local status_json = ARGV[21]
 local parent_status_json = ARGV[22]
+local max_claimable_sequence = tonumber(ARGV[23])
 
 local is_child = (execution_kind == 'delegated_child')
 
@@ -2778,6 +3894,9 @@ if is_child then
     if tonumber(continuation['continuation_version']) ~= 1 then
         return {'CONTINUATION_VERSION_MISMATCH'}
     end
+    if continuation['continuation_capability'] ~= 'research' then
+        return {'CORRUPT_CONTINUATION_CAPABILITY'}
+    end
     if redis.call('EXISTS', continuation_latest_key) == 0 then
         return {'CONTINUATION_LATEST_MISMATCH'}
     end
@@ -2792,6 +3911,63 @@ if is_child then
 
     if redis.call('EXISTS', hint_queue_key) == 1 then
         if key_type(hint_queue_key) ~= 'list' then return {'WRONG_KEY_TYPE_HINT_QUEUE'} end
+    end
+end
+
+-- Claimable membership preflight is deliberately after the replay return.
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+
+local current_claimable_sequence = 0
+if is_child then
+    if type(parent_task_id) ~= 'string' or string.match(parent_task_id, '^%s*$') or
+       string.len(parent_task_id) > 256 then
+        return {'CORRUPT_PARENT_TASK_ID'}
+    end
+    if redis.call('EXISTS', parent_capability_key) == 0 then
+        return {'MISSING_PARENT_CAPABILITY'}
+    end
+    if key_type(parent_capability_key) ~= 'string' then
+        return {'WRONG_KEY_TYPE_PARENT_CAPABILITY'}
+    end
+    local parent_capability = decode_object(redis.call('GET', parent_capability_key))
+    if not parent_capability or parent_capability['version'] ~= 1 or
+       parent_capability['task_id'] ~= parent_task_id or
+       parent_capability['required_capability'] ~= 'research' then
+        return {'CORRUPT_PARENT_CAPABILITY'}
+    end
+    for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+        if redis.call('ZSCORE', key, parent_task_id) then
+            return {'CORRUPT_PARENT_ALREADY_CLAIMABLE'}
+        end
+    end
+    if not max_claimable_sequence or max_claimable_sequence < 1 or
+       math.floor(max_claimable_sequence) ~= max_claimable_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    local sequence_type = key_type(claimable_research_sequence_key)
+    if sequence_type ~= 'none' and sequence_type ~= 'string' then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+    end
+    local sequence_raw = redis.call('GET', claimable_research_sequence_key)
+    if sequence_raw then
+        if not string.match(sequence_raw, '^%d+$') or
+           (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+        current_claimable_sequence = tonumber(sequence_raw)
+        if not current_claimable_sequence or current_claimable_sequence < 0 or
+           current_claimable_sequence > max_claimable_sequence or
+           math.floor(current_claimable_sequence) ~= current_claimable_sequence then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+    end
+    if current_claimable_sequence >= max_claimable_sequence then
+        return {'SEQUENCE_OVERFLOW'}
     end
 end
 
@@ -2815,9 +3991,15 @@ end
 redis.call('SET', audit_key, audit_json)
 redis.call('SET', status_key, status_json)
 redis.call('DEL', claim_key)
+redis.call('ZREM', claimable_general_key, task_id)
+redis.call('ZREM', claimable_research_key, task_id)
+redis.call('ZREM', claimable_analysis_key, task_id)
 if is_child then
     redis.call('SET', child_marker_key, marker_json)
     redis.call('SET', parent_status_key, parent_status_json)
+    local next_claimable_sequence = string.format('%.0f', current_claimable_sequence + 1)
+    redis.call('SET', claimable_research_sequence_key, next_claimable_sequence)
+    redis.call('ZADD', claimable_research_key, 'NX', next_claimable_sequence, parent_task_id)
     redis.call('RPUSH', hint_queue_key, hint_json)
 end
 
@@ -2882,6 +4064,12 @@ local s4_lineage_key = KEYS[50]
 local s4_cap_key = KEYS[51]
 local s4_input_key = KEYS[52]
 local s4_marker_key = KEYS[53]
+local parent_capability_key = KEYS[54]
+local claimable_general_key = KEYS[55]
+local claimable_research_key = KEYS[56]
+local claimable_analysis_key = KEYS[57]
+local claimable_research_sequence_key = KEYS[58]
+local delivery_expiry_analysis_key = KEYS[59]
 
 local task_id = ARGV[1]
 local assignment_id = ARGV[2]
@@ -2915,6 +4103,7 @@ local s1_id = ARGV[29]
 local s2_id = ARGV[30]
 local s3_id = ARGV[31]
 local s4_id = ARGV[32]
+local max_claimable_sequence = tonumber(ARGV[33])
 
 local function key_type(key)
     local t = redis.call('TYPE', key)
@@ -3387,6 +4576,62 @@ local resolve_now = (wave_resolution ~= 'UNRESOLVED')
 local resolved_wave_json = ''
 local released_cont_json = ''
 
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+
+local current_claimable_sequence = 0
+if resolve_now then
+    if type(parent_task_id) ~= 'string' or string.match(parent_task_id, '^%s*$') or
+       string.len(parent_task_id) > 256 then
+        return {'CORRUPT_PARENT_TASK_ID'}
+    end
+    if redis.call('EXISTS', parent_capability_key) == 0 then
+        return {'MISSING_PARENT_CAPABILITY'}
+    end
+    if key_type(parent_capability_key) ~= 'string' then
+        return {'WRONG_KEY_TYPE_PARENT_CAPABILITY'}
+    end
+    local parent_capability = decode_object(redis.call('GET', parent_capability_key))
+    if not parent_capability or parent_capability['version'] ~= 1 or
+       parent_capability['task_id'] ~= parent_task_id or
+       parent_capability['required_capability'] ~= 'research' then
+        return {'CORRUPT_PARENT_CAPABILITY'}
+    end
+    for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+        if redis.call('ZSCORE', key, parent_task_id) then
+            return {'CORRUPT_PARENT_ALREADY_CLAIMABLE'}
+        end
+    end
+    if not max_claimable_sequence or max_claimable_sequence < 1 or
+       math.floor(max_claimable_sequence) ~= max_claimable_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    local sequence_type = key_type(claimable_research_sequence_key)
+    if sequence_type ~= 'none' and sequence_type ~= 'string' then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+    end
+    local sequence_raw = redis.call('GET', claimable_research_sequence_key)
+    if sequence_raw then
+        if not string.match(sequence_raw, '^%d+$') or
+           (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+        current_claimable_sequence = tonumber(sequence_raw)
+        if not current_claimable_sequence or current_claimable_sequence < 0 or
+           current_claimable_sequence > max_claimable_sequence or
+           math.floor(current_claimable_sequence) ~= current_claimable_sequence then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+    end
+    if current_claimable_sequence >= max_claimable_sequence then
+        return {'SEQUENCE_OVERFLOW'}
+    end
+end
+
 local s1_close = false
 local s1_del_claim = false
 local s1_inc_fence = false
@@ -3513,6 +4758,45 @@ if resolve_now then
     resolved_wave_json = encoded_rw
 end
 
+local function encode_delivery_identifier(value, offset)
+    if offset > #value then return '' end
+    local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    local a, b, c = string.byte(value, offset, offset + 2)
+    local bits = a * 65536 + (b or 0) * 256 + (c or 0)
+    local result = string.sub(alphabet, math.floor(bits / 262144) + 1, math.floor(bits / 262144) + 1)
+        .. string.sub(alphabet, math.floor(bits / 4096) % 64 + 1, math.floor(bits / 4096) % 64 + 1)
+    if b then result = result .. string.sub(alphabet, math.floor(bits / 64) % 64 + 1, math.floor(bits / 64) % 64 + 1) end
+    if c then result = result .. string.sub(alphabet, bits % 64 + 1, bits % 64 + 1) end
+    return result .. encode_delivery_identifier(value, offset + 3)
+end
+local delivery_type = key_type(delivery_expiry_analysis_key)
+if delivery_type ~= 'none' and delivery_type ~= 'zset' then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_TYPE'}
+end
+local delivery_members = {}
+local closing = {s1_close, s2_close, s3_close, s4_close}
+local has_claim = {s1_del_claim, s2_del_claim, s3_del_claim, s4_del_claim}
+local claim_keys = {s1_claim_key, s2_claim_key, s3_claim_key, s4_claim_key}
+for idx = 1, child_count do
+    if closing[idx] and has_claim[idx] then
+        local claim = decode_object(redis.call('GET', claim_keys[idx]))
+        if not claim or claim['task_id'] ~= slot_ids[idx] then return {'CORRUPT_CLAIM'} end
+        if claim['state'] == 'claimed_unacknowledged' then
+            local aid = claim['assignment_id']
+            local epoch = claim['fencing_epoch']
+            if type(aid) ~= 'string' or aid == '' or claim['assigned_capability'] ~= 'analysis' or
+               type(epoch) ~= 'number' or epoch < 1 or epoch > 9007199254740991 or
+               math.floor(epoch) ~= epoch then
+                return {'CORRUPT_CLAIM'}
+            end
+            delivery_members[idx] = encode_delivery_identifier(slot_ids[idx], 1) .. '.' ..
+                encode_delivery_identifier(aid, 1) .. '.' .. string.format('%.0f', epoch)
+        elseif claim['state'] ~= 'acknowledged' then
+            return {'CORRUPT_CLAIM'}
+        end
+    end
+end
+
 -- =============================================================================
 -- PHASE 2: Write Commit (Prevalidated Writes Only; Mechanically Non-Failing)
 -- =============================================================================
@@ -3525,32 +4809,54 @@ redis.call('SET', audit_key, audit_json)
 redis.call('SET', status_key, status_json)
 redis.call('DEL', claim_key)
 redis.call('SET', child_marker_key, marker_json)
+redis.call('ZREM', claimable_general_key, task_id)
+redis.call('ZREM', claimable_research_key, task_id)
+redis.call('ZREM', claimable_analysis_key, task_id)
 
 if resolve_now then
     redis.call('SET', resolved_wave_key, resolved_wave_json)
     redis.call('SET', continuation_key, released_cont_json)
     redis.call('SET', parent_status_key, parent_status_json)
+    local next_claimable_sequence = string.format('%.0f', current_claimable_sequence + 1)
+    redis.call('SET', claimable_research_sequence_key, next_claimable_sequence)
+    redis.call('ZADD', claimable_research_key, 'NX', next_claimable_sequence, parent_task_id)
     redis.call('RPUSH', hint_queue_key, hint_json)
 
     if s1_close then
         redis.call('SET', s1_status_key, s1_res_status_json)
         if s1_del_claim then redis.call('DEL', s1_claim_key) end
+        if delivery_members[1] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[1]) end
         if s1_inc_fence then redis.call('SET', s1_fence_key, s1_next_fence) end
+        redis.call('ZREM', claimable_general_key, s1_id)
+        redis.call('ZREM', claimable_research_key, s1_id)
+        redis.call('ZREM', claimable_analysis_key, s1_id)
     end
     if s2_close then
         redis.call('SET', s2_status_key, s2_res_status_json)
         if s2_del_claim then redis.call('DEL', s2_claim_key) end
+        if delivery_members[2] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[2]) end
         if s2_inc_fence then redis.call('SET', s2_fence_key, s2_next_fence) end
+        redis.call('ZREM', claimable_general_key, s2_id)
+        redis.call('ZREM', claimable_research_key, s2_id)
+        redis.call('ZREM', claimable_analysis_key, s2_id)
     end
     if child_count >= 3 and s3_close then
         redis.call('SET', s3_status_key, s3_res_status_json)
         if s3_del_claim then redis.call('DEL', s3_claim_key) end
+        if delivery_members[3] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[3]) end
         if s3_inc_fence then redis.call('SET', s3_fence_key, s3_next_fence) end
+        redis.call('ZREM', claimable_general_key, s3_id)
+        redis.call('ZREM', claimable_research_key, s3_id)
+        redis.call('ZREM', claimable_analysis_key, s3_id)
     end
     if child_count >= 4 and s4_close then
         redis.call('SET', s4_status_key, s4_res_status_json)
         if s4_del_claim then redis.call('DEL', s4_claim_key) end
+        if delivery_members[4] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[4]) end
         if s4_inc_fence then redis.call('SET', s4_fence_key, s4_next_fence) end
+        redis.call('ZREM', claimable_general_key, s4_id)
+        redis.call('ZREM', claimable_research_key, s4_id)
+        redis.call('ZREM', claimable_analysis_key, s4_id)
     end
 end
 
@@ -3559,10 +4865,26 @@ return {'OK', outcome_json, result_json}
 
 ACKNOWLEDGE_CLAIM_LUA = """
 local claim_key = KEYS[1]
+local delivery_general_key = KEYS[2]
+local delivery_research_key = KEYS[3]
+local delivery_analysis_key = KEYS[4]
 local assignment_id = ARGV[1]
 local principal_id = ARGV[2]
 local now_iso = ARGV[3]
 local execution_expires_at = ARGV[4]
+local task_id = ARGV[5]
+
+local function encode_base64url(value, offset)
+    if offset > #value then return '' end
+    local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    local a, b, c = string.byte(value, offset, offset + 2)
+    local bits = a * 65536 + (b or 0) * 256 + (c or 0)
+    local result = string.sub(alphabet, math.floor(bits / 262144) + 1, math.floor(bits / 262144) + 1)
+        .. string.sub(alphabet, math.floor(bits / 4096) % 64 + 1, math.floor(bits / 4096) % 64 + 1)
+    if b then result = result .. string.sub(alphabet, math.floor(bits / 64) % 64 + 1, math.floor(bits / 64) % 64 + 1) end
+    if c then result = result .. string.sub(alphabet, bits % 64 + 1, bits % 64 + 1) end
+    return result .. encode_base64url(value, offset + 3)
+end
 
 if redis.call('EXISTS', claim_key) == 0 then
     return {'CLAIM_NOT_FOUND'}
@@ -3603,9 +4925,25 @@ end
 if c_state == 'acknowledged' then
     return {'IDEMPOTENT', cur_claim_raw}
 end
-
 if c_expires_at <= now_iso then
     return {'LEASE_EXPIRED'}
+end
+if cur_claim['task_id'] ~= task_id or c_fencing_epoch > 9007199254740991 then
+    return {'CORRUPT_CLAIM'}
+end
+local delivery_member = encode_base64url(task_id, 1) .. '.' ..
+    encode_base64url(c_assignment_id, 1) .. '.' .. string.format('%.0f', c_fencing_epoch)
+
+local assigned_capability = cur_claim['assigned_capability']
+if type(assigned_capability) ~= 'string' or
+   (assigned_capability ~= 'general' and assigned_capability ~= 'research' and assigned_capability ~= 'analysis') then
+    return {'CORRUPT_CLAIM'}
+end
+for _, delivery_key in ipairs({delivery_general_key, delivery_research_key, delivery_analysis_key}) do
+    local delivery_type = redis.call('TYPE', delivery_key)['ok']
+    if delivery_type ~= 'none' and delivery_type ~= 'zset' then
+        return {'WRONG_KEY_TYPE_DELIVERY_EXPIRY'}
+    end
 end
 
 -- State commit (Single mutating command)
@@ -3616,6 +4954,9 @@ if execution_expires_at and execution_expires_at ~= '' then
 end
 local updated_raw = cjson.encode(cur_claim)
 redis.call('SET', claim_key, updated_raw)
+redis.call('ZREM', delivery_general_key, delivery_member)
+redis.call('ZREM', delivery_research_key, delivery_member)
+redis.call('ZREM', delivery_analysis_key, delivery_member)
 
 return {'OK', updated_raw}
 """
@@ -3623,7 +4964,19 @@ return {'OK', updated_raw}
 EXPIRE_DELIVERY_LEASE_LUA = """
 local claim_key = KEYS[1]
 local status_key = KEYS[2]
+local claimable_general_key = KEYS[3]
+local claimable_research_key = KEYS[4]
+local claimable_analysis_key = KEYS[5]
+local sequence_general_key = KEYS[6]
+local sequence_research_key = KEYS[7]
+local sequence_analysis_key = KEYS[8]
+local delivery_general_key = KEYS[9]
+local delivery_research_key = KEYS[10]
+local delivery_analysis_key = KEYS[11]
+local required_capability_key = KEYS[12]
 local now_iso = ARGV[1]
+local task_id = ARGV[2]
+
 
 if redis.call('EXISTS', claim_key) == 0 then
     return {'NOOP'}
@@ -3669,12 +5022,132 @@ if c_state == 'claimed_unacknowledged' then
         return {'CORRUPT_STATUS'}
     end
 
+    local assigned_capability = cur_claim['assigned_capability']
+    if type(assigned_capability) ~= 'string' or
+       (assigned_capability ~= 'general' and assigned_capability ~= 'research' and assigned_capability ~= 'analysis') then
+        return {'CORRUPT_CLAIM'}
+    end
+    local c_assignment_id = cur_claim['assignment_id']
+    local c_fencing_epoch = cur_claim['fencing_epoch']
+    if type(c_assignment_id) ~= 'string' or c_assignment_id == '' or
+       cur_claim['task_id'] ~= task_id or
+       type(c_fencing_epoch) ~= 'number' or c_fencing_epoch < 1 or c_fencing_epoch > 9007199254740991 or
+       math.floor(c_fencing_epoch) ~= c_fencing_epoch then
+        return {'CORRUPT_CLAIM'}
+    end
+    if redis.call('TYPE', required_capability_key)['ok'] ~= 'string' then
+        return {'CORRUPT_REQUIRED_CAPABILITY'}
+    end
+    local ok_capability, capability = pcall(cjson.decode, redis.call('GET', required_capability_key))
+    if not ok_capability or type(capability) ~= 'table' or capability['version'] ~= 1 or
+       capability['task_id'] ~= task_id or capability['required_capability'] ~= assigned_capability then
+        return {'CORRUPT_REQUIRED_CAPABILITY'}
+    end
+    if prior_status == 'resumable' and capability['required_capability'] ~= 'research' then
+        return {'CORRUPT_REQUIRED_CAPABILITY'}
+    end
+    local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    local task_out = {}
+    local task_bytes = {}
+    for i = 1, #task_id do task_bytes[#task_bytes + 1] = string.byte(task_id, i) end
+    local i = 1
+    while i <= #task_bytes do
+        local b0 = task_bytes[i] or 0
+        local b1 = task_bytes[i + 1] or 0
+        local b2 = task_bytes[i + 2] or 0
+        local val = (b0 * 65536) + (b1 * 256) + b2
+        task_out[#task_out + 1] = string.sub(alphabet, math.floor(val / 262144) + 1, math.floor(val / 262144) + 1)
+        task_out[#task_out + 1] = string.sub(alphabet, math.floor((val % 262144) / 4096) + 1, math.floor((val % 262144) / 4096) + 1)
+        if i + 1 <= #task_bytes then task_out[#task_out + 1] = string.sub(alphabet, math.floor((val % 4096) / 64) + 1, math.floor((val % 4096) / 64) + 1) end
+        if i + 2 <= #task_bytes then task_out[#task_out + 1] = string.sub(alphabet, (val % 64) + 1, (val % 64) + 1) end
+        i = i + 3
+    end
+    local assignment_out = {}
+    local assignment_bytes = {}
+    for j = 1, #c_assignment_id do assignment_bytes[#assignment_bytes + 1] = string.byte(c_assignment_id, j) end
+    local j = 1
+    while j <= #assignment_bytes do
+        local b0 = assignment_bytes[j] or 0
+        local b1 = assignment_bytes[j + 1] or 0
+        local b2 = assignment_bytes[j + 2] or 0
+        local val = (b0 * 65536) + (b1 * 256) + b2
+        assignment_out[#assignment_out + 1] = string.sub(alphabet, math.floor(val / 262144) + 1, math.floor(val / 262144) + 1)
+        assignment_out[#assignment_out + 1] = string.sub(alphabet, math.floor((val % 262144) / 4096) + 1, math.floor((val % 262144) / 4096) + 1)
+        if j + 1 <= #assignment_bytes then assignment_out[#assignment_out + 1] = string.sub(alphabet, math.floor((val % 4096) / 64) + 1, math.floor((val % 4096) / 64) + 1) end
+        if j + 2 <= #assignment_bytes then assignment_out[#assignment_out + 1] = string.sub(alphabet, (val % 64) + 1, (val % 64) + 1) end
+        j = j + 3
+    end
+    local delivery_member = table.concat(task_out) .. '.' .. table.concat(assignment_out) .. '.' .. string.format('%.0f', c_fencing_epoch)
+
+    for _, delivery_key in ipairs({delivery_general_key, delivery_research_key, delivery_analysis_key}) do
+        local delivery_type = redis.call('TYPE', delivery_key)['ok']
+        if delivery_type ~= 'none' and delivery_type ~= 'zset' then
+            return {'WRONG_KEY_TYPE_DELIVERY_EXPIRY'}
+        end
+    end
+    local claimable_key
+    local sequence_key
+    if assigned_capability == 'general' then
+        claimable_key = claimable_general_key
+        sequence_key = sequence_general_key
+    elseif assigned_capability == 'research' then
+        claimable_key = claimable_research_key
+        sequence_key = sequence_research_key
+    else
+        claimable_key = claimable_analysis_key
+        sequence_key = sequence_analysis_key
+    end
+    for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+        local index_type = redis.call('TYPE', key)['ok']
+        if index_type ~= 'none' and index_type ~= 'zset' then
+            return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+        end
+        if redis.call('ZSCORE', key, task_id) then
+            return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+        end
+    end
+    local sequence_type = redis.call('TYPE', sequence_key)['ok']
+    if sequence_type ~= 'none' and sequence_type ~= 'string' then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+    end
+    local sequence_raw = redis.call('GET', sequence_key)
+    local current_sequence = 0
+    if sequence_raw then
+        if not string.match(sequence_raw, '^%d+$') or
+           (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+        current_sequence = tonumber(sequence_raw)
+        if not current_sequence or current_sequence < 0 or
+           current_sequence > 9007199254740991 or math.floor(current_sequence) ~= current_sequence then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+    end
+    local next_sequence = current_sequence + 1
+    if next_sequence > 9007199254740991 then
+        return {'SEQUENCE_OVERFLOW'}
+    end
+    local next_sequence_string = string.format('%.0f', next_sequence)
+
     -- Lease has expired: atomically delete claim and restore status to prior_claimable_status
     status_tbl['status'] = prior_status
     local restored_status_json = cjson.encode(status_tbl)
 
     redis.call('DEL', claim_key)
     redis.call('SET', status_key, restored_status_json)
+    redis.call('ZREM', delivery_general_key, delivery_member)
+    redis.call('ZREM', delivery_research_key, delivery_member)
+    redis.call('ZREM', delivery_analysis_key, delivery_member)
+    if assigned_capability == 'general' then
+        redis.call('SET', sequence_general_key, next_sequence_string)
+        redis.call('ZADD', claimable_general_key, 'NX', next_sequence_string, task_id)
+    elseif assigned_capability == 'research' then
+        redis.call('SET', sequence_research_key, next_sequence_string)
+        redis.call('ZADD', claimable_research_key, 'NX', next_sequence_string, task_id)
+    else
+        redis.call('SET', sequence_analysis_key, next_sequence_string)
+        redis.call('ZADD', claimable_analysis_key, 'NX', next_sequence_string, task_id)
+    end
     return {'EXPIRED', prior_status}
 end
 
@@ -3694,6 +5167,11 @@ local parent_continuation_key = KEYS[9]
 local parent_continuation_latest_key = KEYS[10]
 local child_marker_key = KEYS[11]
 local hint_queue_key = KEYS[12]
+local parent_capability_key = KEYS[13]
+local claimable_general_key = KEYS[14]
+local claimable_research_key = KEYS[15]
+local claimable_analysis_key = KEYS[16]
+local claimable_research_sequence_key = KEYS[17]
 
 local child_task_id = ARGV[1]
 local parent_task_id = ARGV[2]
@@ -3703,10 +5181,23 @@ local child_status_json = ARGV[5]
 local parent_status_json = ARGV[6]
 local marker_json = ARGV[7]
 local hint_json = ARGV[8]
+local max_claimable_sequence = tonumber(ARGV[9])
 
 -- =============================================================================
 -- PHASE 1: Reads and Validations (Strictly Read-Only, Zero Mutations)
 -- =============================================================================
+
+local function key_type(key)
+    local t = redis.call('TYPE', key)
+    if type(t) == 'table' then return t['ok'] end
+    return tostring(t)
+end
+
+local function decode_object(raw)
+    local ok, tbl = pcall(cjson.decode, raw)
+    if not ok or type(tbl) ~= 'table' then return nil end
+    return tbl
+end
 
 -- 0. Key type validations
 for _, k in ipairs({child_status_key, child_claim_key, child_deadline_key, child_outcome_key, child_result_key, child_lineage_key, parent_status_key, parent_continuation_key, parent_continuation_latest_key, child_marker_key}) do
@@ -3983,6 +5474,62 @@ end
 if cont_tbl['child_task_id'] ~= child_task_id then
     return {'CONTINUATION_CHILD_MISMATCH', tostring(cont_tbl['child_task_id'])}
 end
+if cont_tbl['continuation_capability'] ~= 'research' then
+    return {'CORRUPT_CONTINUATION_CAPABILITY'}
+end
+
+if type(parent_task_id) ~= 'string' or string.match(parent_task_id, '^%s*$') or
+   string.len(parent_task_id) > 256 then
+    return {'CORRUPT_PARENT_TASK_ID'}
+end
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    if redis.call('ZSCORE', key, parent_task_id) then
+        return {'CORRUPT_PARENT_ALREADY_CLAIMABLE'}
+    end
+end
+if redis.call('EXISTS', parent_capability_key) == 0 then
+    return {'MISSING_PARENT_CAPABILITY'}
+end
+if key_type(parent_capability_key) ~= 'string' then
+    return {'WRONG_KEY_TYPE_PARENT_CAPABILITY'}
+end
+local parent_capability = decode_object(redis.call('GET', parent_capability_key))
+if not parent_capability or parent_capability['version'] ~= 1 or
+   parent_capability['task_id'] ~= parent_task_id or
+   parent_capability['required_capability'] ~= 'research' then
+    return {'CORRUPT_PARENT_CAPABILITY'}
+end
+if not max_claimable_sequence or max_claimable_sequence < 1 or
+   math.floor(max_claimable_sequence) ~= max_claimable_sequence then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+end
+local sequence_type = key_type(claimable_research_sequence_key)
+if sequence_type ~= 'none' and sequence_type ~= 'string' then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+end
+local sequence_raw = redis.call('GET', claimable_research_sequence_key)
+local current_claimable_sequence = 0
+if sequence_raw then
+    if not string.match(sequence_raw, '^%d+$') or
+       (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    current_claimable_sequence = tonumber(sequence_raw)
+    if not current_claimable_sequence or current_claimable_sequence < 0 or
+       current_claimable_sequence > max_claimable_sequence or
+       math.floor(current_claimable_sequence) ~= current_claimable_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+end
+if current_claimable_sequence >= max_claimable_sequence then
+    return {'SEQUENCE_OVERFLOW'}
+end
 
 -- =============================================================================
 -- PHASE 2: State Commit (Atomic Mutations; No Failures Permitted After First Mutation)
@@ -3993,12 +5540,18 @@ redis.call('SET', child_outcome_key, child_outcome_json)
 
 -- 2. Transition child status to claim_timed_out
 redis.call('SET', child_status_key, child_status_json)
+redis.call('ZREM', claimable_general_key, child_task_id)
+redis.call('ZREM', claimable_research_key, child_task_id)
+redis.call('ZREM', claimable_analysis_key, child_task_id)
 
 -- 3. Write child completion marker
 redis.call('SET', child_marker_key, marker_json)
 
 -- 4. Transition parent status from waiting_for_children to resumable
 redis.call('SET', parent_status_key, parent_status_json)
+local next_claimable_sequence = string.format('%.0f', current_claimable_sequence + 1)
+redis.call('SET', claimable_research_sequence_key, next_claimable_sequence)
+redis.call('ZADD', claimable_research_key, 'NX', next_claimable_sequence, parent_task_id)
 
 -- 5. Enqueue research wake-up hint
 redis.call('RPUSH', hint_queue_key, hint_json)
@@ -4014,12 +5567,16 @@ local expiry_key = KEYS[4]
 local outcome_key = KEYS[5]
 local result_key = KEYS[6]
 local events_key = KEYS[7]
+local claimable_general_key = KEYS[8]
+local claimable_research_key = KEYS[9]
+local claimable_analysis_key = KEYS[10]
 
 local task_id = ARGV[1]
 local now_iso = ARGV[2]
 local expiry_record_json = ARGV[3]
 local recovery_status_json = ARGV[4]
 local stream_event_json = ARGV[5]
+
 
 -- =============================================================================
 -- PHASE 1: Reads and Validations (Strictly Read-Only, Zero Mutations)
@@ -4118,12 +5675,22 @@ else
     end
 end
 
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local index_type = redis.call('TYPE', key)['ok']
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+
 -- =============================================================================
 -- PHASE 2: State Commit (Atomic Mutations; No Failures Permitted After First Mutation)
 -- =============================================================================
 
 -- 1. Invalidate/delete the ActiveClaim
 redis.call('DEL', claim_key)
+redis.call('ZREM', claimable_general_key, task_id)
+redis.call('ZREM', claimable_research_key, task_id)
+redis.call('ZREM', claimable_analysis_key, task_id)
 
 -- 2. Store the ClaimExpiryRecord
 redis.call('SET', expiry_key, expiry_record_json)
@@ -4157,6 +5724,13 @@ local expiry_key = KEYS[4]
 local decision_key = KEYS[5]
 local outcome_key = KEYS[6]
 local index_key = KEYS[7]
+local required_capability_key = KEYS[8]
+local claimable_general_key = KEYS[9]
+local claimable_research_key = KEYS[10]
+local claimable_analysis_key = KEYS[11]
+local sequence_general_key = KEYS[12]
+local sequence_research_key = KEYS[13]
+local sequence_analysis_key = KEYS[14]
 
 local task_id = ARGV[1]
 local recovery_decision_id = ARGV[2]
@@ -4270,6 +5844,70 @@ if restored_status ~= 'pending' and restored_status ~= 'resumable' then
     return {'CORRUPT_PRIOR_STATUS', tostring(restored_status)}
 end
 
+if redis.call('EXISTS', required_capability_key) == 0 then
+    return {'MISSING_REQUIRED_CAPABILITY'}
+end
+local required_type = redis.call('TYPE', required_capability_key)['ok']
+if required_type ~= 'string' then
+    return {'WRONG_KEY_TYPE_REQUIRED_CAPABILITY'}
+end
+local required_raw = redis.call('GET', required_capability_key)
+local ok_required, required_tbl = pcall(cjson.decode, required_raw)
+if not ok_required or type(required_tbl) ~= 'table' or
+   required_tbl['version'] ~= 1 or required_tbl['task_id'] ~= task_id or
+   (required_tbl['required_capability'] ~= 'general' and
+    required_tbl['required_capability'] ~= 'research' and
+    required_tbl['required_capability'] ~= 'analysis') then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+local capability = required_tbl['required_capability']
+if restored_status == 'resumable' and capability ~= 'research' then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+local claimable_key
+local sequence_key
+if capability == 'general' then
+    claimable_key = claimable_general_key
+    sequence_key = sequence_general_key
+elseif capability == 'research' then
+    claimable_key = claimable_research_key
+    sequence_key = sequence_research_key
+else
+    claimable_key = claimable_analysis_key
+    sequence_key = sequence_analysis_key
+end
+for _, k in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local t = redis.call('TYPE', k)['ok']
+    if t ~= 'none' and t ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+    if redis.call('ZSCORE', k, task_id) then
+        return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+    end
+end
+for _, k in ipairs({sequence_general_key, sequence_research_key, sequence_analysis_key}) do
+    local t = redis.call('TYPE', k)['ok']
+    if t ~= 'none' and t ~= 'string' then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+    end
+end
+local sequence_raw = redis.call('GET', sequence_key)
+local current_sequence = 0
+if sequence_raw then
+    if not string.match(sequence_raw, '^%d+$') or (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    current_sequence = tonumber(sequence_raw)
+    if not current_sequence or current_sequence < 0 or current_sequence > 9007199254740991 or
+       math.floor(current_sequence) ~= current_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+end
+if current_sequence >= 9007199254740991 then
+    return {'SEQUENCE_OVERFLOW'}
+end
+local next_sequence = string.format('%.0f', current_sequence + 1)
+
 -- =============================================================================
 -- PHASE 2: State Commit (Atomic Mutations; No Failures Permitted After First Mutation)
 -- =============================================================================
@@ -4279,6 +5917,16 @@ redis.call('SET', decision_key, decision_record_json)
 
 -- 2. Restore task status to prior_claimable_status
 redis.call('SET', status_key, restored_status_json)
+if capability == 'general' then
+    redis.call('SET', sequence_general_key, next_sequence)
+    redis.call('ZADD', claimable_general_key, 'NX', next_sequence, task_id)
+elseif capability == 'research' then
+    redis.call('SET', sequence_research_key, next_sequence)
+    redis.call('ZADD', claimable_research_key, 'NX', next_sequence, task_id)
+else
+    redis.call('SET', sequence_analysis_key, next_sequence)
+    redis.call('ZADD', claimable_analysis_key, 'NX', next_sequence, task_id)
+end
 
 -- 3. Index the fresh decision ID for bounded discovery (metadata only; no authority)
 redis.call('SADD', index_key, recovery_decision_id)
@@ -4341,6 +5989,12 @@ local s4_cap_key = KEYS[45]
 local s4_input_key = KEYS[46]
 local s4_marker_key = KEYS[47]
 local s4_expiry_key = KEYS[48]
+local parent_capability_key = KEYS[49]
+local claimable_general_key = KEYS[50]
+local claimable_research_key = KEYS[51]
+local claimable_analysis_key = KEYS[52]
+local claimable_research_sequence_key = KEYS[53]
+local delivery_expiry_analysis_key = KEYS[54]
 
 local parent_task_id = ARGV[1]
 local wave_id = ARGV[2]
@@ -4354,6 +6008,7 @@ local s1_id = ARGV[9]
 local s2_id = ARGV[10]
 local s3_id = ARGV[11]
 local s4_id = ARGV[12]
+local max_claimable_sequence = tonumber(ARGV[13])
 
 local function key_type(key)
     local t = redis.call('TYPE', key)
@@ -4815,33 +6470,146 @@ if not ok_rw_enc or type(resolved_wave_json) ~= 'string' or #resolved_wave_json 
     return {'CORRUPT_WAVE_PROJECTION'}
 end
 
+if type(parent_task_id) ~= 'string' or string.match(parent_task_id, '^%s*$') or
+   string.len(parent_task_id) > 256 then
+    return {'CORRUPT_PARENT_TASK_ID'}
+end
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+if redis.call('EXISTS', parent_capability_key) == 0 then
+    return {'MISSING_PARENT_CAPABILITY'}
+end
+if key_type(parent_capability_key) ~= 'string' then
+    return {'WRONG_KEY_TYPE_PARENT_CAPABILITY'}
+end
+local parent_capability = decode_object(redis.call('GET', parent_capability_key))
+if not parent_capability or parent_capability['version'] ~= 1 or
+   parent_capability['task_id'] ~= parent_task_id or
+   parent_capability['required_capability'] ~= 'research' then
+    return {'CORRUPT_PARENT_CAPABILITY'}
+end
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    if redis.call('ZSCORE', key, parent_task_id) then
+        return {'CORRUPT_PARENT_ALREADY_CLAIMABLE'}
+    end
+end
+if not max_claimable_sequence or max_claimable_sequence < 1 or
+   math.floor(max_claimable_sequence) ~= max_claimable_sequence then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+end
+local sequence_type = key_type(claimable_research_sequence_key)
+if sequence_type ~= 'none' and sequence_type ~= 'string' then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+end
+local sequence_raw = redis.call('GET', claimable_research_sequence_key)
+local current_claimable_sequence = 0
+if sequence_raw then
+    if not string.match(sequence_raw, '^%d+$') or
+       (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    current_claimable_sequence = tonumber(sequence_raw)
+    if not current_claimable_sequence or current_claimable_sequence < 0 or
+       current_claimable_sequence > max_claimable_sequence or
+       math.floor(current_claimable_sequence) ~= current_claimable_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+end
+if current_claimable_sequence >= max_claimable_sequence then
+    return {'SEQUENCE_OVERFLOW'}
+end
+
+local function encode_delivery_identifier(value, offset)
+    if offset > #value then return '' end
+    local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    local a, b, c = string.byte(value, offset, offset + 2)
+    local bits = a * 65536 + (b or 0) * 256 + (c or 0)
+    local result = string.sub(alphabet, math.floor(bits / 262144) + 1, math.floor(bits / 262144) + 1)
+        .. string.sub(alphabet, math.floor(bits / 4096) % 64 + 1, math.floor(bits / 4096) % 64 + 1)
+    if b then result = result .. string.sub(alphabet, math.floor(bits / 64) % 64 + 1, math.floor(bits / 64) % 64 + 1) end
+    if c then result = result .. string.sub(alphabet, bits % 64 + 1, bits % 64 + 1) end
+    return result .. encode_delivery_identifier(value, offset + 3)
+end
+local delivery_type = key_type(delivery_expiry_analysis_key)
+if delivery_type ~= 'none' and delivery_type ~= 'zset' then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_TYPE'}
+end
+local delivery_members = {}
+local closing = {s1_close, s2_close, s3_close, s4_close}
+local has_claim = {s1_del_claim, s2_del_claim, s3_del_claim, s4_del_claim}
+local claim_keys = {s1_claim_key, s2_claim_key, s3_claim_key, s4_claim_key}
+for idx = 1, child_count do
+    if closing[idx] and has_claim[idx] then
+        local claim = decode_object(redis.call('GET', claim_keys[idx]))
+        if not claim or claim['task_id'] ~= slot_ids[idx] then
+            return {'CORRUPT_CLAIM'}
+        end
+        if claim['state'] == 'claimed_unacknowledged' then
+            local aid = claim['assignment_id']
+            local epoch = claim['fencing_epoch']
+            if type(aid) ~= 'string' or aid == '' or claim['assigned_capability'] ~= 'analysis' or
+               type(epoch) ~= 'number' or epoch < 1 or epoch > 9007199254740991 or
+               math.floor(epoch) ~= epoch then
+                return {'CORRUPT_CLAIM'}
+            end
+            delivery_members[idx] = encode_delivery_identifier(slot_ids[idx], 1) .. '.' ..
+                encode_delivery_identifier(aid, 1) .. '.' .. string.format('%.0f', epoch)
+        elseif claim['state'] ~= 'acknowledged' then
+            return {'CORRUPT_CLAIM'}
+        end
+    end
+end
+
 -- =============================================================================
 -- PHASE 2: Prevalidated Atomic Writes Only
 -- =============================================================================
 redis.call('SET', resolved_wave_key, resolved_wave_json)
 redis.call('SET', continuation_key, pre_cont_to_json)
 redis.call('SET', parent_status_key, parent_status_json)
+local next_claimable_sequence = string.format('%.0f', current_claimable_sequence + 1)
+redis.call('SET', claimable_research_sequence_key, next_claimable_sequence)
+redis.call('ZADD', claimable_research_key, 'NX', next_claimable_sequence, parent_task_id)
 redis.call('RPUSH', hint_queue_key, hint_json)
 
 if s1_close then
     redis.call('SET', s1_status_key, s1_res_status_json)
     if s1_del_claim then redis.call('DEL', s1_claim_key) end
+    if delivery_members[1] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[1]) end
     if s1_inc_fence then redis.call('SET', s1_fence_key, s1_next_fence) end
+    redis.call('ZREM', claimable_general_key, s1_id)
+    redis.call('ZREM', claimable_research_key, s1_id)
+    redis.call('ZREM', claimable_analysis_key, s1_id)
 end
 if s2_close then
     redis.call('SET', s2_status_key, s2_res_status_json)
     if s2_del_claim then redis.call('DEL', s2_claim_key) end
+    if delivery_members[2] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[2]) end
     if s2_inc_fence then redis.call('SET', s2_fence_key, s2_next_fence) end
+    redis.call('ZREM', claimable_general_key, s2_id)
+    redis.call('ZREM', claimable_research_key, s2_id)
+    redis.call('ZREM', claimable_analysis_key, s2_id)
 end
 if child_count >= 3 and s3_close then
     redis.call('SET', s3_status_key, s3_res_status_json)
     if s3_del_claim then redis.call('DEL', s3_claim_key) end
+    if delivery_members[3] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[3]) end
     if s3_inc_fence then redis.call('SET', s3_fence_key, s3_next_fence) end
+    redis.call('ZREM', claimable_general_key, s3_id)
+    redis.call('ZREM', claimable_research_key, s3_id)
+    redis.call('ZREM', claimable_analysis_key, s3_id)
 end
 if child_count >= 4 and s4_close then
     redis.call('SET', s4_status_key, s4_res_status_json)
     if s4_del_claim then redis.call('DEL', s4_claim_key) end
+    if delivery_members[4] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[4]) end
     if s4_inc_fence then redis.call('SET', s4_fence_key, s4_next_fence) end
+    redis.call('ZREM', claimable_general_key, s4_id)
+    redis.call('ZREM', claimable_research_key, s4_id)
+    redis.call('ZREM', claimable_analysis_key, s4_id)
 end
 
 return {'OK', resolved_wave_json}
@@ -4902,6 +6670,10 @@ local s4_marker_key = KEYS[47]
 local s4_expiry_key = KEYS[48]
 
 local cancellation_ref_key = KEYS[49]
+local claimable_general_key = KEYS[50]
+local claimable_research_key = KEYS[51]
+local claimable_analysis_key = KEYS[52]
+local delivery_expiry_analysis_key = KEYS[53]
 
 local parent_task_id = ARGV[1]
 local wave_id = ARGV[2]
@@ -5411,6 +7183,52 @@ if not ok_rw_enc or type(resolved_wave_json) ~= 'string' or #resolved_wave_json 
     return {'CORRUPT_WAVE_PROJECTION'}
 end
 
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+
+local function encode_delivery_identifier(value, offset)
+    if offset > #value then return '' end
+    local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    local a, b, c = string.byte(value, offset, offset + 2)
+    local bits = a * 65536 + (b or 0) * 256 + (c or 0)
+    local result = string.sub(alphabet, math.floor(bits / 262144) + 1, math.floor(bits / 262144) + 1)
+        .. string.sub(alphabet, math.floor(bits / 4096) % 64 + 1, math.floor(bits / 4096) % 64 + 1)
+    if b then result = result .. string.sub(alphabet, math.floor(bits / 64) % 64 + 1, math.floor(bits / 64) % 64 + 1) end
+    if c then result = result .. string.sub(alphabet, bits % 64 + 1, bits % 64 + 1) end
+    return result .. encode_delivery_identifier(value, offset + 3)
+end
+local delivery_type = key_type(delivery_expiry_analysis_key)
+if delivery_type ~= 'none' and delivery_type ~= 'zset' then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_TYPE'}
+end
+local delivery_members = {}
+local closing = {s1_close, s2_close, s3_close, s4_close}
+local has_claim = {s1_del_claim, s2_del_claim, s3_del_claim, s4_del_claim}
+local claim_keys = {s1_claim_key, s2_claim_key, s3_claim_key, s4_claim_key}
+for idx = 1, child_count do
+    if closing[idx] and has_claim[idx] then
+        local claim = decode_object(redis.call('GET', claim_keys[idx]))
+        if not claim or claim['task_id'] ~= slot_ids[idx] then return {'CORRUPT_CLAIM'} end
+        if claim['state'] == 'claimed_unacknowledged' then
+            local aid = claim['assignment_id']
+            local epoch = claim['fencing_epoch']
+            if type(aid) ~= 'string' or aid == '' or claim['assigned_capability'] ~= 'analysis' or
+               type(epoch) ~= 'number' or epoch < 1 or epoch > 9007199254740991 or
+               math.floor(epoch) ~= epoch then
+                return {'CORRUPT_CLAIM'}
+            end
+            delivery_members[idx] = encode_delivery_identifier(slot_ids[idx], 1) .. '.' ..
+                encode_delivery_identifier(aid, 1) .. '.' .. string.format('%.0f', epoch)
+        elseif claim['state'] ~= 'acknowledged' then
+            return {'CORRUPT_CLAIM'}
+        end
+    end
+end
+
 -- =============================================================================
 -- PHASE 2: Prevalidated Atomic Writes Only (Zero Hint, Zero Parent Outcome)
 -- =============================================================================
@@ -5419,26 +7237,45 @@ redis.call('SET', cancellation_ref_key, cancellation_decision_id)
 redis.call('SET', resolved_wave_key, resolved_wave_json)
 redis.call('SET', continuation_key, pre_cont_closed_json)
 redis.call('SET', parent_status_key, parent_cancelled_status_json)
+redis.call('ZREM', claimable_general_key, parent_task_id)
+redis.call('ZREM', claimable_research_key, parent_task_id)
+redis.call('ZREM', claimable_analysis_key, parent_task_id)
 
 if s1_close then
     redis.call('SET', s1_status_key, s1_res_status_json)
     if s1_del_claim then redis.call('DEL', s1_claim_key) end
+    if delivery_members[1] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[1]) end
     if s1_inc_fence then redis.call('SET', s1_fence_key, s1_next_fence) end
+    redis.call('ZREM', claimable_general_key, s1_id)
+    redis.call('ZREM', claimable_research_key, s1_id)
+    redis.call('ZREM', claimable_analysis_key, s1_id)
 end
 if s2_close then
     redis.call('SET', s2_status_key, s2_res_status_json)
     if s2_del_claim then redis.call('DEL', s2_claim_key) end
+    if delivery_members[2] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[2]) end
     if s2_inc_fence then redis.call('SET', s2_fence_key, s2_next_fence) end
+    redis.call('ZREM', claimable_general_key, s2_id)
+    redis.call('ZREM', claimable_research_key, s2_id)
+    redis.call('ZREM', claimable_analysis_key, s2_id)
 end
 if child_count >= 3 and s3_close then
     redis.call('SET', s3_status_key, s3_res_status_json)
     if s3_del_claim then redis.call('DEL', s3_claim_key) end
+    if delivery_members[3] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[3]) end
     if s3_inc_fence then redis.call('SET', s3_fence_key, s3_next_fence) end
+    redis.call('ZREM', claimable_general_key, s3_id)
+    redis.call('ZREM', claimable_research_key, s3_id)
+    redis.call('ZREM', claimable_analysis_key, s3_id)
 end
 if child_count >= 4 and s4_close then
     redis.call('SET', s4_status_key, s4_res_status_json)
     if s4_del_claim then redis.call('DEL', s4_claim_key) end
+    if delivery_members[4] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[4]) end
     if s4_inc_fence then redis.call('SET', s4_fence_key, s4_next_fence) end
+    redis.call('ZREM', claimable_general_key, s4_id)
+    redis.call('ZREM', claimable_research_key, s4_id)
+    redis.call('ZREM', claimable_analysis_key, s4_id)
 end
 
 return {'OK', cancellation_record_json, resolved_wave_json}
@@ -5505,6 +7342,12 @@ local s4_cap_key = KEYS[53]
 local s4_input_key = KEYS[54]
 local s4_marker_key = KEYS[55]
 local s4_expiry_key = KEYS[56]
+local parent_capability_key = KEYS[57]
+local claimable_general_key = KEYS[58]
+local claimable_research_key = KEYS[59]
+local claimable_analysis_key = KEYS[60]
+local claimable_research_sequence_key = KEYS[61]
+local delivery_expiry_analysis_key = KEYS[62]
 
 local child_task_id = ARGV[1]
 local parent_task_id = ARGV[2]
@@ -5523,6 +7366,7 @@ local s1_id = ARGV[14]
 local s2_id = ARGV[15]
 local s3_id = ARGV[16]
 local s4_id = ARGV[17]
+local max_claimable_sequence = tonumber(ARGV[18])
 
 local function key_type(key)
     local t = redis.call('TYPE', key)
@@ -5946,6 +7790,62 @@ local resolve_now = (wave_resolution ~= 'UNRESOLVED')
 local resolved_wave_json = ''
 local released_cont_json = ''
 
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
+
+local current_claimable_sequence = 0
+if resolve_now then
+    if type(parent_task_id) ~= 'string' or string.match(parent_task_id, '^%s*$') or
+       string.len(parent_task_id) > 256 then
+        return {'CORRUPT_PARENT_TASK_ID'}
+    end
+    if redis.call('EXISTS', parent_capability_key) == 0 then
+        return {'MISSING_PARENT_CAPABILITY'}
+    end
+    if key_type(parent_capability_key) ~= 'string' then
+        return {'WRONG_KEY_TYPE_PARENT_CAPABILITY'}
+    end
+    local parent_capability = decode_object(redis.call('GET', parent_capability_key))
+    if not parent_capability or parent_capability['version'] ~= 1 or
+       parent_capability['task_id'] ~= parent_task_id or
+       parent_capability['required_capability'] ~= 'research' then
+        return {'CORRUPT_PARENT_CAPABILITY'}
+    end
+    for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+        if redis.call('ZSCORE', key, parent_task_id) then
+            return {'CORRUPT_PARENT_ALREADY_CLAIMABLE'}
+        end
+    end
+    if not max_claimable_sequence or max_claimable_sequence < 1 or
+       math.floor(max_claimable_sequence) ~= max_claimable_sequence then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    local sequence_type = key_type(claimable_research_sequence_key)
+    if sequence_type ~= 'none' and sequence_type ~= 'string' then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+    end
+    local sequence_raw = redis.call('GET', claimable_research_sequence_key)
+    if sequence_raw then
+        if not string.match(sequence_raw, '^%d+$') or
+           (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+        current_claimable_sequence = tonumber(sequence_raw)
+        if not current_claimable_sequence or current_claimable_sequence < 0 or
+           current_claimable_sequence > max_claimable_sequence or
+           math.floor(current_claimable_sequence) ~= current_claimable_sequence then
+            return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+        end
+    end
+    if current_claimable_sequence >= max_claimable_sequence then
+        return {'SEQUENCE_OVERFLOW'}
+    end
+end
+
 local s1_close, s1_del_claim, s1_inc_fence, s1_next_fence, s1_res_status_json = false, false, false, '', ''
 local s2_close, s2_del_claim, s2_inc_fence, s2_next_fence, s2_res_status_json = false, false, false, '', ''
 local s3_close, s3_del_claim, s3_inc_fence, s3_next_fence, s3_res_status_json = false, false, false, '', ''
@@ -6053,38 +7953,99 @@ if resolve_now then
     resolved_wave_json = encoded_rw
 end
 
+local function encode_delivery_identifier(value, offset)
+    if offset > #value then return '' end
+    local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    local a, b, c = string.byte(value, offset, offset + 2)
+    local bits = a * 65536 + (b or 0) * 256 + (c or 0)
+    local result = string.sub(alphabet, math.floor(bits / 262144) + 1, math.floor(bits / 262144) + 1)
+        .. string.sub(alphabet, math.floor(bits / 4096) % 64 + 1, math.floor(bits / 4096) % 64 + 1)
+    if b then result = result .. string.sub(alphabet, math.floor(bits / 64) % 64 + 1, math.floor(bits / 64) % 64 + 1) end
+    if c then result = result .. string.sub(alphabet, bits % 64 + 1, bits % 64 + 1) end
+    return result .. encode_delivery_identifier(value, offset + 3)
+end
+local delivery_type = key_type(delivery_expiry_analysis_key)
+if delivery_type ~= 'none' and delivery_type ~= 'zset' then
+    return {'CORRUPT_DELIVERY_EXPIRY_INDEX_TYPE'}
+end
+local delivery_members = {}
+local closing = {s1_close, s2_close, s3_close, s4_close}
+local has_claim = {s1_del_claim, s2_del_claim, s3_del_claim, s4_del_claim}
+local claim_keys = {s1_claim_key, s2_claim_key, s3_claim_key, s4_claim_key}
+for idx = 1, child_count do
+    if closing[idx] and has_claim[idx] then
+        local claim = decode_object(redis.call('GET', claim_keys[idx]))
+        if not claim or claim['task_id'] ~= slot_ids[idx] then return {'CORRUPT_CLAIM'} end
+        if claim['state'] == 'claimed_unacknowledged' then
+            local aid = claim['assignment_id']
+            local epoch = claim['fencing_epoch']
+            if type(aid) ~= 'string' or aid == '' or claim['assigned_capability'] ~= 'analysis' or
+               type(epoch) ~= 'number' or epoch < 1 or epoch > 9007199254740991 or
+               math.floor(epoch) ~= epoch then
+                return {'CORRUPT_CLAIM'}
+            end
+            delivery_members[idx] = encode_delivery_identifier(slot_ids[idx], 1) .. '.' ..
+                encode_delivery_identifier(aid, 1) .. '.' .. string.format('%.0f', epoch)
+        elseif claim['state'] ~= 'acknowledged' then
+            return {'CORRUPT_CLAIM'}
+        end
+    end
+end
+
 -- =============================================================================
 -- PHASE 2: Prevalidated Atomic Writes Only
 -- =============================================================================
 redis.call('SET', child_outcome_key, child_outcome_json)
 redis.call('SET', child_status_key, child_status_json)
 redis.call('SET', child_marker_key, marker_json)
+redis.call('ZREM', claimable_general_key, child_task_id)
+redis.call('ZREM', claimable_research_key, child_task_id)
+redis.call('ZREM', claimable_analysis_key, child_task_id)
 
 if resolve_now then
     redis.call('SET', resolved_wave_key, resolved_wave_json)
     redis.call('SET', continuation_key, released_cont_json)
     redis.call('SET', parent_status_key, parent_status_json)
+    local next_claimable_sequence = string.format('%.0f', current_claimable_sequence + 1)
+    redis.call('SET', claimable_research_sequence_key, next_claimable_sequence)
+    redis.call('ZADD', claimable_research_key, 'NX', next_claimable_sequence, parent_task_id)
     redis.call('RPUSH', hint_queue_key, hint_json)
 
     if s1_close then
         redis.call('SET', s1_status_key, s1_res_status_json)
         if s1_del_claim then redis.call('DEL', s1_claim_key) end
+        if delivery_members[1] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[1]) end
         if s1_inc_fence then redis.call('SET', s1_fence_key, s1_next_fence) end
+        redis.call('ZREM', claimable_general_key, s1_id)
+        redis.call('ZREM', claimable_research_key, s1_id)
+        redis.call('ZREM', claimable_analysis_key, s1_id)
     end
     if s2_close then
         redis.call('SET', s2_status_key, s2_res_status_json)
         if s2_del_claim then redis.call('DEL', s2_claim_key) end
+        if delivery_members[2] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[2]) end
         if s2_inc_fence then redis.call('SET', s2_fence_key, s2_next_fence) end
+        redis.call('ZREM', claimable_general_key, s2_id)
+        redis.call('ZREM', claimable_research_key, s2_id)
+        redis.call('ZREM', claimable_analysis_key, s2_id)
     end
     if child_count >= 3 and s3_close then
         redis.call('SET', s3_status_key, s3_res_status_json)
         if s3_del_claim then redis.call('DEL', s3_claim_key) end
+        if delivery_members[3] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[3]) end
         if s3_inc_fence then redis.call('SET', s3_fence_key, s3_next_fence) end
+        redis.call('ZREM', claimable_general_key, s3_id)
+        redis.call('ZREM', claimable_research_key, s3_id)
+        redis.call('ZREM', claimable_analysis_key, s3_id)
     end
     if child_count >= 4 and s4_close then
         redis.call('SET', s4_status_key, s4_res_status_json)
         if s4_del_claim then redis.call('DEL', s4_claim_key) end
+        if delivery_members[4] then redis.call('ZREM', delivery_expiry_analysis_key, delivery_members[4]) end
         if s4_inc_fence then redis.call('SET', s4_fence_key, s4_next_fence) end
+        redis.call('ZREM', claimable_general_key, s4_id)
+        redis.call('ZREM', claimable_research_key, s4_id)
+        redis.call('ZREM', claimable_analysis_key, s4_id)
     end
 end
 
@@ -6107,6 +8068,9 @@ local continuation_key = KEYS[12]
 local continuation_latest_key = KEYS[13]
 local wave_key = KEYS[14]
 local resolved_wave_key = KEYS[15]
+local claimable_general_key = KEYS[16]
+local claimable_research_key = KEYS[17]
+local claimable_analysis_key = KEYS[18]
 
 local task_id = ARGV[1]
 local parent_task_id = ARGV[2]
@@ -6254,11 +8218,20 @@ if not cand_exp or cand_exp['task_id'] ~= task_id or cand_exp['claim_id'] ~= cla
    tonumber(cand_exp['expired_fencing_epoch']) ~= cur_fence then
     return {'CORRUPT_EXPIRY_RECORD'}
 end
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+end
 
 -- =============================================================================
 -- PHASE 2: State Commit
 -- =============================================================================
 redis.call('DEL', claim_key)
+redis.call('ZREM', claimable_general_key, task_id)
+redis.call('ZREM', claimable_research_key, task_id)
+redis.call('ZREM', claimable_analysis_key, task_id)
 redis.call('SET', expiry_key, expiry_record_json)
 redis.call('SET', status_key, recovery_status_json)
 
@@ -6293,6 +8266,11 @@ local continuation_latest_key = KEYS[12]
 local wave_key = KEYS[13]
 local resolved_wave_key = KEYS[14]
 local index_key = KEYS[15]
+local capability_key = KEYS[16]
+local claimable_general_key = KEYS[17]
+local claimable_research_key = KEYS[18]
+local claimable_analysis_key = KEYS[19]
+local sequence_analysis_key = KEYS[20]
 
 local task_id = ARGV[1]
 local parent_task_id = ARGV[2]
@@ -6436,11 +8414,49 @@ if not cur_fence or cur_fence ~= expired_epoch then
     return {'FENCE_MISMATCH', tostring(cur_fence), tostring(expired_epoch)}
 end
 
+if key_type(capability_key) ~= 'string' then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+local capability = decode_object(redis.call('GET', capability_key))
+if not capability or capability['version'] ~= 1 or capability['task_id'] ~= task_id or
+   capability['required_capability'] ~= 'analysis' then
+    return {'CORRUPT_REQUIRED_CAPABILITY'}
+end
+for _, key in ipairs({claimable_general_key, claimable_research_key, claimable_analysis_key}) do
+    local index_type = key_type(key)
+    if index_type ~= 'none' and index_type ~= 'zset' then
+        return {'CORRUPT_CLAIMABLE_INDEX_TYPE'}
+    end
+    if redis.call('ZSCORE', key, task_id) then
+        return {'CORRUPT_CLAIMABLE_MEMBERSHIP'}
+    end
+end
+local sequence_type = key_type(sequence_analysis_key)
+if sequence_type ~= 'none' and sequence_type ~= 'string' then
+    return {'CORRUPT_CLAIMABLE_SEQUENCE_TYPE'}
+end
+local sequence_raw = redis.call('GET', sequence_analysis_key)
+local sequence = 0
+if sequence_raw then
+    if not string.match(sequence_raw, '^%d+$') or
+       (string.len(sequence_raw) > 1 and string.sub(sequence_raw, 1, 1) == '0') then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+    sequence = tonumber(sequence_raw)
+    if not sequence or sequence > 9007199254740991 then
+        return {'CORRUPT_CLAIMABLE_SEQUENCE'}
+    end
+end
+if sequence >= 9007199254740991 then return {'SEQUENCE_OVERFLOW'} end
+local next_sequence = string.format('%.0f', sequence + 1)
+
 -- =============================================================================
 -- PHASE 2: State Commit
 -- =============================================================================
 redis.call('SET', decision_key, decision_record_json)
 redis.call('SET', status_key, restored_status_json)
+redis.call('SET', sequence_analysis_key, next_sequence)
+redis.call('ZADD', claimable_analysis_key, 'NX', next_sequence, task_id)
 -- Index the fresh decision ID for bounded discovery (metadata only; no authority)
 redis.call('SADD', index_key, recovery_decision_id)
 
@@ -6810,6 +8826,346 @@ class RedisGateway:
             )
         return tuple(candidates)
 
+    async def establish_pending_dispatch(self, intent: PendingDispatchIntent) -> bool:
+        if not isinstance(intent, PendingDispatchIntent):
+            raise TypeError("intent must be a PendingDispatchIntent")
+        record_json = intent.to_json()
+        index_key = pending_dispatch_index_key(intent.required_capability)
+        record_key = pending_dispatch_record_key(intent.task_id)
+        try:
+            raw_result = await self._client.eval(
+                ESTABLISH_PENDING_DISPATCH_LUA,
+                2,
+                index_key,
+                record_key,
+                intent.task_id,
+                record_json,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability script returned invalid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Redis command failed during pending-dispatch establishment"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"CREATED", "EXISTS", "RETIRED"}:
+            _raise_reachability_script_error(code)
+        return code == "CREATED"
+
+    async def clear_pending_dispatch(self, intent: PendingDispatchIntent) -> bool:
+        if not isinstance(intent, PendingDispatchIntent):
+            raise TypeError("intent must be a PendingDispatchIntent")
+        expected_json = intent.to_json()
+        index_key = pending_dispatch_index_key(intent.required_capability)
+        record_key = pending_dispatch_record_key(intent.task_id)
+        try:
+            raw_result = await self._client.eval(
+                CLEAR_PENDING_DISPATCH_LUA,
+                2,
+                index_key,
+                record_key,
+                intent.task_id,
+                expected_json,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability script returned invalid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Redis command failed during pending-dispatch clear"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"ABSENT", "REMOVED"}:
+            _raise_reachability_script_error(code)
+        return code == "REMOVED"
+
+    async def read_pending_dispatch(
+        self,
+        capability: str,
+        limit: int = MAX_REACHABILITY_READ_LIMIT,
+    ) -> tuple[PendingDispatchIntent, ...]:
+        clean_capability = normalize_required_capability(capability)
+        bounded_limit = validate_reachability_read_limit(limit)
+        index_key = pending_dispatch_index_key(clean_capability)
+        try:
+            rows = await self._client.zrange(
+                index_key, 0, bounded_limit - 1, withscores=True
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Pending-dispatch index has an incompatible Redis type"
+            ) from exc
+        if not rows:
+            return ()
+
+        task_ids: list[str] = []
+        for row in rows:
+            if not isinstance(row, (tuple, list)) or len(row) != 2:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index returned a malformed entry"
+                )
+            task_id = _decode_reachability_text(row[0])
+            try:
+                clean_task_id = validate_claimable_task_id(task_id)
+            except (TypeError, ValueError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index contains an invalid task ID"
+                ) from exc
+            if clean_task_id != task_id:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index contains a non-canonical task ID"
+                )
+            if _parse_reachability_score(row[1]) != 0:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index contains an invalid ordering score"
+                )
+            task_ids.append(task_id)
+
+        intents: list[PendingDispatchIntent] = []
+        for task_id in task_ids:
+            record_key = pending_dispatch_record_key(task_id)
+            try:
+                raw_result = await self._client.eval(
+                    READ_PENDING_DISPATCH_LUA,
+                    2,
+                    index_key,
+                    record_key,
+                    task_id,
+                )
+            except (NoPermissionError, AuthenticationError):
+                raise
+            except UnicodeDecodeError as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Reachability script returned invalid UTF-8"
+                ) from exc
+            except ResponseError as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Redis command failed during pending-dispatch read"
+                ) from exc
+            code, result = _decode_reachability_response(raw_result)
+            if code == "ABSENT":
+                if result:
+                    raise ReachabilityRecordCorruptionError(
+                        "Pending-dispatch read returned an invalid absent result"
+                    )
+                continue
+            if code != "OK" or len(result) != 1:
+                _raise_reachability_script_error(code)
+            record_json = _decode_reachability_text(result[0])
+            try:
+                intent = PendingDispatchIntent.from_json(record_json)
+            except (TypeError, ValueError, UnicodeDecodeError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch record is malformed"
+                ) from exc
+            if intent.task_id != task_id or intent.required_capability != clean_capability:
+                raise ReachabilityRecordCorruptionError(
+                    "Pending-dispatch index and record do not agree"
+                )
+            intents.append(intent)
+        return tuple(intents)
+
+    async def establish_delivery_expiry(
+        self, delivery: ClaimedUnacknowledgedDelivery
+    ) -> bool:
+        if not isinstance(delivery, ClaimedUnacknowledgedDelivery):
+            raise TypeError("delivery must be a ClaimedUnacknowledgedDelivery")
+        record_json = delivery.to_json()
+        deadline_score = timestamp_to_epoch_microseconds(delivery.delivery_expires_at)
+        index_key = delivery_expiry_index_key(delivery.required_capability)
+        task_member = delivery_expiry_member(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        record_key = delivery_expiry_record_key(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        try:
+            raw_result = await self._client.eval(
+                ESTABLISH_DELIVERY_EXPIRY_LUA,
+                2,
+                index_key,
+                record_key,
+                task_member,
+                record_json,
+                str(deadline_score),
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability script returned invalid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Redis command failed during delivery-expiry establishment"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"CREATED", "EXISTS", "RETIRED"}:
+            _raise_reachability_script_error(code)
+        return code == "CREATED"
+
+    async def clear_delivery_expiry(
+        self, delivery: ClaimedUnacknowledgedDelivery
+    ) -> bool:
+        if not isinstance(delivery, ClaimedUnacknowledgedDelivery):
+            raise TypeError("delivery must be a ClaimedUnacknowledgedDelivery")
+        expected_json = delivery.to_json()
+        deadline_score = timestamp_to_epoch_microseconds(delivery.delivery_expires_at)
+        index_key = delivery_expiry_index_key(delivery.required_capability)
+        task_member = delivery_expiry_member(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        record_key = delivery_expiry_record_key(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        try:
+            raw_result = await self._client.eval(
+                CLEAR_DELIVERY_EXPIRY_LUA,
+                2,
+                index_key,
+                record_key,
+                task_member,
+                expected_json,
+                str(deadline_score),
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except UnicodeDecodeError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Reachability script returned invalid UTF-8"
+            ) from exc
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Redis command failed during delivery-expiry clear"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"ABSENT", "REMOVED"}:
+            _raise_reachability_script_error(code)
+        return code == "REMOVED"
+
+    async def read_due_delivery_expiries(
+        self,
+        capability: str,
+        now: str,
+        limit: int = MAX_REACHABILITY_READ_LIMIT,
+    ) -> tuple[ClaimedUnacknowledgedDelivery, ...]:
+        clean_capability = normalize_required_capability(capability)
+        bounded_limit = validate_reachability_read_limit(limit)
+        now_score = timestamp_to_epoch_microseconds(now)
+        index_key = delivery_expiry_index_key(clean_capability)
+        try:
+            rows = await self._client.zrangebyscore(
+                index_key,
+                "-inf",
+                now_score,
+                start=0,
+                num=bounded_limit,
+                withscores=True,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise ReachabilityRecordCorruptionError(
+                "Delivery-expiry index has an incompatible Redis type"
+            ) from exc
+        if not rows:
+            return ()
+
+        task_members: list[str] = []
+        for row in rows:
+            if not isinstance(row, (tuple, list)) or len(row) != 2:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index returned a malformed entry"
+                )
+            task_member = _decode_reachability_text(row[0])
+            try:
+                decode_delivery_expiry_member(task_member)
+            except (TypeError, ValueError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index contains an invalid claim identity"
+                ) from exc
+            if _parse_reachability_score(row[1]) > now_score:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index returned a future deadline"
+                )
+            task_members.append(task_member)
+
+        deliveries: list[tuple[int, ClaimedUnacknowledgedDelivery]] = []
+        for task_member in task_members:
+            try:
+                task_id, assignment_id, fencing_epoch = decode_delivery_expiry_member(
+                    task_member
+                )
+            except (TypeError, ValueError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index contains an invalid claim identity"
+                ) from exc
+            record_key = delivery_expiry_record_key(
+                task_id, assignment_id, fencing_epoch
+            )
+            try:
+                raw_result = await self._client.eval(
+                    READ_DUE_DELIVERY_EXPIRIES_LUA,
+                    2,
+                    index_key,
+                    record_key,
+                    str(now_score),
+                    task_member,
+                )
+            except (NoPermissionError, AuthenticationError):
+                raise
+            except UnicodeDecodeError as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Reachability script returned invalid UTF-8"
+                ) from exc
+            except ResponseError as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Redis command failed during delivery-expiry read"
+                ) from exc
+            code, result = _decode_reachability_response(raw_result)
+            if code in {"ABSENT", "NOT_DUE"}:
+                if result:
+                    raise ReachabilityRecordCorruptionError(
+                        "Delivery-expiry read returned an invalid absent result"
+                    )
+                continue
+            if code != "OK" or len(result) != 2:
+                _raise_reachability_script_error(code)
+            score = _parse_reachability_score(result[0])
+            record_json = _decode_reachability_text(result[1])
+            try:
+                delivery = ClaimedUnacknowledgedDelivery.from_json(record_json)
+                expected_score = timestamp_to_epoch_microseconds(
+                    delivery.delivery_expires_at
+                )
+            except (TypeError, ValueError, UnicodeDecodeError) as exc:
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry record is malformed"
+                ) from exc
+            if (
+                delivery.task_id != task_id
+                or delivery.assignment_id != assignment_id
+                or delivery.fencing_epoch != fencing_epoch
+                or delivery.required_capability != clean_capability
+                or expected_score != score
+                or score > now_score
+            ):
+                raise ReachabilityRecordCorruptionError(
+                    "Delivery-expiry index and record do not agree"
+                )
+            deliveries.append((score, delivery))
+        deliveries.sort(key=lambda item: (item[0], item[1].task_id))
+        return tuple(delivery for _, delivery in deliveries)
+
     async def register_root_task(
         self,
         task: TaskRequested,
@@ -6863,17 +9219,29 @@ class RedisGateway:
         input_json = task_input.to_json()
         authority_json = root_authority.to_json()
         capability_json = required_cap_record.to_json()
+        intent = PendingDispatchIntent(
+            version=1,
+            task_id=task.task_id,
+            required_capability=required_cap_record.required_capability,
+        )
+        intent_json = intent.to_json()
+        intent_index_key = pending_dispatch_index_key(
+            required_cap_record.required_capability
+        )
+        intent_record_key = pending_dispatch_record_key(task.task_id)
 
         try:
             raw_result = await self._client.eval(
                 REGISTER_ROOT_TASK_LUA,
-                6,
+                8,
                 marker_key,
                 status_key,
                 lineage_key,
                 input_key,
                 authority_key,
                 capability_key,
+                intent_index_key,
+                intent_record_key,
                 marker_json,
                 status_json,
                 lineage_json,
@@ -6881,6 +9249,7 @@ class RedisGateway:
                 authority_json,
                 task.task_id,
                 capability_json,
+                intent_json,
             )
         except (NoPermissionError, AuthenticationError):
             raise
@@ -6902,6 +9271,14 @@ class RedisGateway:
         if result == "PARTIAL_CONFLICT":
             raise ConflictingRootTaskRegistrationError(
                 f"Root task '{task.task_id}' has inconsistent or partial authoritative state in storage"
+            )
+        if result.startswith("CORRUPT_"):
+            raise ReachabilityRecordCorruptionError(
+                f"Root registration reachability metadata is corrupt ({result})"
+            )
+        if result == "INTENT_WRITE_FAILED":
+            raise ReachabilityRecordWriteError(
+                "Root registration could not atomically establish pending-dispatch intent"
             )
         raise RuntimeError(f"Unexpected Redis register_root_task result: {result}")
 
@@ -7037,6 +9414,51 @@ class RedisGateway:
             canonical_json_dumps({"status": clean_status, "task_id": clean_task_id}),
         )
 
+    async def mark_root_dispatch_failed(self, task_id: str) -> None:
+        clean_task_id = validate_claimable_task_id(task_id)
+        intent_record_key = pending_dispatch_record_key(clean_task_id)
+        general_intent_index_key = pending_dispatch_index_key("general")
+        research_intent_index_key = pending_dispatch_index_key("research")
+        analysis_intent_index_key = pending_dispatch_index_key("analysis")
+        general_claimable_index_key = claimable_work_index_key("general")
+        research_claimable_index_key = claimable_work_index_key("research")
+        analysis_claimable_index_key = claimable_work_index_key("analysis")
+        keys = [
+            f"task.status:{clean_task_id}",
+            f"task.required_capability:{clean_task_id}",
+            intent_record_key,
+            general_intent_index_key,
+            research_intent_index_key,
+            analysis_intent_index_key,
+            general_claimable_index_key,
+            research_claimable_index_key,
+            analysis_claimable_index_key,
+        ]
+        failed_status = canonical_json_dumps(
+            {"status": "dispatch_failed", "task_id": clean_task_id}
+        )
+        try:
+            raw_result = await self._client.eval(
+                ROOT_DISPATCH_FAILED_LUA,
+                len(keys),
+                *keys,
+                clean_task_id,
+                failed_status,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                "Redis command failed during root dispatch failure transition"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if result or code not in {"FAILED", "REPLAYED"}:
+            if code.startswith("CORRUPT_"):
+                raise ReachabilityRecordCorruptionError(
+                    f"Root dispatch failure metadata is corrupt ({code})"
+                )
+            raise RuntimeError(f"Root dispatch failure transition rejected ({code})")
+
     async def get_status(self, task_id: str, now: str = "") -> str | None:
         clean_task_id = str(task_id).strip()
         if not clean_task_id:
@@ -7141,6 +9563,9 @@ class RedisGateway:
                         TaskNotClaimableError,
                         CompletionConflictError,
                         WaveAlreadyResolvedError,
+                        # A concurrent authoritative transition (for example
+                        # completion) removed the active claim after it was read.
+                        ClaimNotFoundError,
                     ):
                         pass
                     except CorruptAuthoritativeRecordError:
@@ -7635,8 +10060,23 @@ class RedisGateway:
         claim_payload: str,
         expected_continuation_version: int,
         is_root: bool,
+        delivery: ClaimedUnacknowledgedDelivery,
+        delivery_member: str,
+        delivery_score: int,
     ) -> Any:
         wave_id = await self._peek_wave_id_for_resumed_claim(clean_task_id)
+        general_claimable_key = claimable_work_index_key("general")
+        research_claimable_key = claimable_work_index_key("research")
+        analysis_claimable_key = claimable_work_index_key("analysis")
+        delivery_expiry_index = delivery_expiry_index_key(
+            delivery.required_capability
+        )
+        delivery_expiry_record = delivery_expiry_record_key(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        delivery_expiry_general = delivery_expiry_index_key("general")
+        delivery_expiry_research = delivery_expiry_index_key("research")
+        delivery_expiry_analysis = delivery_expiry_index_key("analysis")
         v2_keys = [
             f"task.status:{clean_task_id}",
             f"task.claim:{clean_task_id}",
@@ -7648,6 +10088,14 @@ class RedisGateway:
             f"task.authority_grant:{claim.root_task_id}:unused",
             f"task.continuation:{clean_task_id}:2",
             f"task.delegation_wave_resolution:{clean_task_id}:{wave_id}",
+            general_claimable_key,
+            research_claimable_key,
+            analysis_claimable_key,
+            delivery_expiry_index,
+            delivery_expiry_record,
+            delivery_expiry_general,
+            delivery_expiry_research,
+            delivery_expiry_analysis,
         ]
         try:
             return await self._client.eval(
@@ -7666,6 +10114,10 @@ class RedisGateway:
                 claim.execution_kind,
                 "1" if is_root else "0",
                 str(expected_continuation_version),
+                delivery.to_json(),
+                delivery_member,
+                str(delivery_score),
+                "0",
             )
         except (NoPermissionError, AuthenticationError):
             raise
@@ -7706,9 +10158,44 @@ class RedisGateway:
             "status": "working",
             "task_id": clean_task_id,
         })
+        delivery = ClaimedUnacknowledgedDelivery(
+            version=1,
+            task_id=clean_task_id,
+            assignment_id=claim.assignment_id,
+            fencing_epoch=claim.fencing_epoch,
+            delivery_expires_at=claim.delivery_expires_at,
+            prior_claimable_status=claim.prior_claimable_status,
+            required_capability=claim.assigned_capability,
+            continuation_version=claim.continuation_version,
+        )
+        delivery_member_value = delivery_expiry_member(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        delivery_score = timestamp_to_epoch_microseconds(
+            delivery.delivery_expires_at
+        )
+        if grant is not None:
+            claim_grant_key = (
+                f"task.authority_grant:{claim.root_task_id}:{grant.grant_id}"
+            )
+        else:
+            claim_grant_key = f"task.authority_grant:{claim.root_task_id}:unused"
+        general_claimable_key = claimable_work_index_key("general")
+        research_claimable_key = claimable_work_index_key("research")
+        analysis_claimable_key = claimable_work_index_key("analysis")
+        delivery_expiry_index = delivery_expiry_index_key(
+            delivery.required_capability
+        )
+        delivery_expiry_record = delivery_expiry_record_key(
+            delivery.task_id, delivery.assignment_id, delivery.fencing_epoch
+        )
+        delivery_expiry_general = delivery_expiry_index_key("general")
+        delivery_expiry_research = delivery_expiry_index_key("research")
+        delivery_expiry_analysis = delivery_expiry_index_key("analysis")
 
         # Keep the seven always-required keys at KEYS[1..7]; append the
-        # authority grant key as KEYS[8] only when a grant is supplied.
+        # grant and continuation keys at KEYS[8..10], then fixed reachability
+        # keys at KEYS[11..15].
         keys = [
             status_key,
             claim_key,
@@ -7717,9 +10204,18 @@ class RedisGateway:
             continuation_latest_key,
             authority_key,
             deadline_key,
+            claim_grant_key,
+            f"task.continuation:{clean_task_id}:_unused",
+            f"task.delegation_wave_resolution:{clean_task_id}:_unused",
+            general_claimable_key,
+            research_claimable_key,
+            analysis_claimable_key,
+            delivery_expiry_index,
+            delivery_expiry_record,
+            delivery_expiry_general,
+            delivery_expiry_research,
+            delivery_expiry_analysis,
         ]
-        if grant is not None:
-            keys.append(f"task.authority_grant:{claim.root_task_id}:{grant.grant_id}")
 
         try:
             if (
@@ -7735,6 +10231,9 @@ class RedisGateway:
                     claim_payload=claim_payload,
                     expected_continuation_version=expected_continuation_version,
                     is_root=is_root,
+                    delivery=delivery,
+                    delivery_member=delivery_member_value,
+                    delivery_score=delivery_score,
                 )
             else:
                 raw_res = await self._client.eval(
@@ -7753,6 +10252,10 @@ class RedisGateway:
                     claim.execution_kind,
                     "1" if is_root else "0",
                     str(expected_continuation_version),
+                    delivery.to_json(),
+                    delivery_member_value,
+                    str(delivery_score),
+                    "1" if grant is not None else "0",
                 )
         except (NoPermissionError, AuthenticationError):
             raise
@@ -7773,6 +10276,15 @@ class RedisGateway:
             replay_raw = raw_res[1] if isinstance(raw_res[1], str) else raw_res[1].decode("utf-8")
             existing_claim = ActiveClaim.from_json(replay_raw)
             return (existing_claim, True)
+
+        if code == "CONFLICTING_DELIVERY_EXPIRY_INCARNATION":
+            raise ReachabilityRecordConflictError(
+                "Delivery-expiry record conflicts with the new claim incarnation"
+            )
+        if code == "DELIVERY_EXPIRY_WRITE_FAILED":
+            raise ReachabilityRecordWriteError(
+                "Delivery-expiry tracking could not be established for the claim"
+            )
 
         if code == "ALREADY_ACKNOWLEDGED":
             raise TaskAlreadyClaimedError(f"Task '{clean_task_id}' assignment is already acknowledged")
@@ -7879,9 +10391,6 @@ class RedisGateway:
 
         if code in ("MISSING_ROOT_AUTHORITY", "CORRUPT_ROOT_AUTHORITY", "INVALID_GRANT_BOUNDS"):
             raise DelegationConflictError(f"Root authority or grant validation failed for task '{clean_task_id}': {code}")
-            raise CorruptAuthoritativeRecordError(
-                f"Corrupt or missing RootAuthorityRecord on root task '{claim.root_task_id}'"
-            )
 
         if code in ("INVALID_ROOT_AUTHORITY_BOUNDS", "INVALID_ROOT_AUTHORITY_EDGES"):
             raise TaskNotClaimableError(
@@ -7910,6 +10419,19 @@ class RedisGateway:
         if code in ("CORRUPT_CLAIM", "CORRUPT_FENCE", "CORRUPT_STATUS"):
             raise CorruptAuthoritativeRecordError(f"Corrupt authoritative record found on task '{clean_task_id}': {code}")
 
+        if code.startswith("CORRUPT_"):
+            if "CLAIMABLE" in code:
+                raise ClaimableWorkIndexCorruptionError(
+                    f"Claimable-work membership is corrupt ({code})"
+                )
+            if "DELIVERY_EXPIRY" in code:
+                raise ReachabilityRecordCorruptionError(
+                    f"Delivery-expiry tracking is corrupt ({code})"
+                )
+            raise CorruptAuthoritativeRecordError(
+                f"Authoritative claim state is corrupt ({code})"
+            )
+
         raise RuntimeError(f"Unexpected claim result code: {code}")
 
     async def acknowledge_claim(
@@ -7931,16 +10453,23 @@ class RedisGateway:
         )
 
         claim_key = f"task.claim:{clean_task_id}"
+        delivery_general_key = delivery_expiry_index_key("general")
+        delivery_research_key = delivery_expiry_index_key("research")
+        delivery_analysis_key = delivery_expiry_index_key("analysis")
 
         try:
             raw_res = await self._client.eval(
                 ACKNOWLEDGE_CLAIM_LUA,
-                1,
+                4,
                 claim_key,
+                delivery_general_key,
+                delivery_research_key,
+                delivery_analysis_key,
                 clean_assignment_id,
                 clean_principal_id,
                 clean_time,
                 clean_exec_expires,
+                clean_task_id,
             )
         except (NoPermissionError, AuthenticationError):
             raise
@@ -7968,7 +10497,7 @@ class RedisGateway:
         if code == "LEASE_EXPIRED":
             raise ClaimDeliveryLeaseExpiredError(f"Delivery lease for assignment '{clean_assignment_id}' has expired")
 
-        if code == "CORRUPT_CLAIM":
+        if code.startswith(("CORRUPT_", "WRONG_KEY_TYPE_", "MISSING_")):
             raise CorruptAuthoritativeRecordError(
                 f"Corrupt ActiveClaim at key '{claim_key}': malformed claim record during acknowledge"
             )
@@ -7984,13 +10513,33 @@ class RedisGateway:
         )
         claim_key = f"task.claim:{clean_task_id}"
         status_key = f"task.status:{clean_task_id}"
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        sequence_general_key = claimable_work_sequence_key("general")
+        sequence_research_key = claimable_work_sequence_key("research")
+        sequence_analysis_key = claimable_work_sequence_key("analysis")
+        delivery_general_key = delivery_expiry_index_key("general")
+        delivery_research_key = delivery_expiry_index_key("research")
+        delivery_analysis_key = delivery_expiry_index_key("analysis")
         try:
             res = await self._client.eval(
                 EXPIRE_DELIVERY_LEASE_LUA,
-                2,
+                12,
                 claim_key,
                 status_key,
+                claimable_general_key,
+                claimable_research_key,
+                claimable_analysis_key,
+                sequence_general_key,
+                sequence_research_key,
+                sequence_analysis_key,
+                delivery_general_key,
+                delivery_research_key,
+                delivery_analysis_key,
+                f"task.required_capability:{clean_task_id}",
                 now_iso,
+                clean_task_id,
             )
         except (NoPermissionError, AuthenticationError):
             raise
@@ -8010,7 +10559,11 @@ class RedisGateway:
             return True
         if code in ("NOOP", 0, "0"):
             return False
-        if code in ("CORRUPT_CLAIM", "CORRUPT_STATUS"):
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Claimable sequence overflow during lease expiry for task '{clean_task_id}'"
+            )
+        if code.startswith(("CORRUPT_", "WRONG_KEY_TYPE_", "MISSING_")):
             raise CorruptAuthoritativeRecordError(
                 f"Corrupt authoritative record on task '{clean_task_id}' during lease expiry: {code}"
             )
@@ -8029,7 +10582,7 @@ class RedisGateway:
         now: str,
     ) -> tuple[DelegationProposalRecord, bool]:
         clean_parent = str(parent_task_id).strip()
-        clean_child = str(proposal.child_task_id).strip()
+        clean_child = validate_claimable_task_id(proposal.child_task_id)
         clean_proposal_id = str(proposal.proposal_id).strip()
 
         if not clean_parent or not clean_child or not clean_proposal_id:
@@ -8067,6 +10620,10 @@ class RedisGateway:
             "task_id": clean_parent,
             "updated_at": now_iso,
         }
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        claimable_sequence_key = claimable_work_sequence_key("analysis")
 
         keys = [
             f"task.delegation_proposal:{clean_parent}:{clean_proposal_id}",
@@ -8092,6 +10649,10 @@ class RedisGateway:
             f"task.claim_deadline:{clean_child}",
             f"task.fence:{clean_child}",
             "agent.hints.analysis",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            claimable_sequence_key,
         ]
 
         argv = [
@@ -8119,6 +10680,7 @@ class RedisGateway:
             canonical_json_dumps(parent_status_dict),
             yield_record.to_json(),
             wake_up_hint.to_json(),
+            str(MAX_CLAIMABLE_SEQUENCE),
         ]
 
         try:
@@ -8215,6 +10777,14 @@ class RedisGateway:
 
         if code in ("CHILD_TASK_ALREADY_EXISTS", "YIELD_ALREADY_EXISTS"):
             raise ConflictingChildTaskRegistrationError(f"Child task or yield record for '{clean_child}' already exists: {code}")
+        if code == "CHILD_ALREADY_CLAIMABLE":
+            raise ConflictingChildTaskRegistrationError(
+                f"Child task '{clean_child}' already has claimable-work membership"
+            )
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Claimable-work insertion sequence reached {MAX_CLAIMABLE_SEQUENCE}"
+            )
 
         if code in ("ROOT_AUTHORITY_BINDING_MISMATCH", "GRANT_ROOT_BINDING_MISMATCH", "GRANT_ID_MISMATCH", "DELEGATION_EDGE_NOT_PERMITTED"):
             raise DelegationConflictError(f"Delegation authority conflict on parent task '{clean_parent}': {code}")
@@ -8400,12 +10970,24 @@ class RedisGateway:
         if len(child_task_inputs) != len(wake_up_hints):
             raise ValueError("wake_up_hints length must match child_task_inputs length")
 
+        input_order = tuple(validate_claimable_task_id(ti.task_id) for ti in child_task_inputs)
+        hint_order = tuple(validate_claimable_task_id(h.task_id) for h in wake_up_hints)
+        if len(set(input_order)) != len(input_order) or len(set(hint_order)) != len(hint_order):
+            raise ValueError("child_task_inputs and wake_up_hints must contain distinct task IDs")
         inputs_by_id = {ti.task_id: ti for ti in child_task_inputs}
         hints_by_id = {h.task_id: h for h in wake_up_hints}
         if tuple(sorted(inputs_by_id.keys())) != accepted_wave.required_child_task_ids:
             raise ValueError("child_task_inputs IDs must match accepted_wave.required_child_task_ids")
         if tuple(sorted(hints_by_id.keys())) != accepted_wave.required_child_task_ids:
             raise ValueError("wake_up_hints IDs must match accepted_wave.required_child_task_ids")
+        if proposal.proposed_child_task_ids is not None:
+            ordered_children = list(proposal.proposed_child_task_ids)
+            if input_order != tuple(ordered_children) or hint_order != tuple(ordered_children):
+                raise ValueError(
+                    "child_task_inputs and wake_up_hints must follow proposed_child_task_ids"
+                )
+        else:
+            ordered_children = list(accepted_wave.required_child_task_ids)
         if parent_continuation.required_child_task_ids != accepted_wave.required_child_task_ids:
             raise ValueError("parent_continuation membership must match accepted_wave")
         if parent_continuation.wave_id != clean_wave_id or parent_continuation.parent_task_id != clean_parent:
@@ -8419,7 +11001,6 @@ class RedisGateway:
             else normalize_canonical_utc_timestamp(datetime.now(UTC))
         )
 
-        ordered_children = list(accepted_wave.required_child_task_ids)
         child_count = len(ordered_children)
 
         def _child_bundle(idx: int) -> tuple[str, str, str, str, str, str, str, str, str]:
@@ -8481,6 +11062,10 @@ class RedisGateway:
             "task_id": clean_parent,
             "updated_at": now_iso,
         }
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        claimable_sequence_key = claimable_work_sequence_key("analysis")
 
         keys = [
             f"task.delegation_wave_proposal:{clean_parent}:{clean_proposal_id}",
@@ -8528,6 +11113,10 @@ class RedisGateway:
             f"task.artifact:{art2.producing_task_id}:{art2.artifact_id}:{art2.artifact_version}",
             f"task.artifact:{art3.producing_task_id}:{art3.artifact_id}:{art3.artifact_version}",
             f"task.artifact:{art4.producing_task_id}:{art4.artifact_id}:{art4.artifact_version}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            claimable_sequence_key,
         ]
 
         argv = [
@@ -8557,6 +11146,7 @@ class RedisGateway:
             c4_id, c4_status_json, c4_lineage_json, c4_cap_json, c4_input_json, c4_hint_json, c4_art_id, c4_art_ver,
             "" if accepted_wave.required_success_fraction is None else str(accepted_wave.required_success_fraction.numerator),
             "" if accepted_wave.required_success_fraction is None else str(accepted_wave.required_success_fraction.denominator),
+            str(MAX_CLAIMABLE_SEQUENCE),
         ]
 
         try:
@@ -8650,6 +11240,14 @@ class RedisGateway:
         if code in ("CHILD_TASK_ALREADY_EXISTS", "YIELD_ALREADY_EXISTS", "WAVE_ALREADY_EXISTS"):
             raise ConflictingChildTaskRegistrationError(
                 f"Child task, wave, or yield record for '{clean_parent}' already exists: {code}"
+            )
+        if code == "CHILD_ALREADY_CLAIMABLE":
+            raise ConflictingChildTaskRegistrationError(
+                f"Wave child already has claimable-work membership: {code}"
+            )
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Claimable-work insertion sequence cannot fit {child_count} children"
             )
         if code in (
             "ROOT_AUTHORITY_BINDING_MISMATCH",
@@ -8836,6 +11434,10 @@ class RedisGateway:
             marker_json = ""
             parent_status_json = ""
 
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        claimable_research_sequence_key = claimable_work_sequence_key("research")
         keys = [
             f"task.completion:{clean_task}:{command.completion_command_id}",
             f"task.status:{clean_task}",
@@ -8851,6 +11453,11 @@ class RedisGateway:
             continuation_latest_key,
             child_marker_key,
             hint_queue_key,
+            f"task.required_capability:{clean_parent if is_child else clean_task}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            claimable_research_sequence_key,
         ]
 
         argv = [
@@ -8876,6 +11483,7 @@ class RedisGateway:
             marker_json,
             status_json,
             parent_status_json,
+            str(MAX_CLAIMABLE_SEQUENCE),
         ]
 
         try:
@@ -8971,6 +11579,11 @@ class RedisGateway:
         s3_id = ordered_children[2] if child_count >= 3 else ordered_children[0]
         s4_id = ordered_children[3] if child_count >= 4 else ordered_children[0]
 
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        claimable_research_sequence_key = claimable_work_sequence_key("research")
+        delivery_analysis_key = delivery_expiry_index_key("analysis")
         keys = [
             f"task.completion:{clean_task}:{command.completion_command_id}",
             f"task.status:{clean_task}",
@@ -9025,6 +11638,12 @@ class RedisGateway:
             f"task.required_capability:{s4_id}",
             f"task.input:{s4_id}:1",
             f"task.child_completion:{s4_id}",
+            f"task.required_capability:{clean_parent}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            claimable_research_sequence_key,
+            delivery_analysis_key,
         ]
 
         argv = [
@@ -9060,6 +11679,7 @@ class RedisGateway:
             s2_id,
             s3_id,
             s4_id,
+            str(MAX_CLAIMABLE_SEQUENCE),
         ]
 
         try:
@@ -9161,6 +11781,11 @@ class RedisGateway:
 
         if code == "PROOF_MISMATCH":
             raise InvalidClaimProofError("Assignment proof verification failed")
+
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Research claimable-work insertion sequence reached {MAX_CLAIMABLE_SEQUENCE}"
+            )
 
         if code in ("FENCE_NOT_FOUND", "FENCE_MISMATCH"):
             raise TaskAlreadyClaimedError(
@@ -9413,6 +12038,10 @@ class RedisGateway:
             expected_continuation_version=1,
         )
 
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        claimable_research_sequence_key = claimable_work_sequence_key("research")
         keys = [
             f"task.status:{clean_child}",
             f"task.claim:{clean_child}",
@@ -9426,6 +12055,11 @@ class RedisGateway:
             f"task.continuation_latest:{clean_parent}",
             f"task.child_completion:{clean_child}",
             "agent.hints.research",
+            f"task.required_capability:{clean_parent}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            claimable_research_sequence_key,
         ]
 
         argv = [
@@ -9437,6 +12071,7 @@ class RedisGateway:
             parent_status_json,
             marker_json,
             hint.to_json(),
+            str(MAX_CLAIMABLE_SEQUENCE),
         ]
 
         try:
@@ -9511,7 +12146,12 @@ class RedisGateway:
                 f"Structural validation failed during timeout materialization on task '{clean_child}': {code}"
             )
 
-        if code.startswith(("WRONG_KEY_TYPE_", "CORRUPT_")):
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Research claimable-work insertion sequence reached {MAX_CLAIMABLE_SEQUENCE}"
+            )
+
+        if code == "MISSING_PARENT_CAPABILITY" or code.startswith(("WRONG_KEY_TYPE_", "CORRUPT_")):
             raise CorruptAuthoritativeRecordError(
                 f"Authoritative record corruption detected on task '{clean_child}': {code}"
             )
@@ -9601,6 +12241,11 @@ class RedisGateway:
         s3_id = ordered_children[2] if child_count >= 3 else ordered_children[0]
         s4_id = ordered_children[3] if child_count >= 4 else ordered_children[0]
 
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        claimable_research_sequence_key = claimable_work_sequence_key("research")
+        delivery_analysis_key = delivery_expiry_index_key("analysis")
         keys = [
             f"task.status:{clean_child}",
             f"task.claim:{clean_child}",
@@ -9658,6 +12303,12 @@ class RedisGateway:
             f"task.input:{s4_id}:1",
             f"task.child_completion:{s4_id}",
             f"task.claim_expiry:{s4_id}",
+            f"task.required_capability:{clean_parent}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            claimable_research_sequence_key,
+            delivery_analysis_key,
         ]
         argv = [
             clean_child,
@@ -9677,6 +12328,7 @@ class RedisGateway:
             s2_id,
             s3_id,
             s4_id,
+            str(MAX_CLAIMABLE_SEQUENCE),
         ]
 
         try:
@@ -9757,7 +12409,12 @@ class RedisGateway:
                 f"Wave child timeout preconditions failed on task '{clean_child}': {code}"
             )
 
-        if code.startswith(("WRONG_KEY_TYPE_", "CORRUPT_", "WAVE_CONSISTENCY_")):
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Research claimable-work insertion sequence reached {MAX_CLAIMABLE_SEQUENCE}"
+            )
+
+        if code == "MISSING_PARENT_CAPABILITY" or code.startswith(("WRONG_KEY_TYPE_", "CORRUPT_", "WAVE_CONSISTENCY_")):
             raise CorruptAuthoritativeRecordError(
                 f"Authoritative record corruption detected on task '{clean_child}': {code}"
             )
@@ -9860,6 +12517,9 @@ class RedisGateway:
                         event_payload=event_payload,
                     )
 
+        claimable_work_index_key_general = claimable_work_index_key("general")
+        claimable_work_index_key_research = claimable_work_index_key("research")
+        claimable_work_index_key_analysis = claimable_work_index_key("analysis")
         keys = [
             f"task.status:{clean_task}",
             f"task.claim:{clean_task}",
@@ -9868,6 +12528,9 @@ class RedisGateway:
             f"task.outcome:{clean_task}",
             f"task.result:{clean_task}",
             "agent.events",
+            claimable_work_index_key_general,
+            claimable_work_index_key_research,
+            claimable_work_index_key_analysis,
         ]
         argv = [
             clean_task,
@@ -9953,6 +12616,9 @@ class RedisGateway:
                 f"Missing or invalid TaskContinuationV2 for parent '{clean_parent}'"
             )
 
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
         keys = [
             f"task.status:{clean_task}",
             f"task.claim:{clean_task}",
@@ -9969,6 +12635,9 @@ class RedisGateway:
             f"task.continuation_latest:{clean_parent}",
             f"task.delegation_wave:{clean_parent}:{cont.wave_id}",
             f"task.delegation_wave_resolution:{clean_parent}:{cont.wave_id}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
         ]
         argv = [
             clean_task,
@@ -10130,6 +12799,12 @@ class RedisGateway:
                         restored_status_json=restored_status_json,
                     )
 
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        sequence_general_key = claimable_work_sequence_key("general")
+        sequence_research_key = claimable_work_sequence_key("research")
+        sequence_analysis_key = claimable_work_sequence_key("analysis")
         keys = [
             f"task.status:{clean_task}",
             f"task.claim:{clean_task}",
@@ -10138,6 +12813,13 @@ class RedisGateway:
             f"task.recovery_decision:{clean_task}:{clean_dec_id}",
             f"task.outcome:{clean_task}",
             f"task.recovery_decisions:{clean_task}",
+            f"task.required_capability:{clean_task}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            sequence_general_key,
+            sequence_research_key,
+            sequence_analysis_key,
         ]
         argv = [
             clean_task,
@@ -10205,7 +12887,11 @@ class RedisGateway:
                 f"Fencing epoch mismatch during recovery resolution for task '{clean_task}'"
             )
 
-        if code.startswith(("WRONG_KEY_TYPE_", "CORRUPT_")):
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Claimable sequence overflow during recovery for task '{clean_task}'"
+            )
+        if code.startswith(("WRONG_KEY_TYPE_", "CORRUPT_", "MISSING_")):
             raise CorruptAuthoritativeRecordError(
                 f"Authoritative record corruption detected on task '{clean_task}': {code}"
             )
@@ -10229,6 +12915,10 @@ class RedisGateway:
                 f"Missing or invalid TaskContinuationV2 for parent '{clean_parent}'"
             )
 
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        sequence_analysis_key = claimable_work_sequence_key("analysis")
         keys = [
             f"task.status:{clean_task}",
             f"task.claim:{clean_task}",
@@ -10245,6 +12935,11 @@ class RedisGateway:
             f"task.delegation_wave:{clean_parent}:{cont.wave_id}",
             f"task.delegation_wave_resolution:{clean_parent}:{cont.wave_id}",
             f"task.recovery_decisions:{clean_task}",
+            f"task.required_capability:{clean_task}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            sequence_analysis_key,
         ]
         argv = [
             clean_task,
@@ -10323,6 +13018,10 @@ class RedisGateway:
             disp = _s(raw_res[1]) if len(raw_res) > 1 else command.disposition
             raise RecoveryPreconditionFailedError(f"Unsupported recovery disposition: '{disp}'")
 
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Claimable sequence overflow during recovery for task '{clean_task}'"
+            )
         if code.startswith(("WRONG_KEY_TYPE_", "CORRUPT_")):
             raise CorruptAuthoritativeRecordError(
                 f"Authoritative record corruption detected on task '{clean_task}': {code}"
@@ -10585,6 +13284,11 @@ class RedisGateway:
         s3_id = ordered_children[2] if child_count >= 3 else ordered_children[0]
         s4_id = ordered_children[3] if child_count >= 4 else ordered_children[0]
 
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        claimable_research_sequence_key = claimable_work_sequence_key("research")
+        delivery_analysis_key = delivery_expiry_index_key("analysis")
         keys = [
             f"task.status:{clean_parent}",
             f"task.children:{clean_parent}",
@@ -10634,6 +13338,12 @@ class RedisGateway:
             f"task.input:{s4_id}:1",
             f"task.child_completion:{s4_id}",
             f"task.claim_expiry:{s4_id}",
+            f"task.required_capability:{clean_parent}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            claimable_research_sequence_key,
+            delivery_analysis_key,
         ]
         argv = [
             clean_parent,
@@ -10648,6 +13358,7 @@ class RedisGateway:
             s2_id,
             s3_id,
             s4_id,
+            str(MAX_CLAIMABLE_SEQUENCE),
         ]
 
         try:
@@ -10689,6 +13400,11 @@ class RedisGateway:
         if code in ("PARENT_NOT_WAITING", "CONTINUATION_NOT_ACTIVE"):
             raise TaskNotClaimableError(
                 f"Delegation wave '{clean_wave}' preconditions not met on parent '{clean_parent}': {code}"
+            )
+
+        if code == "SEQUENCE_OVERFLOW":
+            raise ClaimableWorkIndexWriteError(
+                f"Research claimable-work insertion sequence reached {MAX_CLAIMABLE_SEQUENCE}"
             )
 
         if code.startswith(("WRONG_KEY_TYPE_", "CORRUPT_", "MISSING_", "WAVE_CONSISTENCY_", "CHILD_", "LINEAGE_", "FENCE_")) or code in ("TASK_NOT_FOUND", "CONTINUATION_LATEST_MISMATCH"):
@@ -10779,6 +13495,10 @@ class RedisGateway:
         s3_id = ordered_children[2] if child_count >= 3 else ordered_children[0]
         s4_id = ordered_children[3] if child_count >= 4 else ordered_children[0]
 
+        claimable_general_key = claimable_work_index_key("general")
+        claimable_research_key = claimable_work_index_key("research")
+        claimable_analysis_key = claimable_work_index_key("analysis")
+        delivery_analysis_key = delivery_expiry_index_key("analysis")
         keys = [
             f"task.delegation_wave_cancellation:{clean_parent}:{clean_dec_id}",
             f"task.status:{clean_parent}",
@@ -10829,6 +13549,10 @@ class RedisGateway:
             f"task.child_completion:{s4_id}",
             f"task.claim_expiry:{s4_id}",
             f"task.delegation_wave_cancellation_ref:{clean_parent}:{clean_wave}",
+            claimable_general_key,
+            claimable_research_key,
+            claimable_analysis_key,
+            delivery_analysis_key,
         ]
         argv = [
             clean_parent,
@@ -11296,7 +14020,7 @@ class RedisGateway:
         In accordance with ADR-0006 and ADR-0007:
         - In authenticated_claim mode, publishes exactly one WakeUpHint to agent.hints.{canonical_capability}.
         - In legacy_push mode, RPUSH of TaskRequested and transition of task.status to 'pending' commit together
-          in an atomic transaction pipeline (transaction=True).
+          with pending membership in the atomic root-dispatch Lua script.
         """
         if capability is None or not isinstance(capability, str):
             raise ValueError("Authoritative dispatch capability is required")
@@ -11320,21 +14044,93 @@ class RedisGateway:
                 execution_kind="initial",
                 task_id=task.task_id,
             )
-            async with self._client.pipeline(transaction=True) as pipe:
-                pipe.rpush(hint_target, hint.to_json())
-                pipe.set(
-                    f"task.status:{task.task_id}",
-                    json.dumps({"task_id": task.task_id, "status": "pending"}),
-                )
-                await pipe.execute()
+            delivery_target = hint_target
+            delivery_payload = hint.to_json()
         else:
-            async with self._client.pipeline(transaction=True) as pipe:
-                pipe.rpush(approved_target, task.to_json())
-                pipe.set(
-                    f"task.status:{task.task_id}",
-                    json.dumps({"task_id": task.task_id, "status": "pending"}),
+            delivery_target = approved_target
+            delivery_payload = task.to_json()
+
+        clean_task_id = validate_claimable_task_id(task.task_id)
+        capability_key = f"task.required_capability:{clean_task_id}"
+        intent_record_key = pending_dispatch_record_key(clean_task_id)
+        general_claimable_key = claimable_work_index_key("general")
+        research_claimable_key = claimable_work_index_key("research")
+        analysis_claimable_key = claimable_work_index_key("analysis")
+        general_sequence_key = claimable_work_sequence_key("general")
+        research_sequence_key = claimable_work_sequence_key("research")
+        analysis_sequence_key = claimable_work_sequence_key("analysis")
+        general_intent_index_key = pending_dispatch_index_key("general")
+        research_intent_index_key = pending_dispatch_index_key("research")
+        analysis_intent_index_key = pending_dispatch_index_key("analysis")
+        keys = [
+            f"task.status:{clean_task_id}",
+            capability_key,
+            intent_record_key,
+            general_claimable_key,
+            research_claimable_key,
+            analysis_claimable_key,
+            general_sequence_key,
+            research_sequence_key,
+            analysis_sequence_key,
+            general_intent_index_key,
+            research_intent_index_key,
+            analysis_intent_index_key,
+            delivery_target,
+        ]
+        intent_json = {
+            name: PendingDispatchIntent(
+                version=1,
+                task_id=clean_task_id,
+                required_capability=name,
+            ).to_json()
+            for name in ("general", "research", "analysis")
+        }
+        status_payload = canonical_json_dumps(
+            {"status": "pending", "task_id": clean_task_id}
+        )
+        try:
+            raw_result = await self._client.eval(
+                ROOT_DISPATCH_LUA,
+                len(keys),
+                *keys,
+                clean_task_id,
+                capability,
+                intent_json["general"],
+                intent_json["research"],
+                intent_json["analysis"],
+                str(MAX_CLAIMABLE_SEQUENCE),
+                status_payload,
+                delivery_payload,
+            )
+        except (NoPermissionError, AuthenticationError):
+            raise
+        except ResponseError as exc:
+            raise CorruptAuthoritativeRecordError(
+                "Redis command failed during atomic root dispatch"
+            ) from exc
+        code, result = _decode_reachability_response(raw_result)
+        if code in {"DISPATCHED", "REPLAYED"}:
+            if code == "DISPATCHED" and len(result) != 1:
+                raise ReachabilityRecordCorruptionError(
+                    "Root dispatch script returned an invalid sequence result"
                 )
-                await pipe.execute()
+            return
+        if code == "SEQUENCE_OVERFLOW":
+            raise OverflowError(
+                f"Claimable-work insertion sequence reached {MAX_CLAIMABLE_SEQUENCE}"
+            )
+        if code.startswith("CORRUPT_"):
+            error = (
+                ClaimableWorkIndexCorruptionError
+                if "CLAIMABLE" in code or "SEQUENCE" in code
+                else ReachabilityRecordCorruptionError
+            )
+            raise error(f"Root dispatch state is corrupt ({code})")
+        if code == "CAPABILITY_MISMATCH":
+            raise CorruptAuthoritativeRecordError(
+                "Dispatch capability does not match the authoritative required capability"
+            )
+        raise RuntimeError(f"Root dispatch transition rejected ({code})")
 
     async def enqueue(
         self,
@@ -11527,6 +14323,9 @@ class RedisGateway:
                             TaskNotClaimableError,
                             CompletionConflictError,
                             WaveAlreadyResolvedError,
+                            # A concurrent authoritative transition (for example
+                            # completion) removed the active claim after it was read.
+                            ClaimNotFoundError,
                         ):
                             pass
                         except CorruptAuthoritativeRecordError:

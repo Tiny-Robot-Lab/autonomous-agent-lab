@@ -36,6 +36,7 @@ from orchestrator.application.inference_history import (
 from orchestrator.application.ports import (
     CapabilityMismatchError,
     ClaimDeadlineNotExpiredError,
+    ClaimNotFoundError,
     ClaimTimeoutConflictError,
     RecoveryConflictError,
 )
@@ -1830,7 +1831,7 @@ def test_ast_all_eval_calls_in_try_blocks() -> None:
     visitor = EvalVisitor()
     visitor.visit(tree)
 
-    assert len(visitor.eval_calls) == 28, f"Expected 28 direct eval calls, found {len(visitor.eval_calls)}"
+    assert len(visitor.eval_calls) == 36, f"Expected 36 direct eval calls, found {len(visitor.eval_calls)}"
 
     messages: list[str] = []
     for call in visitor.eval_calls:
@@ -1854,7 +1855,11 @@ def test_ast_all_eval_calls_in_try_blocks() -> None:
                                 )
                                 assert (
                                     isinstance(stmt.exc, ast.Call)
-                                    and stmt.exc.func.id == "CorruptAuthoritativeRecordError"
+                                    and stmt.exc.func.id
+                                    in {
+                                        "CorruptAuthoritativeRecordError",
+                                        "ReachabilityRecordCorruptionError",
+                                    }
                                 ), f"eval at line {call.lineno} does not raise CorruptAuthoritativeRecordError"
                                 arg = stmt.exc.args[0]
                                 assert isinstance(arg, ast.Constant), (
@@ -1871,7 +1876,7 @@ def test_ast_all_eval_calls_in_try_blocks() -> None:
                 break
         assert "ResponseError" in caught_types and handler_found, f"eval at line {call.lineno} does not catch ResponseError"
 
-    assert len(messages) == 28
+    assert len(messages) == 36
 
 
 @pytest.mark.anyio
@@ -2310,3 +2315,77 @@ async def test_reader_optional_now_protocol_and_typeerror_propagation() -> None:
     res_after = await eval_use_case.execute(op_principal, "child-det", now=after)
     assert res_after.action == "claim_timed_out"
     assert res_after.status == "claim_timed_out"
+
+
+@pytest.mark.anyio
+async def test_evaluate_expiry_tolerates_claim_removed_by_concurrent_completion() -> None:
+    """Issue #280 Increment 7 (H6): a concurrent authoritative transition can remove
+    the active claim between EvaluateExpiry's claim read and its expiry transition.
+
+    The store still reports ClaimNotFoundError (the correct internal semantic
+    result); EvaluateExpiry must re-read authoritative status instead of letting the
+    error escape, and must not mutate the concurrently completed task.
+    """
+    store = InMemoryAuthoritativeTaskStore()
+    expires_dt = datetime(2026, 11, 22, 12, 0, 0, tzinfo=UTC)
+    expires_iso = normalize_canonical_utc_timestamp(expires_dt)
+    after_iso = normalize_canonical_utc_timestamp(expires_dt + timedelta(seconds=1))
+
+    task_id = "task-h6-race"
+    store.statuses[task_id] = "working"
+    store.fences[task_id] = 1
+    stale_claim = ActiveClaim(
+        task_id=task_id,
+        root_task_id=task_id,
+        assignment_id="asgn-h6",
+        claim_id="claim-h6",
+        turn_id="turn-h6",
+        fencing_epoch=1,
+        runtime_principal_id="p-w",
+        bound_agent_id="a-w",
+        assigned_capability="research",
+        execution_kind="initial",
+        prior_claimable_status="pending",
+        proof_digest="digest",
+        request_id="req-h6",
+        delivery_expires_at=expires_iso,
+        claimed_at=expires_iso,
+        state="acknowledged",
+        acknowledged_at=expires_iso,
+        execution_expires_at=expires_iso,
+    )
+
+    # EvaluateExpiry reads the expired acknowledged claim (a snapshot taken just
+    # before the racing completion consumed it).
+    async def read_claim_before_concurrent_completion(tid: str) -> ActiveClaim | None:
+        return stale_claim if tid == task_id else None
+
+    store.get_active_claim = read_claim_before_concurrent_completion
+
+    raised: list[Exception] = []
+
+    async def transition_after_concurrent_completion(tid: str, now: str) -> Any:
+        # The racing completion wins before the transition runs: the claim is gone
+        # and status is terminal, so the Redis adapter reports ClaimNotFoundError.
+        store.statuses[tid] = "completed"
+        exc = ClaimNotFoundError(f"Active claim for task '{tid}' not found")
+        raised.append(exc)
+        raise exc
+
+    store.transition_expired_claim = transition_after_concurrent_completion
+
+    op_principal = RuntimePrincipal(
+        principal_id="p-op",
+        bound_agent_id="a-op",
+        authorized_capabilities=("recovery_operator",),
+        active=True,
+    )
+    result = await EvaluateExpiry(store).execute(op_principal, task_id, now=after_iso)
+
+    assert len(raised) == 1 and isinstance(raised[0], ClaimNotFoundError)
+    assert result.action == "none"
+    assert result.status == "completed"
+    assert result.expiry_record is None
+    assert store.statuses[task_id] == "completed"
+    assert task_id not in store.claim_expiries
+    assert task_id not in store.claims

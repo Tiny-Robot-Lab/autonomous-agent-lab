@@ -9,6 +9,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILE = REPO_ROOT / "compose.yaml"
 ACL_TEMPLATE = REPO_ROOT / "infrastructure" / "redis" / "users.acl.template"
@@ -63,12 +65,30 @@ ORCHESTRATOR_TASK_PATTERNS = {
     "~task.routing:*",
     "~task.claimable_v1:*",
     "~task.claimable_sequence_v1:*",
+    "~task.pending_dispatch_v1:*",
+    "~task.pending_dispatch_record_v1:*",
+    "~task.delivery_expiry_v1:*",
+    "~task.delivery_expiry_record_v1:*",
 }
 ORCHESTRATOR_CLAIMABLE_SELECTORS = {
     "(+zadd ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
     "(+zrem ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
     "(+zrange ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
     "(+zscore ~task.claimable_v1:general ~task.claimable_v1:research ~task.claimable_v1:analysis)",
+}
+ORCHESTRATOR_DISPATCH_SELECTORS = {
+    "(+type ~agent.tasks.general ~agent.tasks.research ~agent.tasks.analysis)",
+    "(+eval ~agent.tasks.general ~agent.tasks.research ~agent.tasks.analysis)",
+}
+ORCHESTRATOR_REACHABILITY_SELECTORS = {
+    "(+zadd ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
+    "(+zrem ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
+    "(+zrange ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
+    "(+zscore ~task.pending_dispatch_v1:general ~task.pending_dispatch_v1:research ~task.pending_dispatch_v1:analysis)",
+    "(+zadd ~task.delivery_expiry_v1:general ~task.delivery_expiry_v1:research ~task.delivery_expiry_v1:analysis)",
+    "(+zrem ~task.delivery_expiry_v1:general ~task.delivery_expiry_v1:research ~task.delivery_expiry_v1:analysis)",
+    "(+zrangebyscore ~task.delivery_expiry_v1:general ~task.delivery_expiry_v1:research ~task.delivery_expiry_v1:analysis)",
+    "(+zscore ~task.delivery_expiry_v1:general ~task.delivery_expiry_v1:research ~task.delivery_expiry_v1:analysis)",
 }
 ORCHESTRATOR_COMMANDS = {
     "+eval",
@@ -196,10 +216,33 @@ def test_runtime_acl_selectors_and_orchestrator_policy_match_audit() -> None:
     assert ORCHESTRATOR_COMMANDS <= set(orchestrator.split())
     assert ORCHESTRATOR_TASK_PATTERNS <= set(orchestrator.split())
     assert all(selector in orchestrator for selector in ORCHESTRATOR_CLAIMABLE_SELECTORS)
+    assert all(selector in orchestrator for selector in ORCHESTRATOR_DISPATCH_SELECTORS)
+    assert all(selector in orchestrator for selector in ORCHESTRATOR_REACHABILITY_SELECTORS)
+    orchestrator_base = orchestrator.split(" (", maxsplit=1)[0]
+    assert all(
+        queue not in orchestrator_base
+        for queue in (
+            "~agent.hints.general",
+            "~agent.hints.research",
+            "~agent.hints.analysis",
+            "~agent.tasks.general",
+            "~agent.tasks.research",
+            "~agent.tasks.analysis",
+        )
+    )
+    assert "(+eval +type +rpush +exists ~task.registration:*" in orchestrator
     assert "+incr" not in orchestrator and "+decr" not in orchestrator
     default = users["default"]
     assert "%W~task.claimable_sequence_v1:*" in default
     assert "%W~task.claimable_v1:*" in default
+    assert "(+zrem %W~task.claimable_v1:*" in default
+    for family in (
+        "task.pending_dispatch_v1:*",
+        "task.pending_dispatch_record_v1:*",
+        "task.delivery_expiry_v1:*",
+        "task.delivery_expiry_record_v1:*",
+    ):
+        assert f"%W~{family}" in default
     assert "%R~task.claimable" not in default and "%RW~task.claimable" not in default
     assert "+incr" not in default and "+decr" not in default
     assert "%R~agent.ids" in orchestrator
@@ -402,3 +445,86 @@ def test_compose_research_delegation_mode_passthrough_and_default() -> None:
                     ]
                     == "delegate_analysis_wave"
                 )
+
+
+def _unstarted_harness_cluster(tmp_path: Path, *, publish_host_port: bool):
+    from scripts.redis_acl_live_harness import LiveRedisAclCluster
+
+    return LiveRedisAclCluster(
+        token="t",
+        temp_dir=tmp_path,
+        secret_dir=tmp_path,
+        network_name="net",
+        redis_container="redis-c",
+        secrets_map={},
+        admin_secret="",
+        admin_hash_file=tmp_path / "admin",
+        host_port=41001 if publish_host_port else None,
+        publish_host_port=publish_host_port,
+    )
+
+
+def test_harness_restart_refreshes_published_host_port(tmp_path: Path, monkeypatch) -> None:
+    """Docker may republish a different ephemeral port after restart; the shared
+    helper must refresh it so persistence checks cannot reuse a stale port."""
+    from scripts import redis_acl_live_harness as harness
+    from scripts.redis_acl_live_harness import CliResult
+
+    calls: list[list[str]] = []
+
+    def fake_run_docker(arguments: list[str], **_: object) -> CliResult:
+        calls.append(arguments)
+        if arguments[:2] == ["docker", "port"]:
+            return CliResult(0, "127.0.0.1:42002\n", "")
+        return CliResult(0, "", "")
+
+    monkeypatch.setattr(harness, "_run_docker", fake_run_docker)
+    cluster = _unstarted_harness_cluster(tmp_path, publish_host_port=True)
+    monkeypatch.setattr(cluster, "_wait_until_healthy", lambda: None)
+
+    cluster.restart_redis()
+
+    assert ["docker", "restart", "redis-c"] in calls
+    assert cluster.host_port == 42002
+    assert cluster.redis_url == "redis://127.0.0.1:42002/0"
+
+
+def test_harness_restart_without_published_port_keeps_no_host_port(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from scripts import redis_acl_live_harness as harness
+    from scripts.redis_acl_live_harness import CliResult
+
+    calls: list[list[str]] = []
+
+    def fake_run_docker(arguments: list[str], **_: object) -> CliResult:
+        calls.append(arguments)
+        return CliResult(0, "", "")
+
+    monkeypatch.setattr(harness, "_run_docker", fake_run_docker)
+    cluster = _unstarted_harness_cluster(tmp_path, publish_host_port=False)
+    monkeypatch.setattr(cluster, "_wait_until_healthy", lambda: None)
+
+    cluster.restart_redis()
+
+    assert calls == [["docker", "restart", "redis-c"]]
+    assert cluster.host_port is None
+
+
+def test_harness_restart_rejects_non_loopback_published_port(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from scripts import redis_acl_live_harness as harness
+    from scripts.redis_acl_live_harness import CliResult, HarnessError
+
+    def fake_run_docker(arguments: list[str], **_: object) -> CliResult:
+        if arguments[:2] == ["docker", "port"]:
+            return CliResult(0, "0.0.0.0:42003\n", "")
+        return CliResult(0, "", "")
+
+    monkeypatch.setattr(harness, "_run_docker", fake_run_docker)
+    cluster = _unstarted_harness_cluster(tmp_path, publish_host_port=True)
+    monkeypatch.setattr(cluster, "_wait_until_healthy", lambda: None)
+
+    with pytest.raises(HarnessError):
+        cluster.restart_redis()
