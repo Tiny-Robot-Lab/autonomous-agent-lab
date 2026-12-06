@@ -15,9 +15,10 @@ pythonpath = [
     "packages/policy/src",
 ]
 testpaths = ["tests"]
-addopts = "-m 'not redis and not live_redis_acl and not live_redis_rotation and not live_compose'"
+addopts = "-m 'not redis and not live_redis_acl and not live_redis_rotation and not live_compose and not container_runtime'"
 strict_markers = true
 markers = [
+    "container_runtime: Docker-backed image permission and runtime checks requiring image builds",
     "redis: integration tests requiring an explicit live Redis instance via REDIS_URL",
     "live_redis_acl: live Docker-backed Redis 7.4.12 ACL allow/deny enforcement matrix",
     "live_redis_rotation: bounded Docker Compose Redis credential-rotation and AOF integration test",
