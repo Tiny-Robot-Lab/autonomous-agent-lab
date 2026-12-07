@@ -182,6 +182,7 @@ jobs:
             echo "| Artifact | Built child digest | Local copy digest |"
             echo "|---|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p copy
           for dir in oci/oci-*; do
             name="$(basename "$dir")"
             built="$(cat "$dir/digest.txt")"

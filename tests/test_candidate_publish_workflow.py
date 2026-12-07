@@ -219,6 +219,28 @@ def test_publishing_jobs_never_run_in_dry_run(workflow: dict) -> None:
     assert workflow["jobs"]["dry-run-report"]["if"] == "${{ inputs.dry_run }}"
 
 
+def test_dry_run_copy_destination_parent_exists_before_skopeo_copy(workflow: dict) -> None:
+    """The oci:<path>:<tag> parent must exist before Skopeo resolves it (run 47760905453)."""
+    steps = [
+        step
+        for step in workflow["jobs"]["dry-run-report"]["steps"]
+        if "skopeo copy" in step.get("run", "")
+    ]
+    assert len(steps) == 1
+    lines = [line.strip() for line in steps[0]["run"].splitlines()]
+    copy_lines = [i for i, line in enumerate(lines) if line.startswith("skopeo copy")]
+    assert len(copy_lines) == 1
+    copy_line = lines[copy_lines[0]]
+    destination = re.search(r'"oci:([^"/]+)/\$name:check"', copy_line)
+    assert destination, copy_line
+    parent = destination.group(1)
+    mkdir = lines.index(f"mkdir -p {parent}")
+    loop = lines.index("for dir in oci/oci-*; do")
+    assert mkdir < loop < copy_lines[0]
+    assert "done" in lines[copy_lines[0]:]
+    assert lines.index("done", copy_lines[0]) > copy_lines[0]
+
+
 def test_dry_run_jobs_hold_no_write_or_package_scope(workflow: dict) -> None:
     for job_name in NON_PUBLISHING_JOBS:
         permissions = workflow["jobs"][job_name]["permissions"]
