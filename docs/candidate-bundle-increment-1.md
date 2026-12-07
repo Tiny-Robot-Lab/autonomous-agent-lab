@@ -48,7 +48,9 @@ identity is the pair:
 `compose.yaml` (read-only input; the root file is unchanged in Increment 1).
 Generation removes all `build` keys, drops `cloudflared` definitively, pins
 application and Redis images by immutable OCI index digest, rewrites the four
-Redis support mounts to bundle-relative `runtime-support/` paths, and
+Redis support mounts to `./`-prefixed bundle-relative `./runtime-support/`
+bind paths (without the prefix Docker Compose would read them as named
+volumes), and
 preserves networks, volumes, health checks, dependency conditions,
 environment mappings, and host-owned secret mappings. The two Research Agent
 services reuse one Research Agent image identity. Secret mappings are
@@ -61,8 +63,9 @@ release-service key contract (Redis: image, entrypoint, command, volumes,
 tmpfs, secrets, healthcheck, networks, restart; orchestrator: image, ports,
 environment, secrets, depends_on, healthcheck, networks, restart; all other
 application services: image, environment, secrets, depends_on, networks,
-restart), Research Agent image divergence, ambient or absolute or
-parent-traversal mounts, missing bundle files, malformed secret mappings,
+restart), Research Agent image divergence, ambient, absolute,
+parent-traversal, or unprefixed pseudo-volume mounts, writable support
+mounts, missing bundle files, malformed secret mappings,
 and any Compose whose hash or image references disagree with the manifest.
 Generation fails closed on unsupported source-service keys instead of
 silently dropping them, so a future source-Compose addition forces a
