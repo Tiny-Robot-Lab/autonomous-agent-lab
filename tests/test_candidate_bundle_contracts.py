@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -621,6 +623,89 @@ class TestReleaseCompose:
         with pytest.raises(ReleaseComposeError):
             verify_release_compose_file(compose_path, manifest=manifest, bundle_root=tmp_path)
 
+    def test_generated_compose_passes_real_compose_config(
+        self, tmp_path, source_compose
+    ):
+        """Run the generated document through the real Docker Compose parser.
+
+        Guards the Increment 3 correction: the corrected
+        ``./runtime-support/...`` bind sources must pass
+        ``docker compose config --quiet`` from an isolated bundle root, while
+        the old unprefixed form must fail it as an undefined volume. Only
+        parsing is exercised: no containers, image pulls, builds, networks,
+        or volumes are created. Every interpolation in the generated document
+        carries a default, so no env file is needed; secret mappings are
+        host-owned references and ``config`` does not require their files.
+        """
+        docker_bin = shutil.which("docker")
+        if docker_bin is None:
+            pytest.skip("Docker CLI not available for Compose parser regression")
+        probe = subprocess.run(
+            [docker_bin, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode != 0:
+            pytest.skip(
+                "Docker Compose not functional in this environment: "
+                f"{probe.stderr.strip()}"
+            )
+        manifest = make_manifest()
+        compose_text = dump_release_compose(generated_document(source_compose, manifest))
+        assert "./runtime-support/redis-acl-entrypoint.sh" in compose_text
+        assert "./runtime-support/redis-healthcheck.sh" in compose_text
+        assert "./runtime-support/redis-mountinfo.sh" in compose_text
+        assert "./runtime-support/users.acl.template" in compose_text
+
+        def write_parser_bundle(root: Path, text: str) -> Path:
+            root.mkdir(parents=True, exist_ok=True)
+            compose_path = root / "compose.release.yaml"
+            compose_path.write_text(text, encoding="utf-8")
+            support_dir = root / "runtime-support"
+            support_dir.mkdir(exist_ok=True)
+            for name in SUPPORT_FILENAMES:
+                (support_dir / name).write_bytes(
+                    f"# test-only parser fixture: {name}\n".encode()
+                )
+            return compose_path
+
+        def run_config(bundle_root: Path, compose_path: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    docker_bin,
+                    "compose",
+                    "--project-directory",
+                    str(bundle_root),
+                    "--file",
+                    str(compose_path),
+                    "config",
+                    "--quiet",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        bundle_root = tmp_path / "bundle"
+        completed = run_config(
+            bundle_root, write_parser_bundle(bundle_root, compose_text)
+        )
+        assert completed.returncode == 0, (
+            "docker compose config rejected the generated release Compose: "
+            f"{completed.stderr}"
+        )
+        legacy_root = tmp_path / "legacy-bundle"
+        legacy_text = compose_text.replace("./runtime-support/", "runtime-support/")
+        legacy = run_config(
+            legacy_root, write_parser_bundle(legacy_root, legacy_text)
+        )
+        assert legacy.returncode != 0, (
+            "expected the real Compose parser to reject the old unprefixed "
+            "support-mount form"
+        )
+        assert "undefined volume" in legacy.stderr
+
 
 class TestReleaseServiceKeyGovernance:
     APP_SERVICES = (
@@ -684,15 +769,79 @@ class TestReleaseServiceKeyGovernance:
         message = str(excinfo.value)
         assert "redis" in message and "network_mode" in message
 
-    def test_generated_document_has_no_ambient_references(
+    def test_generated_document_mounts_are_governed_binds_only(
         self, source_compose, manifest_with_compose
     ):
         manifest, _ = manifest_with_compose
         document = generated_document(source_compose, manifest)
+        redis_volumes = document["services"]["redis"]["volumes"]
+        assert redis_volumes == [
+            "redis_data:/data",
+            "./runtime-support/redis-acl-entrypoint.sh:/usr/local/bin/redis-acl-entrypoint.sh:ro",
+            "./runtime-support/redis-healthcheck.sh:/usr/local/bin/redis-healthcheck.sh:ro",
+            "./runtime-support/redis-mountinfo.sh:/usr/local/bin/redis-mountinfo.sh:ro",
+            "./runtime-support/users.acl.template:/usr/local/bin/users.acl.template:ro",
+        ]
         for service, definition in document["services"].items():
             for entry in definition.get("volumes", []):
                 source = entry.partition(":")[0] if isinstance(entry, str) else ""
-                assert not source.startswith(("./", "../", "/")), service
+                assert not source.startswith(("/", "../")), service
+                assert not source.startswith("runtime-support/"), service
+
+    def test_unprefixed_support_mount_rejected(
+        self, source_compose, manifest_with_compose
+    ):
+        manifest, compose_text = manifest_with_compose
+        document = yaml.safe_load(
+            compose_text.replace("./runtime-support/", "runtime-support/")
+        )
+        with pytest.raises(ReleaseComposeError):
+            validate_release_compose_document(document, manifest=manifest)
+
+    def test_leading_parent_traversal_rejected(
+        self, source_compose, manifest_with_compose
+    ):
+        manifest, compose_text = manifest_with_compose
+        document = yaml.safe_load(compose_text)
+        document["services"]["redis"]["volumes"].append(
+            "../evil.sh:/usr/local/bin/evil.sh:ro"
+        )
+        with pytest.raises(ReleaseComposeError):
+            validate_release_compose_document(document, manifest=manifest)
+
+    def test_unrelated_bind_source_rejected(
+        self, source_compose, manifest_with_compose
+    ):
+        manifest, compose_text = manifest_with_compose
+        document = yaml.safe_load(compose_text)
+        document["services"]["redis"]["volumes"].append(
+            "./scripts/candidate_release.py:/tmp/probe.py:ro"
+        )
+        with pytest.raises(ReleaseComposeError):
+            validate_release_compose_document(document, manifest=manifest)
+
+    @pytest.mark.parametrize(
+        "mount",
+        [
+            "./runtime-support/redis-acl-entrypoint.sh:/usr/local/bin/redis-acl-entrypoint.sh:rw",
+            "./runtime-support/redis-healthcheck.sh:/usr/local/bin/redis-healthcheck.sh",
+        ],
+    )
+    def test_writable_support_mount_rejected(
+        self, source_compose, manifest_with_compose, mount
+    ):
+        manifest, compose_text = manifest_with_compose
+        document = yaml.safe_load(compose_text)
+        volumes = document["services"]["redis"]["volumes"]
+        basename = mount.partition(":")[0].rsplit("/", 1)[-1]
+        volumes[:] = [
+            entry
+            for entry in volumes
+            if not entry.startswith(f"./runtime-support/{basename}:")
+        ]
+        volumes.append(mount)
+        with pytest.raises(ReleaseComposeError):
+            validate_release_compose_document(document, manifest=manifest)
 
 
 class TestSchemaV1FileClosure:
@@ -729,7 +878,7 @@ class TestSchemaV1FileClosure:
         manifest, _ = manifest_with_compose
         document = generated_document(source_compose, manifest)
         document["services"]["redis"]["volumes"].append(
-            "runtime-support/extra.sh:/usr/local/bin/extra.sh:ro"
+            "./runtime-support/extra.sh:/usr/local/bin/extra.sh:ro"
         )
         with pytest.raises(ReleaseComposeError) as excinfo:
             validate_release_compose_document(document, manifest=manifest)
