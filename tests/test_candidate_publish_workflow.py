@@ -77,11 +77,36 @@ def test_candidate_workflow_is_dispatch_only(workflow: dict) -> None:
 def test_strict_source_rule_is_enforced_before_any_build(workflow: dict) -> None:
     select = run_text(workflow["jobs"]["select"])
     assert "candidate_publication.py select" in select
+    assert '--source-commit "$INPUT_SOURCE_COMMIT"' in select
+    assert '--github-sha "$RUN_SHA"' in select
     assert '--workflow-sha "$RUN_WORKFLOW_SHA"' in select
+    assert '--ref "$RUN_REF"' in select
+    assert 'test "$(git rev-parse HEAD)" = "$INPUT_SOURCE_COMMIT"' in select
     env = workflow["jobs"]["select"]["steps"][3]["env"]
+    assert env["INPUT_SOURCE_COMMIT"] == "${{ inputs.source_commit }}"
     assert env["RUN_WORKFLOW_SHA"] == "${{ github.workflow_sha }}"
     assert env["RUN_SHA"] == "${{ github.sha }}"
+    assert env["RUN_REF"] == "${{ github.ref }}"
+    assert workflow["jobs"]["select"]["steps"][0]["with"]["ref"] == "${{ github.sha }}"
     assert workflow["jobs"]["build"]["needs"] == "select"
+
+
+def test_select_exposes_candidate_id_but_not_a_source_revision(workflow: dict) -> None:
+    assert workflow["jobs"]["select"]["outputs"] == {
+        "candidate_id": "${{ steps.select.outputs.candidate_id }}"
+    }
+    select = run_text(workflow["jobs"]["select"])
+    output_lines = [line for line in select.splitlines() if "GITHUB_OUTPUT" in line]
+    assert len(output_lines) == 1
+    assert "candidate_id=" in output_lines[0]
+    assert "source_commit=" not in output_lines[0]
+
+
+def test_no_select_output_or_input_derived_revision_remains() -> None:
+    text = CANDIDATE.read_text()
+    assert "needs.select.outputs.source_commit" not in text
+    assert "steps.select.outputs.source_commit" not in text
+    assert text.count("${{ inputs.source_commit }}") == 1
 
 
 def test_inputs_are_never_interpolated_into_shell(workflow: dict) -> None:
@@ -90,11 +115,33 @@ def test_inputs_are_never_interpolated_into_shell(workflow: dict) -> None:
         assert "${{ github.event" not in step.get("run", ""), job_name
 
 
-def test_builds_check_out_the_selected_source_commit(workflow: dict) -> None:
+def test_every_checkout_uses_the_trusted_run_revision(workflow: dict) -> None:
+    checkouts = 0
+    for job_name, step in all_steps(workflow):
+        if step.get("uses", "").startswith("actions/checkout@"):
+            checkouts += 1
+            assert step["with"]["ref"] == "${{ github.sha }}", job_name
+    assert checkouts == 6
     for job_name in ("build", "publish", "smoke", "bundle", "carrier"):
-        checkout = workflow["jobs"][job_name]["steps"][0]
-        assert checkout["uses"].startswith("actions/checkout@")
-        assert checkout["with"]["ref"] == "${{ needs.select.outputs.source_commit }}"
+        assert workflow["jobs"][job_name]["steps"][0]["uses"].startswith("actions/checkout@")
+
+
+def test_downstream_source_commit_provenance_uses_github_sha(workflow: dict) -> None:
+    found = []
+    for job_name, job in workflow["jobs"].items():
+        for scope in [job, *job.get("steps", [])]:
+            value = (scope.get("env") or {}).get("SOURCE_COMMIT")
+            if value is not None:
+                found.append(job_name)
+                assert value == "${{ github.sha }}", job_name
+    assert sorted(found) == ["build", "publish", "select"]
+
+
+def test_no_input_or_job_output_reaches_a_checkout_ref(workflow: dict) -> None:
+    for job_name, step in all_steps(workflow):
+        ref = (step.get("with") or {}).get("ref")
+        if ref is not None:
+            assert "inputs." not in ref and "outputs." not in ref, job_name
 
 
 # --- permissions -----------------------------------------------------------------------
@@ -135,7 +182,7 @@ def test_select_uses_the_token_only_to_read_exact_commit_ci_evidence(workflow: d
     assert len(token_steps) == 1
     step = token_steps[0]
     assert step["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
-    assert step["env"]["SOURCE_COMMIT"] == "${{ steps.select.outputs.source_commit }}"
+    assert step["env"]["SOURCE_COMMIT"] == "${{ github.sha }}"
     command = step["run"]
     assert command.startswith("gh api --method GET ")
     assert '/commits/${SOURCE_COMMIT}/check-runs"' in command

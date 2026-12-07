@@ -34,7 +34,6 @@ jobs:
       checks: read
     outputs:
       candidate_id: ${{ steps.select.outputs.candidate_id }}
-      source_commit: ${{ steps.select.outputs.source_commit }}
     steps:
       - name: Check out workflow commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,12 +67,12 @@ jobs:
             --date "$(date -u +%Y%m%d)" \
             --output selection.json
           test "$(git rev-parse HEAD)" = "$INPUT_SOURCE_COMMIT"
-          python -c 'import json; s = json.load(open("selection.json")); print("candidate_id=" + s["candidate_id"]); print("source_commit=" + s["source_commit"])' >> "$GITHUB_OUTPUT"
+          python -c 'import json; s = json.load(open("selection.json")); print("candidate_id=" + s["candidate_id"])' >> "$GITHUB_OUTPUT"
 
       - name: Require successful exact-commit Test and Lint CI evidence
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SOURCE_COMMIT: ${{ steps.select.outputs.source_commit }}
+          SOURCE_COMMIT: ${{ github.sha }}
         run: |
           gh api --method GET "repos/${GITHUB_REPOSITORY}/commits/${SOURCE_COMMIT}/check-runs" \
             -f check_name="Test and Lint" -F app_id=15368 -f filter=latest -F per_page=100 \
@@ -114,12 +113,12 @@ jobs:
     env:
       COMPONENT: ${{ matrix.component }}
       ARCH: ${{ matrix.arch }}
-      SOURCE_COMMIT: ${{ needs.select.outputs.source_commit }}
+      SOURCE_COMMIT: ${{ github.sha }}
     steps:
       - name: Check out exact source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.select.outputs.source_commit }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Confirm source commit and native runner
@@ -202,12 +201,12 @@ jobs:
       packages: write
     env:
       CANDIDATE_ID: ${{ needs.select.outputs.candidate_id }}
-      SOURCE_COMMIT: ${{ needs.select.outputs.source_commit }}
+      SOURCE_COMMIT: ${{ github.sha }}
     steps:
       - name: Check out exact source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.select.outputs.source_commit }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Download native OCI archives
@@ -288,7 +287,7 @@ jobs:
       - name: Check out exact source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.select.outputs.source_commit }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Download publication record
@@ -342,7 +341,7 @@ jobs:
       - name: Check out exact source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.select.outputs.source_commit }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Python 3.12
@@ -431,7 +430,7 @@ jobs:
       - name: Check out exact source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.select.outputs.source_commit }}
+          ref: ${{ github.sha }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
