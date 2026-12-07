@@ -1,0 +1,460 @@
+# ADR-0016 Increment 2: Native Multi-Platform GHCR Publication.
+#
+# Explicit human initiation only. A successful run is publication evidence:
+# it never accepts a candidate, deploys, tags, releases, deletes packages, or
+# touches any host. dry_run=true (the default) stops after native build
+# evidence with no registry login, no registry mutation, and no branch write.
+
+name: Candidate Publication
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: "Exact full 40-character SHA of the current reviewed main commit"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and verify natively without publishing anything"
+        required: true
+        type: boolean
+        default: true
+
+permissions: {}
+
+env:
+  BUILDKIT_IMAGE: docker.io/moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+
+jobs:
+  select:
+    name: Select exact source commit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      candidate_id: ${{ steps.select.outputs.candidate_id }}
+    steps:
+      - name: Check out workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install verification dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Enforce strict source rule and derive candidate_id
+        id: select
+        env:
+          INPUT_SOURCE_COMMIT: ${{ inputs.source_commit }}
+          RUN_SHA: ${{ github.sha }}
+          RUN_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          RUN_REF: ${{ github.ref }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python scripts/candidate_publication.py select \
+            --source-commit "$INPUT_SOURCE_COMMIT" \
+            --github-sha "$RUN_SHA" \
+            --workflow-sha "$RUN_WORKFLOW_SHA" \
+            --ref "$RUN_REF" \
+            --run-id "$RUN_ID" \
+            --date "$(date -u +%Y%m%d)" \
+            --output selection.json
+          test "$(git rev-parse HEAD)" = "$INPUT_SOURCE_COMMIT"
+          python -c 'import json; s = json.load(open("selection.json")); print("candidate_id=" + s["candidate_id"])' >> "$GITHUB_OUTPUT"
+
+      - name: Require successful exact-commit Test and Lint CI evidence
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          gh api --method GET "repos/${GITHUB_REPOSITORY}/commits/${SOURCE_COMMIT}/check-runs" \
+            -f check_name="Test and Lint" -F app_id=15368 -f filter=latest -F per_page=100 \
+            > ci-check-runs.json
+          python scripts/candidate_publication.py verify-ci \
+            --check-runs ci-check-runs.json \
+            --source-commit "$SOURCE_COMMIT"
+
+      - name: Run Ruff linter
+        run: ruff check .
+
+      - name: Run test suite
+        run: pytest -q
+
+      - name: Upload selection record
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: selection
+          path: selection.json
+          if-no-files-found: error
+
+  build:
+    name: Native build (${{ matrix.component }}, linux/${{ matrix.arch }})
+    needs: select
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        component: [orchestrator, worker, research_agent, analysis_agent]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      COMPONENT: ${{ matrix.component }}
+      ARCH: ${{ matrix.arch }}
+      SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      - name: Check out exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Confirm source commit and native runner
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          python3 scripts/candidate_publication.py require-native-arch "$ARCH"
+
+      - name: Build native OCI archive
+        run: |
+          docker buildx create --name candidate --driver docker-container \
+            --driver-opt "image=$BUILDKIT_IMAGE" --use
+          mkdir -p out
+          docker buildx build \
+            --builder candidate \
+            --platform "linux/$ARCH" \
+            --provenance=false \
+            --sbom=false \
+            --file "$(python3 scripts/candidate_publication.py dockerfile "$COMPONENT")" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${SOURCE_COMMIT}" \
+            --output "type=oci,dest=out/image.oci.tar" \
+            --output "type=docker,name=candidate-local/${COMPONENT}:${ARCH}" \
+            .
+          python3 scripts/candidate_registry.py archive-digest out/image.oci.tar --arch "$ARCH" > out/digest.txt
+          echo "linux/$ARCH child digest: $(cat out/digest.txt)"
+
+      - name: Native build import check (build evidence, not runtime validation)
+        run: |
+          python3 scripts/candidate_publication.py smoke \
+            --component "$COMPONENT" \
+            --image "candidate-local/${COMPONENT}:${ARCH}" \
+            --arch "$ARCH" \
+            --evidence-output out/build-check.json
+
+      - name: Upload native OCI archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oci-${{ matrix.component }}-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  dry-run-report:
+    name: Dry-run native build evidence
+    needs: [select, build]
+    if: ${{ inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Download native OCI archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: oci-*
+          path: oci
+
+      - name: Prove digest-preserving copy locally (no registry)
+        run: |
+          {
+            echo "## Dry run: native build evidence (nothing published)"
+            echo
+            echo "| Artifact | Built child digest | Local copy digest |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for dir in oci/oci-*; do
+            name="$(basename "$dir")"
+            built="$(cat "$dir/digest.txt")"
+            skopeo copy --quiet --preserve-digests "oci-archive:$dir/image.oci.tar" "oci:copy/$name:check"
+            copied="sha256:$(sha256sum "copy/$name/blobs/sha256/${built#sha256:}" | cut -d' ' -f1)"
+            test "$copied" = "$built"
+            echo "| $name | \`$built\` | \`$copied\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  publish:
+    name: Publish platform children and OCI indexes
+    needs: [select, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CANDIDATE_ID: ${{ needs.select.outputs.candidate_id }}
+      SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      - name: Check out exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download native OCI archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: oci-*
+          path: oci
+
+      - name: Log in to GHCR with the job-scoped token
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push children and assemble indexes
+        run: |
+          python3 scripts/candidate_registry.py check-tag "$CANDIDATE_ID" --candidate-id "$CANDIDATE_ID"
+          mkdir -p records
+          for component in orchestrator worker research_agent analysis_agent; do
+            repo="$(python3 scripts/candidate_registry.py repository "$component")"
+            for arch in amd64 arm64; do
+              dir="oci/oci-${component}-${arch}"
+              built="$(python3 scripts/candidate_registry.py archive-digest "$dir/image.oci.tar" --arch "$arch")"
+              test "$built" = "$(cat "$dir/digest.txt")"
+              tag="${CANDIDATE_ID}-${arch}"
+              python3 scripts/candidate_registry.py check-tag "$tag" --candidate-id "$CANDIDATE_ID"
+              skopeo copy --quiet --preserve-digests \
+                --dest-authfile "$HOME/.docker/config.json" \
+                --digestfile "$dir/pushed-digest.txt" \
+                "oci-archive:$dir/image.oci.tar" "docker://${repo}:${tag}"
+              test "$(cat "$dir/pushed-digest.txt")" = "$built"
+              skopeo inspect --raw --authfile "$HOME/.docker/config.json" "docker://${repo}@${built}" > "$dir/registry-child.json"
+              test "sha256:$(sha256sum "$dir/registry-child.json" | cut -d' ' -f1)" = "$built"
+              printf '%s' "$built" > "$dir/registry-digest.txt"
+            done
+            amd64="$(cat "oci/oci-${component}-amd64/registry-digest.txt")"
+            arm64="$(cat "oci/oci-${component}-arm64/registry-digest.txt")"
+            docker buildx imagetools create --tag "${repo}:${CANDIDATE_ID}" "${repo}@${amd64}" "${repo}@${arm64}"
+            reported="$(docker buildx imagetools inspect "${repo}:${CANDIDATE_ID}" --format '{{json .Manifest}}' | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')"
+            reported="$(python3 scripts/candidate_registry.py check-digest "$reported")"
+            docker buildx imagetools inspect --raw "${repo}@${reported}" > "records/${component}-index.json"
+            python3 scripts/candidate_registry.py record-index \
+              --component "$component" \
+              --repository "$repo" \
+              --raw "records/${component}-index.json" \
+              --reported-digest "$reported" \
+              --amd64 "$amd64" \
+              --arm64 "$arm64" \
+              --output "records/${component}.json"
+          done
+          python3 scripts/candidate_registry.py assemble \
+            --candidate-id "$CANDIDATE_ID" \
+            --source-commit "$SOURCE_COMMIT" \
+            --output publication.json \
+            records/orchestrator.json records/worker.json records/research_agent.json records/analysis_agent.json
+
+      - name: Log out of GHCR
+        if: ${{ always() }}
+        run: docker logout ghcr.io
+
+      - name: Upload publication record
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: publication
+          path: |
+            publication.json
+            records/
+          if-no-files-found: error
+
+  smoke:
+    name: Native AMD64 published-image smoke
+    needs: [select, publish]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download publication record
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: publication
+          path: publication
+
+      - name: Log in to GHCR with the job-scoped read token
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Pull and smoke published AMD64 children by digest
+        run: |
+          python3 scripts/candidate_publication.py require-native-arch amd64
+          mkdir -p smoke
+          for component in orchestrator worker research_agent analysis_agent; do
+            image="$(python3 -c 'import json, sys; i = json.load(open("publication/publication.json"))["images"][sys.argv[1]]; print(i["repository"] + "@" + i["linux_amd64_digest"])' "$component")"
+            docker pull --quiet --platform linux/amd64 "$image"
+            docker image inspect "$image" > "smoke/${component}-inspect.json"
+            python3 scripts/candidate_registry.py scan-image "smoke/${component}-inspect.json"
+            python3 scripts/candidate_publication.py smoke \
+              --component "$component" \
+              --image "$image" \
+              --arch amd64 \
+              --evidence-output "smoke/${component}.json"
+          done
+
+      - name: Log out of GHCR
+        if: ${{ always() }}
+        run: docker logout ghcr.io
+
+      - name: Upload smoke evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke
+          path: smoke/
+          if-no-files-found: error
+
+  bundle:
+    name: Construct and verify Candidate Bundle
+    needs: [select, publish, smoke]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CANDIDATE_ID: ${{ needs.select.outputs.candidate_id }}
+    steps:
+      - name: Check out exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install bundle tooling dependency
+        run: python -m pip install PyYAML==6.0.3
+
+      - name: Download selection record
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: selection
+          path: evidence/selection
+
+      - name: Download publication record
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: publication
+          path: evidence/publication
+
+      - name: Download smoke evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: smoke
+          path: evidence/smoke
+
+      - name: Resolve approved Redis identity from the registry
+        run: |
+          python scripts/candidate_publication.py redis-reference --source-compose compose.yaml --output redis-reference.json
+          reference="$(python -c 'import json; print(json.load(open("redis-reference.json"))["reference"])')"
+          repository="$(python -c 'import json; print(json.load(open("redis-reference.json"))["repository"])')"
+          reported="$(docker buildx imagetools inspect "$reference" --format '{{json .Manifest}}' | python -c 'import json, sys; print(json.load(sys.stdin)["digest"])')"
+          reported="$(python scripts/candidate_registry.py check-digest "$reported")"
+          docker buildx imagetools inspect --raw "${repository}@${reported}" > redis-index.json
+          python scripts/candidate_registry.py redis-children --raw redis-index.json --reported-digest "$reported" --output redis-children.json
+
+      - name: Generate the bundle twice and prove byte identity
+        run: |
+          for out in bundle-a bundle-b; do
+            python scripts/candidate_publication.py generate \
+              --selection evidence/selection/selection.json \
+              --publication evidence/publication/publication.json \
+              --redis-reference redis-reference.json \
+              --redis-children redis-children.json \
+              --smoke-evidence evidence/smoke/orchestrator.json evidence/smoke/worker.json evidence/smoke/research_agent.json evidence/smoke/analysis_agent.json \
+              --source-compose compose.yaml \
+              --support-dir infrastructure/redis \
+              --output-dir "$out/candidates/$CANDIDATE_ID"
+          done
+          python scripts/candidate_publication.py compare-bundles "bundle-a/candidates/$CANDIDATE_ID" "bundle-b/candidates/$CANDIDATE_ID"
+
+      - name: Validate the Candidate Bundle
+        run: |
+          bundle="bundle-a/candidates/$CANDIDATE_ID"
+          python scripts/candidate_bundle.py validate-manifest "$bundle/candidate-manifest.json"
+          python scripts/candidate_bundle.py validate-compose "$bundle/compose.release.yaml" --manifest "$bundle/candidate-manifest.json" --bundle-root "$bundle"
+          python scripts/candidate_bundle.py verify-bundle "$bundle"
+          python scripts/candidate_registry.py scan-secrets "$bundle"
+
+      - name: Upload Candidate Bundle (convenience copy, not the durable carrier)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-bundle
+          path: bundle-a/
+          if-no-files-found: error
+
+  carrier:
+    name: Append bundle to release-candidates
+    needs: [select, bundle]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-candidates-carrier
+      cancel-in-progress: false
+    env:
+      CANDIDATE_ID: ${{ needs.select.outputs.candidate_id }}
+      GIT_AUTHOR_NAME: github-actions[bot]
+      GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+      GIT_COMMITTER_NAME: github-actions[bot]
+      GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+    steps:
+      - name: Check out exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install bundle tooling dependency
+        run: python -m pip install PyYAML==6.0.3
+
+      - name: Download Candidate Bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-bundle
+          path: carrier-input
+
+      - name: Publish append-only carrier entry
+        run: |
+          bundle="carrier-input/candidates/$CANDIDATE_ID"
+          python scripts/candidate_bundle.py verify-bundle "$bundle"
+          python scripts/candidate_carrier.py publish --candidate-id "$CANDIDATE_ID" --bundle-dir "$bundle" | tee carrier.txt
+          {
+            echo "## Candidate publication evidence (not acceptance, not deployment authority)"
+            echo
+            echo '```text'
+            cat carrier.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
