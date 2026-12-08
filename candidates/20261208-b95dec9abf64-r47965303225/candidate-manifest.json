@@ -1,0 +1,64 @@
+{
+  "candidate_id": "20261208-b95dec9abf64-r47965303225",
+  "files": {
+    "runtime-support/redis-acl-entrypoint.sh": "289eb47eef13dd78db7076ca1b4415c29f7a57260f51eb13481e9e1b97509c68",
+    "runtime-support/redis-healthcheck.sh": "d189fa543021281a83b892094ca106323acbbb519afa4a06926c93de2a48d6a4",
+    "runtime-support/redis-mountinfo.sh": "4d8a64c09d36560e09df2b171d5d0666327cc5f94476e9ba8e3a22d835b0de7a",
+    "runtime-support/users.acl.template": "fba7703bc0d8082b14225d742de4237438a6000b2ae76b5658bf5ef40e31eb89"
+  },
+  "images": {
+    "analysis_agent": {
+      "index_digest": "sha256:8fb5b521b4a41a7bbf1fa398ec1aeed2b7669cda4466ae4ee272124c4845ab6a",
+      "linux_amd64_digest": "sha256:538b52a6f81ba3d6ffe60b84b71532f7208fa3a9dae28fd1058e0b0f7ea35f41",
+      "linux_arm64_digest": "sha256:6cf635949cb8616032387e6fa6e6410d78acad261686b605ef5eb47710c2a2ab",
+      "repository": "ghcr.io/tiny-robot-lab/tiny-agent-lab-analysis-agent",
+      "tag": "20261208-b95dec9abf64-r47965303225"
+    },
+    "orchestrator": {
+      "index_digest": "sha256:6bc1de06c973745fb4d6784e0b6566a00cc754484126dfe35f13b98622993382",
+      "linux_amd64_digest": "sha256:66c3747e747984f47f036075927d4f229a72249e8d8f7fe2d09367dd4c21608d",
+      "linux_arm64_digest": "sha256:86b8bde31bdc3030ca890e36f1d6ff7fe9f66fb66a299dd723c53bcc28bbbf32",
+      "repository": "ghcr.io/tiny-robot-lab/tiny-agent-lab-orchestrator",
+      "tag": "20261208-b95dec9abf64-r47965303225"
+    },
+    "research_agent": {
+      "index_digest": "sha256:791dbe651d5d551ed061490c066c56f11c079abe14f0528dbdecc499467f0f42",
+      "linux_amd64_digest": "sha256:58096c9bee69bfc2694505303e9b7cdb93aaa1c76a026254f2f66c12389c3d04",
+      "linux_arm64_digest": "sha256:ecc40e67c221f16954e4389e8805d8fc5f2ad1aa15b0e0261640c6038962c5da",
+      "repository": "ghcr.io/tiny-robot-lab/tiny-agent-lab-research-agent",
+      "tag": "20261208-b95dec9abf64-r47965303225"
+    },
+    "worker": {
+      "index_digest": "sha256:05f824d7da4f176c3d657a2e69d602215e5a70cc2d3e632b5b3785287f571848",
+      "linux_amd64_digest": "sha256:ce9a8b4ab2a7ef408ee1b42ee7f2b1b82e0715cbb8544c8bfd0d3dcf1e237676",
+      "linux_arm64_digest": "sha256:5596693d06d316b95b25dde139fa7fa9d73e4e6d84a62ae2d59d71e9328107cf",
+      "repository": "ghcr.io/tiny-robot-lab/tiny-agent-lab-worker",
+      "tag": "20261208-b95dec9abf64-r47965303225"
+    }
+  },
+  "redis": {
+    "index_digest": "sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+    "linux_amd64_digest": "sha256:e4ee3e03ce8f75471f40937a7c6b2b0e500390b6812fcdf5cb32c01295ded446",
+    "linux_arm64_digest": "sha256:52d1ea8a654b10f06af3ecda4e9dbcd035c7868b5c49ee7975de917f81de13db",
+    "repository": "docker.io/library/redis",
+    "tag": "7.4.12-alpine",
+    "version": "7.4.12"
+  },
+  "release_compose_sha256": "63164b7fc22c409dea926a10f6fe50050b9ce121ef29b1d966dbace7eb543be6",
+  "rollback": {
+    "reason": "no previously accepted production candidate exists against which Redis state rollback compatibility can be established",
+    "redis_acl_template_sha256": "fba7703bc0d8082b14225d742de4237438a6000b2ae76b5658bf5ef40e31eb89",
+    "redis_index_digest": "sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+    "redis_linux_amd64_digest": "sha256:e4ee3e03ce8f75471f40937a7c6b2b0e500390b6812fcdf5cb32c01295ded446",
+    "redis_linux_arm64_digest": "sha256:52d1ea8a654b10f06af3ecda4e9dbcd035c7868b5c49ee7975de917f81de13db",
+    "redis_state_rollback_safe": false,
+    "redis_version": "7.4.12",
+    "secret_contract_version": 1
+  },
+  "schema_version": 1,
+  "source": {
+    "commit": "b95dec9abf6486216270fba733e8f5fab2ce2755",
+    "workflow_commit": "b95dec9abf6486216270fba733e8f5fab2ce2755",
+    "workflow_run": "47965303225"
+  }
+}
