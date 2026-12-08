@@ -44,6 +44,8 @@ from scripts.candidate_release import (
     generate_release_compose,
     validate_release_compose_document,
     verify_bundle,
+    verify_bundle_for_current_admission,
+    verify_existing_carrier_entry,
     verify_release_compose_file,
 )
 
@@ -1403,3 +1405,207 @@ class TestCandidateBundleCli:
         with pytest.raises(SystemExit) as excinfo:
             cli_main(["generate", "--candidate-id", "x"])
         assert excinfo.value.code == 2
+
+
+def historical_bundle(tmp_path, manifest_with_compose, support_dir):
+    """Build a current bundle, downgrade it to the historical mount form.
+
+    Returns the downgraded bundle and a snapshot of its historical bytes,
+    so tests can prove preservation leaves every byte identical.
+    """
+    from tests.candidate_publication_support import downgrade_bundle_to_historical_mounts
+
+    manifest, compose_text = manifest_with_compose
+    built = build_bundle(
+        output_dir=tmp_path / "bundle",
+        candidate_id=manifest["candidate_id"],
+        manifest=manifest,
+        release_compose_text=compose_text,
+        support_dir=support_dir,
+    )
+    downgrade_bundle_to_historical_mounts(built.directory)
+    snapshot = {
+        relative: (built.directory / relative).read_bytes()
+        for relative in (
+            "candidate-manifest.json",
+            "compose.release.yaml",
+            "SHA256SUMS",
+            "runtime-support/redis-acl-entrypoint.sh",
+            "runtime-support/redis-healthcheck.sh",
+            "runtime-support/redis-mountinfo.sh",
+            "runtime-support/users.acl.template",
+        )
+    }
+    return built, snapshot
+
+
+class TestAdmissionVersusPreservation:
+    def test_current_bundle_passes_both_paths(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        manifest, compose_text = manifest_with_compose
+        built = build_bundle(
+            output_dir=tmp_path / "bundle",
+            candidate_id=manifest["candidate_id"],
+            manifest=manifest,
+            release_compose_text=compose_text,
+            support_dir=support_dir,
+        )
+        admitted = verify_bundle_for_current_admission(built.directory)
+        preserved = verify_existing_carrier_entry(
+            built.directory, expected_candidate_id=manifest["candidate_id"]
+        )
+        assert admitted.manifest_sha256 == preserved.manifest_sha256 == built.manifest_sha256
+
+    def test_historical_mount_form_rejected_for_current_admission(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        with pytest.raises(ReleaseComposeError, match="bundle-relative bind form"):
+            verify_bundle_for_current_admission(built.directory)
+
+    def test_verify_bundle_alias_remains_strict(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        with pytest.raises(ReleaseComposeError, match="bundle-relative bind form"):
+            verify_bundle(built.directory)
+
+    def test_new_candidate_with_old_mount_form_is_rejected(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        """An old-form bundle submitted as a new candidate fails admission."""
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        with pytest.raises((BundleError, ReleaseComposeError)):
+            verify_bundle_for_current_admission(built.directory)
+
+    def test_historical_bundle_preserved_byte_identical(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, snapshot = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        preserved = verify_existing_carrier_entry(
+            built.directory, expected_candidate_id=built.candidate_id
+        )
+        assert preserved.candidate_id == built.candidate_id
+        assert preserved.manifest_sha256 == compute_manifest_sha256(
+            load_manifest_file(built.directory / "candidate-manifest.json")
+        )
+        for relative, content in snapshot.items():
+            assert (built.directory / relative).read_bytes() == content
+
+    def test_preservation_does_not_retroactively_admit(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        preserved = verify_existing_carrier_entry(
+            built.directory, expected_candidate_id=built.candidate_id
+        )
+        assert preserved.candidate_id == built.candidate_id
+        with pytest.raises(ReleaseComposeError, match="bundle-relative bind form"):
+            verify_bundle_for_current_admission(built.directory)
+
+    def test_preservation_rejects_candidate_id_mismatch(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        with pytest.raises(BundleError, match="differs from the recorded manifest"):
+            verify_existing_carrier_entry(
+                built.directory, expected_candidate_id="20260101-000000000000-r1"
+            )
+
+    def test_preservation_rejects_malformed_expected_id(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        with pytest.raises(ManifestError):
+            verify_existing_carrier_entry(built.directory, expected_candidate_id="../escape")
+
+    def test_preservation_rejects_changed_contents(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        target = built.directory / "runtime-support" / "redis-healthcheck.sh"
+        target.write_bytes(target.read_bytes() + b"# tampered\n")
+        with pytest.raises(BundleError):
+            verify_existing_carrier_entry(
+                built.directory, expected_candidate_id=built.candidate_id
+            )
+
+    def test_preservation_rejects_changed_sha256sums(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        path = built.directory / "SHA256SUMS"
+        lines = path.read_text().splitlines(keepends=True)
+        digest, _, rest = lines[0].partition("  ")
+        assert len(digest) == 64
+        lines[0] = f"{'0' * 64}  {rest}"
+        path.write_text("".join(lines))
+        with pytest.raises(BundleError):
+            verify_existing_carrier_entry(
+                built.directory, expected_candidate_id=built.candidate_id
+            )
+
+    def test_preservation_rejects_compose_hash_mismatch(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        path = built.directory / "compose.release.yaml"
+        path.write_text(path.read_text() + "# tampered\n", encoding="utf-8")
+        with pytest.raises(BundleError):
+            verify_existing_carrier_entry(
+                built.directory, expected_candidate_id=built.candidate_id
+            )
+
+    def test_preservation_rejects_manifest_support_hash_mismatch(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        """Support bytes fixed in SHA256SUMS but not in the manifest still fail."""
+        from scripts.candidate_manifest import format_sha256sums
+
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        target = built.directory / "runtime-support" / "users.acl.template"
+        target.write_bytes(target.read_bytes() + b"# tampered\n")
+        entries = parse_sha256sums((built.directory / "SHA256SUMS").read_text())
+        entries["runtime-support/users.acl.template"] = hashlib.sha256(
+            target.read_bytes()
+        ).hexdigest()
+        (built.directory / "SHA256SUMS").write_text(format_sha256sums(entries))
+        with pytest.raises(BundleError):
+            verify_existing_carrier_entry(
+                built.directory, expected_candidate_id=built.candidate_id
+            )
+
+    def test_preservation_rejects_missing_governed_file(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        (built.directory / "runtime-support" / "redis-healthcheck.sh").unlink()
+        with pytest.raises(BundleError):
+            verify_existing_carrier_entry(
+                built.directory, expected_candidate_id=built.candidate_id
+            )
+
+    def test_preservation_rejects_additional_file(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        (built.directory / "acceptance-record.json").write_text("{}\n")
+        with pytest.raises(BundleError):
+            verify_existing_carrier_entry(
+                built.directory, expected_candidate_id=built.candidate_id
+            )
+
+    def test_preservation_rejects_symlink(
+        self, tmp_path, manifest_with_compose, support_dir
+    ):
+        built, _ = historical_bundle(tmp_path, manifest_with_compose, support_dir)
+        target = built.directory / "runtime-support" / "redis-mountinfo.sh"
+        content = target.read_bytes()
+        target.unlink()
+        target.symlink_to(tmp_path / "outside.txt")
+        (tmp_path / "outside.txt").write_bytes(content)
+        with pytest.raises(BundleError):
+            verify_existing_carrier_entry(
+                built.directory, expected_candidate_id=built.candidate_id
+            )

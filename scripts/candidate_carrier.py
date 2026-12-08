@@ -25,6 +25,17 @@ when the existing directory is byte-identical; otherwise it fails closed.
 The carrier commit is publication evidence. It is not acceptance and not
 deployment authority. This tool never creates acceptance records, tags, or
 releases.
+
+Admission versus preservation: the newly appended candidate receives full
+current validation (``verify_bundle_for_current_admission``). Existing
+immutable entries receive preservation verification only
+(``verify_existing_carrier_entry``): their bytes, hashes, inventory, and
+append-only position are re-proven, but their stored release Compose is
+never reinterpreted with semantic rules introduced after publication.
+Preservation is not acceptance and never makes a historical entry
+deployable. Publication success additionally requires the durable remote
+postcondition (``verify_published_carrier``): the remote branch head must
+equal the pushed commit with byte-identical candidate content.
 """
 
 from __future__ import annotations
@@ -52,7 +63,13 @@ from scripts.candidate_manifest import (
     candidate_directory_name,
     validate_candidate_id,
 )
-from scripts.candidate_release import BundleError, check_carrier_update, verify_bundle
+from scripts.candidate_release import (
+    BundleError,
+    ReleaseComposeError,
+    check_carrier_update,
+    verify_bundle_for_current_admission,
+    verify_existing_carrier_entry,
+)
 
 CARRIER_BRANCH = "release-candidates"
 _REGULAR_FILE_MODE = "100644"
@@ -214,8 +231,8 @@ def prepare_commit(
     """
     validated_id = validate_candidate_id(candidate_id)
     try:
-        verified = verify_bundle(bundle_dir)
-    except (BundleError, ManifestError) as exc:
+        verified = verify_bundle_for_current_admission(bundle_dir)
+    except (BundleError, ManifestError, ReleaseComposeError) as exc:
         raise CarrierError(f"bundle failed verification: {exc}") from exc
     if verified.candidate_id != validated_id:
         raise CarrierError("bundle candidate_id differs from the requested candidate_id")
@@ -227,8 +244,10 @@ def prepare_commit(
             materialize(repo, tip, root)
             for other in existing:
                 try:
-                    verify_bundle(root / candidate_directory_name(other))
-                except (BundleError, ManifestError) as exc:
+                    verify_existing_carrier_entry(
+                        root / candidate_directory_name(other), expected_candidate_id=other
+                    )
+                except (BundleError, ManifestError, ReleaseComposeError) as exc:
                     raise CarrierError(f"existing candidate {other} fails verification") from exc
             check_carrier_update(root, candidate_id=validated_id, bundle_dir=bundle_dir)
         if validated_id in existing:
@@ -279,6 +298,72 @@ def push_commit(repo: Path, *, remote: str, commit: str, branch: str = CARRIER_B
         raise CarrierError("carrier tip after push differs from the published commit")
 
 
+def verify_published_carrier(
+    repo: Path,
+    *,
+    remote: str,
+    commit: str,
+    candidate_id: str,
+    bundle_dir: Path,
+    manifest_sha256: str,
+    previous_tip: str | None,
+    previous_candidates: list[str],
+    branch: str = CARRIER_BRANCH,
+) -> None:
+    """Prove the durable remote carrier advanced to exactly the pushed commit.
+
+    A local carrier commit is never publication success on its own: this
+    postcondition fails closed unless the remote ``release-candidates``
+    head equals the pushed commit, the fetched remote history appends
+    exactly the new candidate, the remote candidate bytes equal the locally
+    verified bundle bytes with the same manifest digest, and every
+    pre-existing carrier entry remains byte-identical. An absent, stale, or
+    concurrently moved remote tip fails; nothing here force-pushes.
+    """
+    validated_id = validate_candidate_id(candidate_id)
+    final = remote_tip(repo, remote=remote, branch=branch)
+    if final != commit:
+        raise CarrierError(
+            "remote carrier did not advance to the published commit "
+            "(absent, stale, or concurrently moved tip); refusing success"
+        )
+    fetch_tip(repo, remote=remote, tip=commit, branch=branch)
+    published = audit_history(repo, commit)
+    if published != [*previous_candidates, validated_id]:
+        raise CarrierError("remote carrier history does not append exactly the new candidate")
+    with tempfile.TemporaryDirectory(prefix="carrier-post-") as scratch:
+        root = Path(scratch) / "new"
+        root.mkdir()
+        materialize(repo, commit, root)
+        try:
+            preserved = verify_existing_carrier_entry(
+                root / candidate_directory_name(validated_id),
+                expected_candidate_id=validated_id,
+            )
+        except (BundleError, ManifestError, ReleaseComposeError) as exc:
+            raise CarrierError(f"remote candidate {validated_id} fails verification") from exc
+        if preserved.manifest_sha256 != manifest_sha256:
+            raise CarrierError("remote candidate manifest digest differs from the local bundle")
+        for relative in GOVERNED_BUNDLE_FILES:
+            local_bytes = (bundle_dir / relative).read_bytes()
+            remote_bytes = (root / candidate_directory_name(validated_id) / relative).read_bytes()
+            if local_bytes != remote_bytes:
+                raise CarrierError(f"remote candidate bytes differ from the local bundle: {relative}")
+        if previous_tip is not None:
+            old_root = Path(scratch) / "old"
+            old_root.mkdir()
+            materialize(repo, previous_tip, old_root)
+            for other in previous_candidates:
+                for relative in GOVERNED_BUNDLE_FILES:
+                    before = (old_root / candidate_directory_name(other) / relative).read_bytes()
+                    after = (root / candidate_directory_name(other) / relative).read_bytes()
+                    if before != after:
+                        raise CarrierError(
+                            f"pre-existing carrier entry changed during publication: "
+                            f"{candidate_directory_name(other)}/{relative}"
+                        )
+
+
 def publish(
     repo: Path,
     *,
@@ -296,7 +381,19 @@ def publish(
     if commit is None:
         assert tip is not None
         return PublicationResult(candidate_id, manifest_sha256, tip, created=False)
+    existing = audit_history(repo, tip) if tip is not None else []
     push_commit(repo, remote=remote, commit=commit, branch=branch)
+    verify_published_carrier(
+        repo,
+        remote=remote,
+        commit=commit,
+        candidate_id=candidate_id,
+        bundle_dir=bundle_dir,
+        manifest_sha256=manifest_sha256,
+        previous_tip=tip,
+        previous_candidates=existing,
+        branch=branch,
+    )
     return PublicationResult(candidate_id, manifest_sha256, commit, created=True)
 
 
@@ -335,7 +432,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"manifest_sha256: {result.manifest_sha256}")
             print(f"carrier_commit: {result.carrier_commit}")
             print(f"carrier: {state}")
-    except (CarrierError, ManifestError, BundleError) as exc:
+    except (CarrierError, ManifestError, BundleError, ReleaseComposeError) as exc:
         print(f"candidate-carrier: error: {exc}", file=sys.stderr)
         return 1
     return 0

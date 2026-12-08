@@ -434,3 +434,68 @@ def test_ci_workflow_is_otherwise_unchanged_in_authority() -> None:
     assert ci["permissions"] == {"contents": "read"}
     assert set(ci["on"]) == {"push", "pull_request"}
     assert "packages" not in CI.read_text()
+
+
+# --- carrier failure propagation (run 47905503745 false-green) -------------------------------
+
+
+def carrier_publish_step(workflow: dict) -> dict:
+    steps = workflow["jobs"]["carrier"]["steps"]
+    matches = [step for step in steps if "candidate_carrier.py publish" in step.get("run", "")]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def test_carrier_publisher_failure_fails_step_before_any_summary(workflow: dict) -> None:
+    """The publisher pipeline must propagate failure; the evidence summary
+    is written only after the publisher succeeds."""
+    run = carrier_publish_step(workflow)["run"]
+    lines = run.splitlines()
+    pipefail = next(i for i, line in enumerate(lines) if "set -o pipefail" in line)
+    publisher = next(
+        i for i, line in enumerate(lines) if "candidate_carrier.py publish" in line
+    )
+    summary = next(i for i, line in enumerate(lines) if "GITHUB_STEP_SUMMARY" in line)
+    assert pipefail < publisher < summary
+    assert "tee carrier.txt" in lines[publisher]
+
+
+def run_carrier_step_shape(tmp_path: Path, *, pipefail: bool) -> subprocess.CompletedProcess[str]:
+    """Execute the workflow step shape: failing publisher piped to tee,
+    then a success summary append (the default run shell is ``bash -e``)."""
+    script_lines = []
+    if pipefail:
+        script_lines.append("set -o pipefail")
+    script_lines.append(
+        f'"{sys.executable}" -c "import sys; print(\'publisher output\'); sys.exit(1)"'
+        " 2>&1 | tee carrier.txt"
+    )
+    script_lines.append('{ echo "## success evidence"; } >> "$SUMMARY"')
+    return subprocess.run(
+        ["bash", "-e", "-c", "\n".join(script_lines)],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={"SUMMARY": str(tmp_path / "summary.md"), "PATH": "/usr/bin:/bin"},
+        check=False,
+    )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
+def test_carrier_pipeline_without_pipefail_is_false_green(tmp_path: Path) -> None:
+    """Control: without pipefail the failed publisher is hidden by tee and
+    the step wrongly reports success (the run 47905503745 defect)."""
+    completed = run_carrier_step_shape(tmp_path, pipefail=False)
+    assert completed.returncode == 0
+    assert (tmp_path / "carrier.txt").read_text().strip() == "publisher output"
+    assert "success evidence" in (tmp_path / "summary.md").read_text()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
+def test_carrier_pipeline_with_pipefail_reports_failure(tmp_path: Path) -> None:
+    """Publisher failure fails the step and emits no success summary."""
+    completed = run_carrier_step_shape(tmp_path, pipefail=True)
+    assert completed.returncode != 0
+    assert (tmp_path / "carrier.txt").read_text().strip() == "publisher output"
+    summary = tmp_path / "summary.md"
+    assert not summary.exists() or "success evidence" not in summary.read_text()

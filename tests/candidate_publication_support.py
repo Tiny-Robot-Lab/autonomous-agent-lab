@@ -117,3 +117,31 @@ def selection() -> dict[str, str]:
 def redis_children() -> dict[str, str]:
     raw, reported = load_redis_fixture()
     return select_redis_children(raw, reported_digest=reported)
+
+
+def downgrade_bundle_to_historical_mounts(bundle: Path) -> None:
+    """Rewrite a bundle to the pre-correction unprefixed mount form in place.
+
+    Produces an internally consistent historical bundle: the release
+    Compose uses ``runtime-support/...`` sources, and the manifest digest
+    and SHA256SUMS are recomputed to match. Current admission must reject
+    the result; historical preservation must accept it byte-identically.
+    """
+    from scripts.candidate_manifest import GOVERNED_BUNDLE_FILES, format_sha256sums
+
+    compose_path = bundle / "compose.release.yaml"
+    text = compose_path.read_text(encoding="utf-8")
+    old_text = text.replace("./runtime-support/", "runtime-support/")
+    if old_text == text:
+        raise AssertionError("bundle has no bundle-relative mounts to downgrade")
+    compose_path.write_text(old_text, encoding="utf-8")
+    manifest_path = bundle / "candidate-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["release_compose_sha256"] = hashlib.sha256(old_text.encode("utf-8")).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    entries = {
+        relative: hashlib.sha256((bundle / relative).read_bytes()).hexdigest()
+        for relative in GOVERNED_BUNDLE_FILES
+        if relative != "SHA256SUMS"
+    }
+    (bundle / "SHA256SUMS").write_text(format_sha256sums(entries), encoding="utf-8")

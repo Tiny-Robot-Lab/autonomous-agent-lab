@@ -6,6 +6,8 @@ Deterministic and offline: every "remote" is a local bare Git repository in
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,8 +22,14 @@ from scripts.candidate_carrier import (
     publish,
     push_commit,
     remote_tip,
+    verify_published_carrier,
 )
-from scripts.candidate_manifest import GOVERNED_BUNDLE_FILES, CarrierError
+from scripts.candidate_manifest import (
+    GOVERNED_BUNDLE_FILES,
+    CarrierError,
+    canonical_manifest_bytes,
+    validate_manifest,
+)
 from scripts.candidate_publication import (
     approved_redis_reference,
     generate_bundle_argv,
@@ -37,6 +45,7 @@ from tests.candidate_publication_support import (
     IndexRecord,
     assemble_publication,
     digest,
+    downgrade_bundle_to_historical_mounts,
     redis_children,
     smoke_for,
 )
@@ -368,3 +377,172 @@ def test_carrier_tool_never_force_pushes_tags_or_releases() -> None:
     source = (Path(__file__).resolve().parents[1] / "scripts" / "candidate_carrier.py").read_text()
     for forbidden in ("--force", "force-with-lease", "+refs/", '"tag"', "gh release", "--delete"):
         assert forbidden not in source
+
+
+def make_historical_bundle(tmp_path: Path, run_id: str) -> tuple[str, Path]:
+    """Build a current bundle, then downgrade it to the historical mount form."""
+    candidate_id, bundle = make_bundle(tmp_path, run_id)
+    downgrade_bundle_to_historical_mounts(bundle)
+    return candidate_id, bundle
+
+
+def remote_bytes(remote: Path, ref: str, path: str) -> bytes:
+    return subprocess.run(
+        ["git", "-C", str(remote), "show", f"{ref}:{path}"],
+        check=True,
+        capture_output=True,
+    ).stdout
+
+
+def remote_manifest_sha256(remote: Path, ref: str, candidate_id: str) -> str:
+    raw = remote_bytes(remote, ref, f"candidates/{candidate_id}/candidate-manifest.json")
+    manifest = validate_manifest(json.loads(raw.decode("utf-8")))
+    return hashlib.sha256(canonical_manifest_bytes(manifest)).hexdigest()
+
+
+# --- historical preservation versus current admission ------------------------------------
+
+
+def test_historical_entry_preserved_and_current_candidate_appended(
+    repos, tmp_path: Path
+) -> None:
+    remote, work = repos
+    old_id, old_bundle = make_historical_bundle(tmp_path, "1001")
+    seed_commit(remote, tmp_path, bundle_files(old_id, old_bundle), orphan=True)
+    root_tip = remote_tip(work, remote="origin")
+    new_id, new_bundle = make_bundle(tmp_path, "1002")
+    result = publish(work, remote="origin", candidate_id=new_id, bundle_dir=new_bundle)
+    assert result.created is True
+    assert audit_history(work, result.carrier_commit) == [old_id, new_id]
+    for relative in GOVERNED_BUNDLE_FILES:
+        assert remote_bytes(remote, REF, f"candidates/{old_id}/{relative}") == (
+            old_bundle / relative
+        ).read_bytes()
+        assert remote_bytes(remote, REF, f"candidates/{new_id}/{relative}") == (
+            new_bundle / relative
+        ).read_bytes()
+    assert remote_manifest_sha256(remote, REF, new_id) == result.manifest_sha256
+    assert git(remote, "rev-parse", f"{result.carrier_commit}^") == root_tip
+
+
+def test_new_submission_with_historical_mount_form_is_rejected(repos, tmp_path: Path) -> None:
+    remote, work = repos
+    old_id, old_bundle = make_historical_bundle(tmp_path, "1001")
+    seed_commit(remote, tmp_path, bundle_files(old_id, old_bundle), orphan=True)
+    root_tip = remote_tip(work, remote="origin")
+    other_id, other_bundle = make_historical_bundle(tmp_path, "1002")
+    with pytest.raises(CarrierError, match="bundle failed verification"):
+        publish(work, remote="origin", candidate_id=other_id, bundle_dir=other_bundle)
+    assert remote_tip(work, remote="origin") == root_tip
+
+
+def test_tampered_historical_entry_blocks_append(repos, tmp_path: Path) -> None:
+    remote, work = repos
+    old_id, old_bundle = make_historical_bundle(tmp_path, "1001")
+    files = bundle_files(old_id, old_bundle)
+    files[f"candidates/{old_id}/runtime-support/redis-healthcheck.sh"] = b"tampered\n"
+    seed_commit(remote, tmp_path, files, orphan=True)
+    root_tip = remote_tip(work, remote="origin")
+    new_id, new_bundle = make_bundle(tmp_path, "1002")
+    with pytest.raises(CarrierError, match="existing candidate .* fails verification"):
+        publish(work, remote="origin", candidate_id=new_id, bundle_dir=new_bundle)
+    assert remote_tip(work, remote="origin") == root_tip
+
+
+def test_local_commit_without_push_is_not_publication_success(repos, tmp_path: Path) -> None:
+    _remote, work = repos
+    candidate_id, bundle = make_bundle(tmp_path, "1001")
+    commit, _ = prepare_commit(work, tip=None, candidate_id=candidate_id, bundle_dir=bundle)
+    assert commit is not None
+    assert git(work, "cat-file", "-t", commit) == "commit"
+    assert remote_tip(work, remote="origin") is None
+
+
+# --- durable remote postcondition -----------------------------------------------------------------
+
+
+def test_publish_proves_remote_bytes_and_manifest(repos, tmp_path: Path) -> None:
+    remote, work = repos
+    candidate_id, bundle = make_bundle(tmp_path, "1001")
+    result = publish(work, remote="origin", candidate_id=candidate_id, bundle_dir=bundle)
+    assert git(remote, "rev-parse", REF) == result.carrier_commit
+    for relative in GOVERNED_BUNDLE_FILES:
+        assert remote_bytes(remote, REF, f"candidates/{candidate_id}/{relative}") == (
+            bundle / relative
+        ).read_bytes()
+    assert remote_manifest_sha256(remote, REF, candidate_id) == result.manifest_sha256
+
+
+def test_postcondition_rejects_unexpected_remote_advancement(repos, tmp_path: Path) -> None:
+    _remote, work = repos
+    first_id, first = make_bundle(tmp_path, "1001")
+    first_result = publish(work, remote="origin", candidate_id=first_id, bundle_dir=first)
+    second_id, second = make_bundle(tmp_path, "1002")
+    publish(work, remote="origin", candidate_id=second_id, bundle_dir=second)
+    with pytest.raises(CarrierError, match="did not advance"):
+        verify_published_carrier(
+            work,
+            remote="origin",
+            commit=first_result.carrier_commit,
+            candidate_id=first_id,
+            bundle_dir=first,
+            manifest_sha256=first_result.manifest_sha256,
+            previous_tip=None,
+            previous_candidates=[],
+        )
+    assert remote_tip(work, remote="origin") != first_result.carrier_commit
+
+
+def test_postcondition_rejects_absent_remote(repos, tmp_path: Path) -> None:
+    _, work = repos
+    _, bundle = make_bundle(tmp_path, "1001")
+    with pytest.raises(CarrierError, match="did not advance"):
+        verify_published_carrier(
+            work,
+            remote="origin",
+            commit="0" * 40,
+            candidate_id="20261206-86d7f16d35c9-r1001",
+            bundle_dir=bundle,
+            manifest_sha256="0" * 64,
+            previous_tip=None,
+            previous_candidates=[],
+        )
+
+
+def test_postcondition_rejects_byte_mismatch(repos, tmp_path: Path) -> None:
+    remote, work = repos
+    candidate_id, bundle = make_bundle(tmp_path, "1001")
+    result = publish(work, remote="origin", candidate_id=candidate_id, bundle_dir=bundle)
+    tampered = tmp_path / "tampered" / "candidates" / candidate_id
+    shutil.copytree(bundle, tampered)
+    target = tampered / "runtime-support" / "redis-healthcheck.sh"
+    target.write_bytes(target.read_bytes() + b"# tampered\n")
+    with pytest.raises(CarrierError, match="bytes differ"):
+        verify_published_carrier(
+            work,
+            remote="origin",
+            commit=result.carrier_commit,
+            candidate_id=candidate_id,
+            bundle_dir=tampered,
+            manifest_sha256=result.manifest_sha256,
+            previous_tip=None,
+            previous_candidates=[],
+        )
+    assert git(remote, "rev-parse", REF) == result.carrier_commit
+
+
+def test_postcondition_rejects_manifest_digest_mismatch(repos, tmp_path: Path) -> None:
+    _, work = repos
+    candidate_id, bundle = make_bundle(tmp_path, "1001")
+    result = publish(work, remote="origin", candidate_id=candidate_id, bundle_dir=bundle)
+    with pytest.raises(CarrierError, match="manifest digest differs"):
+        verify_published_carrier(
+            work,
+            remote="origin",
+            commit=result.carrier_commit,
+            candidate_id=candidate_id,
+            bundle_dir=bundle,
+            manifest_sha256="0" * 64,
+            previous_tip=None,
+            previous_candidates=[],
+        )
