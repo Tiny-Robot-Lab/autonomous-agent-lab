@@ -130,9 +130,27 @@ durable carrier.
   bootstrap commit;
 - before every push, the full branch history is audited: linear, add-only,
   regular files, exactly one new `candidates/<candidate_id>/` per commit with
-  exactly the governed bundle files, every existing candidate still verifies;
+  exactly the governed bundle files;
+- the newly appended candidate receives full current validation (current
+  manifest schema, current release-Compose semantics, governed mounts,
+  hashes, closed inventory); every existing immutable entry is verified for
+  preservation only — byte-identical integrity, hashes, inventory, and
+  append-only position — without retroactively applying semantic rules
+  introduced after its publication;
+- preservation is not acceptance: a preserved historical entry is not
+  approved, not deployable, and its historical syntax is not valid for new
+  candidates;
 - the Increment 1 `check-carrier` rule runs against the current tip;
 - pushes never force; a stale or concurrently moved tip is rejected;
+- after the push, the durable remote postcondition must hold: the remote
+  branch head equals the pushed commit, the remote history appends exactly
+  the new candidate, remote bytes equal the locally verified bundle bytes
+  with the same manifest digest, and every pre-existing entry is unchanged;
+  a local commit without a successful remote append is not publication
+  success;
+- the workflow step propagates publisher failure (`set -o pipefail` on the
+  `publisher | tee` pipeline) and writes the evidence summary only after the
+  publisher succeeds, so a failed durable append can never report success;
 - a retry of an already-published candidate is a no-op only if byte-identical;
   same ID with different content fails.
 

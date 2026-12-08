@@ -519,8 +519,17 @@ def _read_support_file(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def verify_bundle(bundle_dir: Path) -> VerifiedBundle:
-    """Verify a Candidate Bundle: closed inventory, hashes, manifest, Compose."""
+def _verify_bundle_integrity(bundle_dir: Path, *, enforce_current_semantics: bool) -> VerifiedBundle:
+    """Shared bundle verification body.
+
+    Both admission and preservation enforce the same integrity evidence:
+    closed governed inventory, regular files only, SHA256SUMS parsing and
+    file integrity, manifest validity and canonical digest, governed
+    support-file hashes, and release-Compose byte-hash agreement with the
+    manifest. Only admission additionally reinterprets the release Compose
+    with the current semantic validator; preservation must not apply newer
+    semantic rules to an immutable entry published under earlier tooling.
+    """
     if not bundle_dir.is_dir() or bundle_dir.is_symlink():
         raise BundleError(f"bundle directory is missing: {bundle_dir}")
     try:
@@ -561,14 +570,88 @@ def verify_bundle(bundle_dir: Path) -> VerifiedBundle:
         content = (bundle_dir / relative).read_bytes()
         if hashlib.sha256(content).hexdigest() != manifest["files"][relative]:
             raise BundleError(f"support file hash differs from the manifest: {relative}")
-    verify_release_compose_file(
-        bundle_dir / RELEASE_COMPOSE_FILE_NAME, manifest=manifest, bundle_root=bundle_dir
-    )
+    if enforce_current_semantics:
+        verify_release_compose_file(
+            bundle_dir / RELEASE_COMPOSE_FILE_NAME, manifest=manifest, bundle_root=bundle_dir
+        )
+    else:
+        _verify_release_compose_preservation(bundle_dir, manifest=manifest)
     return VerifiedBundle(
         directory=bundle_dir,
         candidate_id=manifest["candidate_id"],
         manifest_sha256=manifest_sha256,
     )
+
+
+def _verify_release_compose_preservation(bundle_dir: Path, *, manifest: Mapping[str, Any]) -> None:
+    """Preservation check for an existing immutable release Compose.
+
+    Proves the recorded bytes are intact and agree with the recorded
+    manifest without reinterpreting them with current semantic rules: the
+    Compose must still parse as YAML, its SHA-256 must match the manifest,
+    and every governed support file it may reference must still be a
+    regular file in the bundle. Semantic validity under newer rules is
+    deliberately not re-evaluated here.
+    """
+    try:
+        text = (bundle_dir / RELEASE_COMPOSE_FILE_NAME).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BundleError(f"cannot read release Compose: {exc}") from exc
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise BundleError(f"stored release Compose is not valid YAML: {exc}") from exc
+    if not isinstance(document, Mapping):
+        raise BundleError("stored release Compose must be a mapping")
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != manifest["release_compose_sha256"]:
+        raise BundleError("stored release Compose SHA-256 differs from the recorded manifest")
+    for relative in RUNTIME_SUPPORT_FILES:
+        target = bundle_dir / relative
+        if not target.is_file() or target.is_symlink():
+            raise BundleError(f"stored release Compose references a missing bundle file: {relative}")
+
+
+def verify_bundle(bundle_dir: Path) -> VerifiedBundle:
+    """Verify a Candidate Bundle under the current admission contract.
+
+    Kept as the strict entry point for the CLI and existing callers: closed
+    inventory, hashes, manifest, and full current release-Compose semantics.
+    """
+    return verify_bundle_for_current_admission(bundle_dir)
+
+
+def verify_bundle_for_current_admission(bundle_dir: Path) -> VerifiedBundle:
+    """Verify a newly submitted bundle against the full current contract.
+
+    The incoming candidate must pass every current check, including the
+    current Candidate Manifest schema, current release-Compose semantic
+    validation with the corrected governed bind mounts, and all hash and
+    inventory bindings. Never use this path to re-judge immutable history.
+    """
+    return _verify_bundle_integrity(bundle_dir, enforce_current_semantics=True)
+
+
+def verify_existing_carrier_entry(bundle_dir: Path, *, expected_candidate_id: str) -> VerifiedBundle:
+    """Verify an existing immutable carrier entry for preservation.
+
+    Enforces internal integrity and append-only preservation evidence for
+    one materialized ``candidates/<candidate_id>/`` directory: recognized
+    structure, closed governed inventory, regular files only, SHA256SUMS
+    integrity, candidate-ID agreement between directory and manifest,
+    manifest canonical digest, release-Compose byte-hash agreement, and
+    governed support-file hashes. The stored release Compose is never
+    reinterpreted with semantic rules introduced after publication.
+
+    Preservation is not acceptance: a preserved entry is not approved, not
+    deployable, and its historical syntax is not valid for new candidates.
+    """
+    from scripts.candidate_manifest import validate_candidate_id
+
+    validated_id = validate_candidate_id(expected_candidate_id)
+    verified = _verify_bundle_integrity(bundle_dir, enforce_current_semantics=False)
+    if verified.candidate_id != validated_id:
+        raise BundleError("carrier directory candidate_id differs from the recorded manifest")
+    return verified
 
 
 def check_carrier_update(

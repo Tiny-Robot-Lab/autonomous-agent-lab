@@ -449,9 +449,13 @@ jobs:
 
       - name: Publish append-only carrier entry
         run: |
+          # pipefail: a failed publisher must fail this step before any
+          # success summary is written. The summary below runs only after
+          # the publisher succeeds; it is never emitted on failure.
+          set -o pipefail
           bundle="carrier-input/candidates/$CANDIDATE_ID"
           python scripts/candidate_bundle.py verify-bundle "$bundle"
-          python scripts/candidate_carrier.py publish --candidate-id "$CANDIDATE_ID" --bundle-dir "$bundle" | tee carrier.txt
+          python scripts/candidate_carrier.py publish --candidate-id "$CANDIDATE_ID" --bundle-dir "$bundle" 2>&1 | tee carrier.txt
           {
             echo "## Candidate publication evidence (not acceptance, not deployment authority)"
             echo
