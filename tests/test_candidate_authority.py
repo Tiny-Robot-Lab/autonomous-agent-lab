@@ -991,9 +991,22 @@ class TestRollbackAndPrerequisites:
         assert result.prerequisites["rollback_contained"] is False
         assert result.production_promotion_authorized is False
 
-    def test_supply_chain_blocks_mutation_and_reports_new_candidate(self):
+    def test_supply_chain_blocks_mutation_and_reports_new_candidate(
+        self, tmp_path
+    ):
+        # Stage 0 Work Package 0D pins the repository Dockerfiles, so the
+        # unpinned-worktree scenario this test covers is built synthetically.
+        for service in (
+            "orchestrator",
+            "worker",
+            "research_agent",
+            "analysis_agent",
+        ):
+            dockerfile = tmp_path / "services" / service / "Dockerfile"
+            dockerfile.parent.mkdir(parents=True, exist_ok=True)
+            dockerfile.write_text("FROM python:3.12-slim\n", encoding="utf-8")
         supply = assess_supply_chain(
-            repo_root=REPO_ROOT, bundle_integrity_ok=True, native_platform_ok=False
+            repo_root=tmp_path, bundle_integrity_ok=True, native_platform_ok=False
         )
         assert supply.blocks_mutation is True
         assert supply.repair_requires_new_candidate is True

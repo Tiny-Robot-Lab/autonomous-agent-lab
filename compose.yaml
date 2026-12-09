@@ -223,16 +223,16 @@ volumes:
   redis_data:
 secrets:
   redis_generation:
-    file: .secrets/redis/current/generation.json
+    file: ${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}/current/generation.json
   redis_orchestrator:
-    file: .secrets/redis/current/orchestrator
+    file: ${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}/current/orchestrator
   redis_worker_1:
-    file: .secrets/redis/current/worker-1
+    file: ${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}/current/worker-1
   redis_research_agent_1:
-    file: .secrets/redis/current/research-agent-1
+    file: ${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}/current/research-agent-1
   redis_research_agent_2:
-    file: .secrets/redis/current/research-agent-2
+    file: ${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}/current/research-agent-2
   redis_analysis_agent_1:
-    file: .secrets/redis/current/analysis-agent-1
+    file: ${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}/current/analysis-agent-1
   redis_healthcheck:
-    file: .secrets/redis/current/healthcheck
+    file: ${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}/current/healthcheck

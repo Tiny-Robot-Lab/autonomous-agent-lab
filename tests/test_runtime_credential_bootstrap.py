@@ -740,6 +740,12 @@ def test_compose_json_round_trip_preserves_principals_json_byte_for_byte(tmp_pat
         capture_output=True,
         text=True,
         check=False,
+        # The top-level Redis secrets require TINY_AGENT_LAB_REDIS_SECRET_ROOT;
+        # supply a synthetic absolute root (test-only metadata, never a secret).
+        env=dict(
+            os.environ,
+            TINY_AGENT_LAB_REDIS_SECRET_ROOT=str(tmp_path / "synth-secret-root"),
+        ),
     )
     assert res.returncode == 0, f"docker compose config failed: {res.stderr}"
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -128,6 +129,76 @@ GOVERNED_SUPPORT_BASENAMES = frozenset(RUNTIME_SUPPORT_BASENAMES)
 # named volume instead of a bundle-relative bind path (Increment 3 correction).
 GOVERNED_SUPPORT_SOURCES = frozenset(f"./{path}" for path in RUNTIME_SUPPORT_FILES)
 
+# ADR-0016 Increment 4 Stage 0 Work Package 0A: new-candidate host
+# secret-root contract. Newly generated release Compose documents must
+# reference host-owned Redis secrets through exactly this required
+# environment-variable expression. The variable resolves on the deployment
+# host at Compose-config time and never inside the Candidate Bundle: the
+# literal unresolved bytes are Candidate Bundle identity, while host-specific
+# substitution is later preflight evidence. The expression is centralized
+# here so generation and admission share one definition of truth.
+REDIS_SECRET_ROOT_ENV_VAR = "TINY_AGENT_LAB_REDIS_SECRET_ROOT"
+REDIS_SECRET_ROOT_EXPRESSION = (
+    "${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}"
+)
+
+# Approved Redis secret inventory: top-level secret name -> host-relative leaf
+# below the secret root. Leaves are unchanged from the previous contract;
+# only the root reference changed from a checkout-relative path to the
+# required host variable. There is no default path, no optional variable, no
+# checkout-relative fallback, and no absolute production path.
+REDIS_SECRET_LEAVES = {
+    "redis_generation": "current/generation.json",
+    "redis_orchestrator": "current/orchestrator",
+    "redis_worker_1": "current/worker-1",
+    "redis_research_agent_1": "current/research-agent-1",
+    "redis_research_agent_2": "current/research-agent-2",
+    "redis_analysis_agent_1": "current/analysis-agent-1",
+    "redis_healthcheck": "current/healthcheck",
+}
+
+# Exact approved top-level secret file expressions for newly admitted
+# Candidate Bundles.
+EXPECTED_RELEASE_SECRET_FILES = {
+    name: f"{REDIS_SECRET_ROOT_EXPRESSION}/{leaf}"
+    for name, leaf in REDIS_SECRET_LEAVES.items()
+}
+
+# Exact approved service-level secret mappings (secret source name ->
+# container-side target). Every release service maps only these approved
+# sources to these approved targets.
+RELEASE_SERVICE_SECRETS = {
+    "redis": {
+        "redis_generation": "redis_generation",
+        "redis_orchestrator": "orchestrator",
+        "redis_worker_1": "worker-1",
+        "redis_research_agent_1": "research-agent-1",
+        "redis_research_agent_2": "research-agent-2",
+        "redis_analysis_agent_1": "analysis-agent-1",
+        "redis_healthcheck": "healthcheck",
+    },
+    "orchestrator": {
+        "redis_generation": "redis_generation",
+        "redis_orchestrator": "redis_password",
+    },
+    "worker": {
+        "redis_generation": "redis_generation",
+        "redis_worker_1": "redis_password",
+    },
+    "research-agent": {
+        "redis_generation": "redis_generation",
+        "redis_research_agent_1": "redis_password",
+    },
+    "research-agent-2": {
+        "redis_generation": "redis_generation",
+        "redis_research_agent_2": "redis_password",
+    },
+    "analysis-agent": {
+        "redis_generation": "redis_generation",
+        "redis_analysis_agent_1": "redis_password",
+    },
+}
+
 COMPOSE_HEADER = (
     "# Standalone Tiny Agent Lab release Compose (ADR-0016 Candidate Bundle).\n"
     "# Generated deterministically: zero build keys, digest-pinned images,\n"
@@ -220,6 +291,9 @@ def generate_release_compose(
         else:
             rendered["image"] = app_images[SERVICE_TO_IMAGE_NAME[service]]
         services[service] = rendered
+    _validate_top_level_secret_inventory(
+        source_compose.get("secrets"), context="source Compose"
+    )
     document: dict[str, Any] = {"services": services}
     for block in ("networks", "volumes", "secrets"):
         if block in source_compose:
@@ -294,6 +368,9 @@ def validate_release_compose_document(
             "release Compose must define exactly the application and Redis services: "
             f"{sorted(set(services) ^ set(COMPOSE_SERVICE_ORDER))} differ"
         )
+    _validate_top_level_secret_inventory(
+        document.get("secrets"), context="release Compose"
+    )
     seen_images: dict[str, str] = {}
     for service in COMPOSE_SERVICE_ORDER:
         definition = services[service]
@@ -320,6 +397,7 @@ def validate_release_compose_document(
         raise ReleaseComposeError(
             "research-agent and research-agent-2 must reuse the same Research Agent image"
         )
+    _validate_secret_cross_references(services, document["secrets"])
     networks = document.get("networks")
     if not isinstance(networks, Mapping) or "agent_net" not in networks:
         raise ReleaseComposeError("release Compose must declare the agent_net network")
@@ -330,13 +408,107 @@ def validate_release_compose_document(
     return dict(document)
 
 
+def _secret_file_violation(name: str, actual: str, *, context: str) -> str:
+    """Classify a non-approved top-level secret file expression.
+
+    Only the field name and the contract violation are reported; the value is
+    never echoed because it references host-owned secrets.
+    """
+    prefix = f"{context} top-level secrets secret '{name}'"
+    if ".." in actual.split("/"):
+        return f"{prefix} must not traverse parent directories"
+    if actual.startswith("/"):
+        return f"{prefix} must not use a hard-coded absolute host path"
+    if "${" not in actual:
+        return (
+            f"{prefix} must not use a checkout-relative or relative path; "
+            f"it must use the required {REDIS_SECRET_ROOT_ENV_VAR} file expression"
+        )
+    if REDIS_SECRET_ROOT_ENV_VAR not in actual:
+        return f"{prefix} must reference {REDIS_SECRET_ROOT_ENV_VAR}"
+    if ":-" in actual or _has_dash_default(actual):
+        return (
+            f"{prefix} must not use a default or fallback expression; "
+            f"the {REDIS_SECRET_ROOT_ENV_VAR} variable is required"
+        )
+    return (
+        f"{prefix} must use the exact required "
+        f"{REDIS_SECRET_ROOT_ENV_VAR} file expression for this secret"
+    )
+
+
+def _has_dash_default(actual: str) -> bool:
+    """Detect a ``${NAME-default}`` interpolation without echoing the value.
+
+    Environment-variable names cannot contain ``-``, so a dash inside an
+    interpolation whose prefix is a bare variable name is the ``-`` fallback
+    operator (the ``:-`` form is checked separately by the caller).
+    """
+    for chunk in actual.split("${")[1:]:
+        interpolation, separator, _ = chunk.partition("}")
+        if not separator:
+            continue
+        dash = interpolation.find("-")
+        if dash != -1 and re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*", interpolation[:dash]
+        ):
+            return True
+    return False
+
+
+def _validate_top_level_secret_inventory(secrets: Any, *, context: str) -> None:
+    """Fail-closed validation of a top-level secrets block (Work Package 0A).
+
+    Newly admitted Candidate Bundles must declare exactly the approved Redis
+    secret inventory with exactly the approved required host-secret-root file
+    expressions. ``context`` names the artifact under review (``source
+    Compose`` at generation, ``release Compose`` at admission) so errors
+    identify the field and the violation without echoing secret references.
+    """
+    prefix = f"{context} top-level secrets"
+    if not isinstance(secrets, Mapping) or not secrets:
+        raise ReleaseComposeError(
+            f"{prefix} must declare exactly the approved Redis secret inventory: "
+            f"{sorted(EXPECTED_RELEASE_SECRET_FILES)}"
+        )
+    if set(secrets) != set(EXPECTED_RELEASE_SECRET_FILES):
+        raise ReleaseComposeError(
+            f"{prefix} must declare exactly the approved Redis secret inventory: "
+            f"{sorted(set(secrets) ^ set(EXPECTED_RELEASE_SECRET_FILES))} differ"
+        )
+    for name, expected_file in EXPECTED_RELEASE_SECRET_FILES.items():
+        entry = secrets[name]
+        if not isinstance(entry, Mapping):
+            raise ReleaseComposeError(
+                f"{prefix} secret '{name}' definition must be a mapping with a file field"
+            )
+        if set(entry) != {"file"}:
+            raise ReleaseComposeError(
+                f"{prefix} secret '{name}' definition must contain only the file field"
+            )
+        actual = entry.get("file")
+        if not isinstance(actual, str) or not actual.strip():
+            raise ReleaseComposeError(
+                f"{prefix} secret '{name}' must define a non-blank file"
+            )
+        if actual != expected_file:
+            raise ReleaseComposeError(
+                _secret_file_violation(name, actual, context=context)
+            )
+
+
 def _validate_service_secrets(service: str, secrets: Any) -> None:
     if not isinstance(secrets, list) or not secrets:
         raise ReleaseComposeError(
             f"release Compose service {service} must map host-owned secrets"
         )
+    seen: dict[str, str] = {}
     for entry in secrets:
         if not isinstance(entry, Mapping):
+            raise ReleaseComposeError(
+                f"release Compose service {service} has a malformed secret mapping"
+            )
+        if set(entry) != {"source", "target"}:
             raise ReleaseComposeError(
                 f"release Compose service {service} has a malformed secret mapping"
             )
@@ -351,6 +523,52 @@ def _validate_service_secrets(service: str, secrets: Any) -> None:
             raise ReleaseComposeError(
                 f"release Compose service {service} has a malformed secret mapping"
             )
+        if source in seen:
+            raise ReleaseComposeError(
+                f"release Compose service {service} maps secret source "
+                f"'{source}' more than once"
+            )
+        seen[source] = target
+    expected = RELEASE_SERVICE_SECRETS[service]
+    if set(seen) != set(expected):
+        raise ReleaseComposeError(
+            f"release Compose service {service} must map exactly the approved "
+            f"secret sources: {sorted(set(seen) ^ set(expected))} differ"
+        )
+    for source, target in expected.items():
+        if seen[source] != target:
+            raise ReleaseComposeError(
+                f"release Compose service {service} secret source '{source}' "
+                "must use the approved container-side target"
+            )
+
+
+def _validate_secret_cross_references(
+    services: Mapping[str, Any], declared: Mapping[str, Any]
+) -> None:
+    """Prove service mappings and the top-level block agree exactly.
+
+    No service may reference an undeclared top-level secret, and no declared
+    top-level secret may sit unused by every service.
+    """
+    used: dict[str, set[str]] = {}
+    for service in COMPOSE_SERVICE_ORDER:
+        entries = services[service].get("secrets", [])
+        for entry in entries:
+            if isinstance(entry, Mapping) and isinstance(entry.get("source"), str):
+                used.setdefault(entry["source"], set()).add(service)
+    undeclared = sorted(set(used) - set(declared))
+    if undeclared:
+        raise ReleaseComposeError(
+            "release Compose services reference undeclared top-level secrets: "
+            f"{undeclared}"
+        )
+    unused = sorted(set(declared) - set(used))
+    if unused:
+        raise ReleaseComposeError(
+            "release Compose top-level secrets are unused by every service: "
+            f"{unused}"
+        )
 
 
 def _validate_service_mounts(redis_definition: Mapping[str, Any]) -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -635,9 +636,10 @@ class TestReleaseCompose:
         ``docker compose config --quiet`` from an isolated bundle root, while
         the old unprefixed form must fail it as an undefined volume. Only
         parsing is exercised: no containers, image pulls, builds, networks,
-        or volumes are created. Every interpolation in the generated document
-        carries a default, so no env file is needed; secret mappings are
-        host-owned references and ``config`` does not require their files.
+        or volumes are created. The top-level secrets carry the required
+        host-secret-root variable, so a synthetic absolute root is supplied;
+        secret mappings remain host-owned references and ``config`` does not
+        require their files.
         """
         docker_bin = shutil.which("docker")
         if docker_bin is None:
@@ -687,6 +689,12 @@ class TestReleaseCompose:
                 capture_output=True,
                 text=True,
                 check=False,
+                env={
+                    **os.environ,
+                    "TINY_AGENT_LAB_REDIS_SECRET_ROOT": str(
+                        bundle_root / "synth-secret-root"
+                    ),
+                },
             )
 
         bundle_root = tmp_path / "bundle"
