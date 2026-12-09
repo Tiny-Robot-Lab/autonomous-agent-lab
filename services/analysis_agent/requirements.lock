@@ -1,0 +1,43 @@
+# ADR-0016 Increment 4 Stage 0 Work Package 0D generated lock.
+# Service: analysis_agent
+#
+# Human-readable context only: validation uses requirements.txt,
+# lock entries, and recorded resolution evidence, never headers.
+# Direct intent: httpx>=0.28.1
+# Resolved to: httpx==0.28.1
+# Direct intent: redis==8.1.0
+# Resolved to: redis==8.1.0
+#
+# Generation: pip download -r direct.txt -d <arch-dir> --only-binary=:all: --no-cache-dir --python-version 3.12 --implementation cp --abi cp312 --abi abi3 --abi none --platform manylinux_2_28_<arch> --platform manylinux_2_17_<arch> --platform manylinux2014_<arch> --platform manylinux1_<arch> --platform any (once per arch: x86_64, aarch64; union of both dirs)
+# Toolchain: pip 26.3 (python 3.12) on 3.12.16
+# Index: default PyPI (https://pypi.org/simple)
+# Platforms: linux/amd64 + linux/arm64 (cp312 manylinux + any).
+# Every --hash line is SHA-256 for one wheel covering a target platform;
+# pip --require-hashes accepts any listed hash per requirement, so one
+# common file serves both native architectures.
+# Consumed only by services/analysis_agent/Dockerfile with `--require-hashes --only-binary :all:`.
+
+# platforms: any
+anyio==4.16.0 \
+    --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
+# platforms: any
+certifi==2026.11.20 \
+    --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+# platforms: any
+h11==0.16.0 \
+    --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+# platforms: any
+httpcore==1.0.9 \
+    --hash=sha256:2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55
+# platforms: any
+httpx==0.28.1 \
+    --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad
+# platforms: any
+idna==3.21 \
+    --hash=sha256:387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7
+# platforms: any
+redis==8.1.0 \
+    --hash=sha256:a4fe1aac3d3b3cc791d4b3d5931c5a956045dc951ee74d1c913ee3ac4d2ee9fb
+# platforms: any
+typing_extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8

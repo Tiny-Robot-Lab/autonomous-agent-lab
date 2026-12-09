@@ -1,0 +1,90 @@
+# ADR-0016 Increment 4 Stage 0 Work Package 0D generated lock.
+# Service: orchestrator
+#
+# Human-readable context only: validation uses requirements.txt,
+# lock entries, and recorded resolution evidence, never headers.
+# Direct intent: fastapi==0.165.0
+# Resolved to: fastapi==0.165.0
+# Direct intent: uvicorn[standard]==0.54.0
+# Resolved distribution: uvicorn==0.54.0
+# Direct intent: redis==8.1.0
+# Resolved to: redis==8.1.0
+#
+# Generation: pip download -r direct.txt -d <arch-dir> --only-binary=:all: --no-cache-dir --python-version 3.12 --implementation cp --abi cp312 --abi abi3 --abi none --platform manylinux_2_28_<arch> --platform manylinux_2_17_<arch> --platform manylinux2014_<arch> --platform manylinux1_<arch> --platform any (once per arch: x86_64, aarch64; union of both dirs)
+# Toolchain: pip 26.3 (python 3.12) on 3.12.16
+# Index: default PyPI (https://pypi.org/simple)
+# Platforms: linux/amd64 + linux/arm64 (cp312 manylinux + any).
+# Every --hash line is SHA-256 for one wheel covering a target platform;
+# pip --require-hashes accepts any listed hash per requirement, so one
+# common file serves both native architectures.
+# Consumed only by services/orchestrator/Dockerfile with `--require-hashes --only-binary :all:`.
+
+# platforms: any
+annotated_doc==0.0.7 \
+    --hash=sha256:6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6
+# platforms: any
+annotated_types==0.8.0 \
+    --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
+# platforms: any
+anyio==4.16.0 \
+    --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
+# platforms: any
+click==8.5.1 \
+    --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
+# platforms: any
+fastapi==0.165.0 \
+    --hash=sha256:896f48462042bb4f162147eb8fac7e858753dc1f486765709baf105d70e4fc5b
+# platforms: any
+h11==0.16.0 \
+    --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+# platforms: linux/amd64, linux/arm64
+httptools==0.9.0 \
+    --hash=sha256:3e3201fe4d46e0d15d7ff9fafc94a605da9eb82d2c5b9837f0368acb325481f1 \
+    --hash=sha256:58a1b0ec4cbb930e69669f9771715b2c7898d3cdf064d9811f7a66afef96b544
+# platforms: any
+idna==3.21 \
+    --hash=sha256:387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7
+# platforms: any
+opentelemetry_api==1.46.1 \
+    --hash=sha256:d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5
+# platforms: any
+pydantic==2.14.4 \
+    --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc
+# platforms: linux/amd64, linux/arm64
+pydantic_core==2.50.5 \
+    --hash=sha256:07a62d44515d674d750cfd86b7ce1dd93111be870f378d7c27b37aeb78d0cb4a \
+    --hash=sha256:470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d
+# platforms: any
+python_dotenv==1.2.4 \
+    --hash=sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc
+# platforms: linux/amd64, linux/arm64
+pyyaml==6.0.4 \
+    --hash=sha256:45e37dd647db9d67b757444c74060c064ace5fdaa08f42bf4fda3812275d423e \
+    --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0
+# platforms: any
+redis==8.1.0 \
+    --hash=sha256:a4fe1aac3d3b3cc791d4b3d5931c5a956045dc951ee74d1c913ee3ac4d2ee9fb
+# platforms: any
+starlette==1.10.0 \
+    --hash=sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4
+# platforms: any
+typing_extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+# platforms: any
+typing_inspection==0.4.5 \
+    --hash=sha256:bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39
+# platforms: any
+uvicorn==0.54.0 \
+    --hash=sha256:505bdb0f318731d45f1f712071fc781a8981f6847a31c902c9f5e652d4f67faf
+# platforms: linux/amd64, linux/arm64
+uvloop==0.24.0 \
+    --hash=sha256:7826b3a9b81656f85886cc2b704a01540e7e021c55aeed0c7772b0c70d77f8da \
+    --hash=sha256:d4b46b9b381bdab5fcd12b0757a96333c8c89b5ea97613a73b71f9ffef8d9956
+# platforms: linux/amd64, linux/arm64
+watchfiles==1.3.0 \
+    --hash=sha256:4af9c464d410e8c44b58ddf1cbec7c3a02c1cb2c6c80df9c74659ba2fbda0ab5 \
+    --hash=sha256:b5768b49e426fd5b550b012c866db347cdf15c398ef98dc557b6e6b72fa74cd1
+# platforms: linux/amd64, linux/arm64
+websockets==17.4 \
+    --hash=sha256:51adfc30f467077293a6695d8149bcef501c0728386f3a491054f835dadb60b2 \
+    --hash=sha256:9ae1429ee9e52b139167ed0169757806a27ed7307e942e8c62037a9184e9843b

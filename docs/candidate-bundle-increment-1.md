@@ -105,9 +105,30 @@ cryptographic security requirement.
 | Kind | Examples | Where |
 |---|---|---|
 | Governed bundle content | release Compose, Redis support scripts, ACL template, digests | Inside the bundle, hashed |
-| Explicit host-owned secrets | Redis per-identity secrets, generation metadata | Host `.secrets/`, mapped by reference only |
+| Explicit host-owned secrets | Redis per-identity secrets, generation metadata | Host secret root (`TINY_AGENT_LAB_REDIS_SECRET_ROOT`), mapped by reference only |
 | Host-owned persistent state | `redis_data` volume, AOF | Host volumes, never in the bundle |
 | External image artifacts | Application and Redis images | GHCR, identified by OCI digests only |
+
+### Increment 4 Stage 0 Work Package 0A: required host secret-root mapping
+
+New candidates reference host-owned Redis secrets through exactly the
+required variable expression
+`${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}`
+followed by `/current/<leaf>` for each approved Redis secret; there is no
+default path, no optional variable, no checkout-relative fallback, and no
+absolute production path in the bundle. The literal unresolved bytes are
+Candidate Bundle identity and participate in `release_compose_sha256` and
+manifest identity exactly like other release Compose bytes; host-specific
+substitution happens later and is preflight evidence, not candidate
+identity. Secrets remain outside Candidate Bundles, no secret values enter
+the bundle, and the closed bundle inventory is unchanged. Existing
+historical carrier candidates retain preservation semantics and are never
+reinterpreted through the new rules; the preserved candidate
+`20261208-b95dec9abf64-r47965303225` is immutable historical evidence and is
+not retroactively modified. Local `docker compose` commands now require
+`TINY_AGENT_LAB_REDIS_SECRET_ROOT` to be set (for example CI supplies a
+synthetic absolute root for `docker compose config --quiet`, which only
+parses and never reads secret files).
 
 ## Acceptance record
 

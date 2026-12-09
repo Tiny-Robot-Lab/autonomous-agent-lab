@@ -46,6 +46,10 @@ jobs:
 
       - name: Validate Docker Compose configuration
         run: docker compose config --quiet
+        env:
+          # Synthetic absolute root for the required host secret-root variable.
+          # `config` only parses; secret files are host-owned and not required.
+          TINY_AGENT_LAB_REDIS_SECRET_ROOT: /tmp/synth-redis-secret-root
 
       - name: Validate container image packaging
         run: |

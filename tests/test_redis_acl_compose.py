@@ -291,14 +291,18 @@ def test_compose_isolates_secrets_and_keeps_urls_credential_free() -> None:
     source_files = dict(
         re.findall(r"^  ([a-z0-9_-]+):\n    file: ([^\n]+)$", top_level_secrets, re.MULTILINE)
     )
+    root = (
+        "${TINY_AGENT_LAB_REDIS_SECRET_ROOT:"
+        "?TINY_AGENT_LAB_REDIS_SECRET_ROOT is required}"
+    )
     assert source_files == {
-        "redis_generation": ".secrets/redis/current/generation.json",
-        "redis_orchestrator": ".secrets/redis/current/orchestrator",
-        "redis_worker_1": ".secrets/redis/current/worker-1",
-        "redis_research_agent_1": ".secrets/redis/current/research-agent-1",
-        "redis_research_agent_2": ".secrets/redis/current/research-agent-2",
-        "redis_analysis_agent_1": ".secrets/redis/current/analysis-agent-1",
-        "redis_healthcheck": ".secrets/redis/current/healthcheck",
+        "redis_generation": f"{root}/current/generation.json",
+        "redis_orchestrator": f"{root}/current/orchestrator",
+        "redis_worker_1": f"{root}/current/worker-1",
+        "redis_research_agent_1": f"{root}/current/research-agent-1",
+        "redis_research_agent_2": f"{root}/current/research-agent-2",
+        "redis_analysis_agent_1": f"{root}/current/analysis-agent-1",
+        "redis_healthcheck": f"{root}/current/healthcheck",
     }
 
 
@@ -385,6 +389,13 @@ def test_compose_research_delegation_mode_passthrough_and_default() -> None:
         block = _service_block(compose, service)
         assert "RESEARCH_DELEGATION_MODE" not in block
 
+    # The top-level Redis secrets now require TINY_AGENT_LAB_REDIS_SECRET_ROOT,
+    # so provide a synthetic absolute root to keep this Compose parse live.
+    # The value is test-only metadata, never a secret.
+    synth_secret_env = dict(
+        os.environ,
+        TINY_AGENT_LAB_REDIS_SECRET_ROOT="/synth/secret-root",
+    )
     compose_bin = shutil.which("docker")
     if compose_bin:
         res_unset = subprocess.run(
@@ -402,6 +413,7 @@ def test_compose_research_delegation_mode_passthrough_and_default() -> None:
             capture_output=True,
             text=True,
             check=False,
+            env=synth_secret_env,
         )
         if res_unset.returncode == 0:
             data_unset = json.loads(res_unset.stdout)
@@ -418,7 +430,10 @@ def test_compose_research_delegation_mode_passthrough_and_default() -> None:
                     not in data_unset["services"][service].get("environment", {})
                 )
 
-        custom_env = dict(os.environ, RESEARCH_DELEGATION_MODE="delegate_analysis_wave")
+        custom_env = dict(
+            synth_secret_env,
+            RESEARCH_DELEGATION_MODE="delegate_analysis_wave",
+        )
         res_set = subprocess.run(
             [
                 "docker",
