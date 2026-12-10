@@ -1,0 +1,13 @@
+# Proposed inert sudo-rs 0.2.13-0ubuntu1.3 configuration template for home-core-dev
+# (ADR-0016 Increment 5 Persistent Root-Owned Recovery Helper Amendment).
+#
+# DO NOT activate directly without Tom's explicit authorization and host-side
+# validation with the installed sudo-rs visudo (`visudo -c -f ...`).
+# Host gate must also verify: exact "" no-argument matching, exact run-as
+# root:root, env_reset, secure_path, no dangerous env_keep entries, and no
+# alternate or broader sudo entry for ubuntu after migration.
+#
+# Grants ubuntu ONLY the single fixed no-argument launcher executable as root:root;
+# the launcher validates and execve()s `/usr/bin/python3 -I -E -s` on the fixed
+# root-owned helper Python module under a minimal constant environment.
+ubuntu ALL=(root:root) NOPASSWD: /usr/local/libexec/tiny-agent-lab-preprod-recovery-helper ""

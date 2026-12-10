@@ -9,7 +9,6 @@ or URL opener boundaries exclusively.
 from __future__ import annotations
 
 import ast
-import base64
 import json
 import os
 import stat
@@ -212,10 +211,13 @@ def build_fakes(spec: dict) -> tuple[dict, dict]:
         exit_code=0,
         stdout=json.dumps({
             "python_version": "3.11.9",
-            "uid": 1000,
-            "euid": 1000,
-            "gid": 1000,
-            "unprivileged": True,
+            "uid": 0,
+            "euid": 0,
+            "gid": 0,
+            "invoking_uid": 1000,
+            "helper_identity_verified": True,
+            "filesystem_trust_verified": True,
+            "helper_sha256": rec.HELPER_SOURCE_SHA256,
             "platform": "linux",
             "machine": "aarch64",
             "docker_os": "linux",
@@ -1034,7 +1036,7 @@ def test_ssh_user_host_validated_separately() -> None:
 
 def test_ssh_argv_positions_and_strict_options() -> None:
     argv = rec.build_ssh_argv(
-        "operator@preprod.example", list(rec.REDIS_HEALTHCHECK_ARGV),
+        "operator@preprod.example", list(rec.FIXED_SUDO_HELPER_ARGV),
         port=2222, identity_file="/home/op/.ssh/id",
         known_hosts_file="/home/op/.ssh/known_hosts", connect_timeout=10,
     )
@@ -1046,29 +1048,40 @@ def test_ssh_argv_positions_and_strict_options() -> None:
     assert "UserKnownHostsFile=/home/op/.ssh/known_hosts" in argv
     target_index = argv.index("operator@preprod.example")
     assert argv[target_index + 1] == "--"
-    assert tuple(argv[target_index + 2:]) == rec.REDIS_HEALTHCHECK_ARGV
+    assert tuple(argv[target_index + 2:]) == rec.FIXED_SUDO_HELPER_ARGV
 
 
 def test_ssh_remote_token_grammar() -> None:
-    for bad in [[""], [""], ["ok", ""], ["semi;colon"], ["a b"], ["$x"], ["`x`"],
+    for bad in [[""], ["ok", ""], ["semi;colon"], ["a b"], ["$x"], ["`x`"],
                 ["a|b"], ["a&b"], ["a>b"], ["--"],
                 ["\xc3\xa9nicode"], ["tab\there"], ["new\nline"]]:
         with pytest.raises(rec.RecoveryError):
             rec.validate_remote_argv(bad)
-    # Option-shaped remote tokens are still refused at the SSH target
-    # boundary (never in an SSH option position); "-o..." after the "--"
-    # separator is inert remote text, not an SSH option.
+        with pytest.raises(rec.RecoveryError):
+            rec.validate_compose_translation_argv(bad)
+    # validate_remote_argv allows ONLY FIXED_SUDO_HELPER_ARGV (refuses /bin/sh and docker).
+    assert rec.validate_remote_argv(rec.FIXED_SUDO_HELPER_ARGV) == rec.FIXED_SUDO_HELPER_ARGV
+    for non_fixed in (
+        ["/bin/sh", "/usr/local/bin/redis-healthcheck.sh"],
+        ["docker", "compose", "--project-name"],
+        ["docker", "ps"],
+        ["sudo", "sh"],
+    ):
+        with pytest.raises(rec.RecoveryError):
+            rec.validate_remote_argv(non_fixed)
     with pytest.raises(rec.RecoveryError):
-        rec.build_ssh_argv("-oProxyCommand=x", ["/bin/sh", "x"])
-    assert rec.validate_remote_argv(["/bin/sh", "/usr/local/bin/redis-healthcheck.sh"])
-    assert rec.validate_remote_argv(["docker", "compose", "--project-name"])
+        rec.build_ssh_argv("-oProxyCommand=x", list(rec.FIXED_SUDO_HELPER_ARGV))
+    assert rec.validate_compose_translation_argv(["docker", "compose", "--project-name"])
 
 
 def test_ssh_translation_uses_validated_target_and_remote() -> None:
     runner = rec.SystemSSHRunner(ssh_target="operator@preprod.example")
-    argv = runner.build_remote(["docker", "ps"])
+    argv = runner.build_remote(rec.FIXED_SUDO_HELPER_ARGV)
     assert argv[0] == "ssh"
     assert "operator@preprod.example" in argv
+    assert tuple(argv[-4:]) == rec.FIXED_SUDO_HELPER_ARGV
+    with pytest.raises(rec.RecoveryError):
+        runner.build_remote(["docker", "ps"])
     with pytest.raises(rec.RecoveryError):
         rec.SystemSSHRunner(ssh_target="operator@host; evil")
 
@@ -1777,7 +1790,6 @@ def _expected_argv() -> dict[tuple[str, ...], tuple[str, ...]]:
         ("up", "worker"): (
             *base, "up", "--detach", "--no-deps", "--no-build", "--pull", "never", "worker"
         ),
-        ("start", "redis"): (*base, "start", "redis"),
         ("ps", "redis"): (*base, "ps", "--format", "json", "redis"),
         ("config",): (*base, "config", "--no-interpolate", "--format", "json"),
         ("ps",): (*base, "ps", "--format", "json"),
@@ -1797,9 +1809,6 @@ def _op_for(key: tuple[str, ...], project: str) -> dict[str, object]:
     if key[0] == "up":
         return rec.build_compose_operation(
             action="service-create", project=project, service=key[1])
-    if key[0] == "start":
-        return rec.build_compose_operation(
-            action="service-start", project=project, service=key[1])
     if key[0] == "ps" and len(key) == 2:
         return rec.build_compose_operation(
             action="status-query", project=project, service=key[1])
@@ -1862,14 +1871,23 @@ def test_translator_negative_cases() -> None:
     down[down.index("stop")] = "down"
     with pytest.raises(rec.RecoveryError):
         rec.refuse_prohibited_final_argv(down)
+    with pytest.raises(rec.RecoveryError):
+        rec.translate_compose_operation_to_argv(
+            {"action": "service-start", "project": project, "service": "redis"},
+            compose_file=compose_file, project=project)
 
 
 def test_production_runners_constructed_and_fail_closed_for_unapproved(tmp_path: Path) -> None:
+    nonce_file = tmp_path / "auth.nonce"
+    nonce_file.write_text(("A" * 44) + "\n")
+    os.chmod(nonce_file, 0o600)
     spec = make_spec(
         tmp_path,
         ssh_port=2222,
         ssh_identity_file="/home/op/.ssh/id_test",
         ssh_known_hosts_file="/home/op/.ssh/known_hosts_test",
+        authorization_id="auth-test-0001",
+        authorization_nonce_file=str(nonce_file),
     )
     bundle = rec.build_runner_bundle(spec)
     assert set(bundle) == {"local", "ssh", "docker", "http", "external_http",
@@ -1885,6 +1903,9 @@ def test_production_runners_constructed_and_fail_closed_for_unapproved(tmp_path:
     assert bundle["ssh"].port == 2222
     assert bundle["ssh"].identity_file == "/home/op/.ssh/id_test"
     assert bundle["ssh"].known_hosts_file == "/home/op/.ssh/known_hosts_test"
+    # Missing authorization fails closed.
+    with pytest.raises(rec.RecoveryError):
+        rec.build_runner_bundle(make_spec(tmp_path))
     # Arbitrary / unapproved surfaces still refuse.
     with pytest.raises(rec.RecoveryError):
         bundle["local"].run(["/bin/sh", "-c", "id"], timeout_seconds=10)
@@ -2547,9 +2568,9 @@ def test_default_fakes_only_no_live_invocation(tmp_path: Path) -> None:
 
 
 def _load_helper_namespace() -> dict[str, Any]:
-    ns: dict[str, Any] = {"__name__": "ephemeral_helper_test"}
-    exec(compile(rec.HELPER_SOURCE, "<helper>", "exec"), ns)  # noqa: S102 - offline test compiles embedded static helper source
-    return ns
+    from scripts import tiny_agent_lab_preprod_recovery_helper as helper_mod
+
+    return vars(helper_mod)
 
 
 def _valid_env_bytes() -> bytes:
@@ -2609,40 +2630,37 @@ def _make_fake_popen_class(
     return _FakeProc
 
 
-def test_b1_no_privilege_escalation_in_controller_or_helper() -> None:
+def test_b1_no_arbitrary_privilege_escalation_in_controller_or_helper() -> None:
     from pathlib import Path as _Path
 
     src = (_Path(__file__).resolve().parents[1] / "scripts" / "candidate_preprod_recovery.py").read_text()
-    for term in ("sudoers", "pkexec", "doas"):
+    for term in ("pkexec", "doas"):
         assert term not in src
-    assert "sudo" not in rec.HELPER_SOURCE.lower()
-    for source_text in (src, rec.HELPER_SOURCE.lstrip("\n")):
+        assert term not in rec.HELPER_SOURCE.lower()
+    # Controller allows ONLY the single fixed no-argument sudo invocation.
+    with pytest.raises(rec.RecoveryError):
+        rec.validate_remote_argv(["sudo", "sh"])
+    with pytest.raises(rec.RecoveryError):
+        rec.validate_remote_argv(["sudo", "python3", "-I", "-"])
+    with pytest.raises(rec.RecoveryError):
+        rec.validate_remote_argv(["sudo", "-n", "--", rec.HELPER_INSTALLED_PATH, "--arg"])
+    assert rec.validate_remote_argv(rec.FIXED_SUDO_HELPER_ARGV) == rec.FIXED_SUDO_HELPER_ARGV
+    for source_text in (src, rec.HELPER_SOURCE):
         tree = ast.parse(source_text)
         for node in ast.walk(tree):
             if isinstance(node, ast.keyword) and node.arg == "shell":
                 assert isinstance(node.value, ast.Constant) and node.value.value is False
+    # Helper code must never invoke sudo/su/pkexec/doas as a child command.
+    helper_tree = ast.parse(rec.HELPER_SOURCE)
+    for node in ast.walk(helper_tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert node.value not in ("sudo", "su", "pkexec", "doas")
 
 
 def test_r1_hardened_ssh_options_and_no_config() -> None:
-    req = {
-        "schema_version": rec.HELPER_REQUEST_SCHEMA_VERSION,
-        "helper_protocol_version": rec.HELPER_PROTOCOL_VERSION,
-        "request_id": "req-hardened-0001",
-        "expected_helper_sha256": rec.HELPER_SOURCE_SHA256,
-        "operation": "probe-prerequisites",
-        "inner_timeout": 20,
-        "operands": {
-            "project": EXPECTED_COMPOSE_PROJECT,
-            "compose_file": "/srv/tiny/docker-compose.yml",
-            "bundle_root": "/srv/tiny",
-            "deployment_root": "/srv/deploy",
-            "secret_root": "/srv/secrets",
-        },
-    }
-    tok = rec.encode_request_token(req)
     argv = rec.build_ssh_argv(
         "op@preprod.example",
-        ["python3", "-I", "-", tok],
+        rec.FIXED_SUDO_HELPER_ARGV,
         port=2222,
         identity_file="/home/op/.ssh/id_ed25519",
         known_hosts_file="/home/op/.ssh/known_hosts",
@@ -2666,6 +2684,7 @@ def test_r1_hardened_ssh_options_and_no_config() -> None:
     f_idx = argv.index("-F")
     assert argv[f_idx + 1] == "/dev/null"
     assert not any("SendEnv" in item for item in argv)
+    assert argv[-4:] == ("sudo", "-n", "--", rec.HELPER_INSTALLED_PATH)
 
 
 def test_r2_timeout_hierarchy_validation() -> None:
@@ -2688,79 +2707,86 @@ def test_r2_timeout_hierarchy_validation() -> None:
             rec.validate_runner_knobs(bad)
 
 
-def test_r3_request_token_codec_bounds_and_canonical_rejection() -> None:
+def test_r3_request_frame_codec_bounds_and_canonical_rejection() -> None:
     payload = {
         "schema_version": rec.HELPER_REQUEST_SCHEMA_VERSION,
-        "helper_protocol_version": rec.HELPER_PROTOCOL_VERSION,
-        "request_id": "req-token-check-1",
-        "expected_helper_sha256": rec.HELPER_SOURCE_SHA256,
+        "protocol": rec.HELPER_PROTOCOL_VERSION,
+        "authorization_id": "auth-check-0001",
+        "authorization_nonce": "N" * 44,
+        "request_id": "req-frame-check-1",
         "operation": "compose-config",
+        "candidate_id": "cand-001",
+        "manifest_sha256": MANIFEST,
+        "helper_sha256": rec.HELPER_SOURCE_SHA256,
         "inner_timeout": 20,
         "operands": {
             "project": EXPECTED_COMPOSE_PROJECT,
-            "compose_file": "/srv/tiny/docker-compose.yml",
-            "bundle_root": "/srv/tiny",
-            "deployment_root": "/srv/deploy",
-            "secret_root": "/srv/secrets",
         },
     }
-    token = rec.encode_request_token(payload)
-    assert token.startswith("v1.")
-    assert "=" not in token and not token.startswith("-")
-    assert len(token.encode("ascii")) <= rec.MAX_REQUEST_TOKEN_BYTES
-    assert rec.decode_request_token(token)["operation"] == "compose-config"
+    frame = rec.encode_request_frame(payload)
+    assert frame.endswith(b"\n")
+    assert len(frame) <= rec.MAX_HELPER_REQUEST_BYTES
+    assert rec.decode_request_frame(frame)["operation"] == "compose-config"
 
     # Reordered (non-canonical) JSON bytes must be refused.
-    non_canonical = json.dumps(payload, sort_keys=False, indent=2).encode("utf-8")
-    reordered_tok = "v1." + base64.urlsafe_b64encode(non_canonical).decode("ascii").rstrip("=")
+    non_canonical = json.dumps(payload, sort_keys=False, indent=2).encode("utf-8") + b"\n"
     with pytest.raises(rec.RecoveryError):
-        rec.decode_request_token(reordered_tok)
+        rec.decode_request_frame(non_canonical)
 
-    for bad_tok in (
-        token + "=",
-        "-" + token,
-        "v2." + token[3:],
-        "v1." + token[3:] + "!",
-        "v1." + token[3:] + " extra",
-        "v1." + ("A" * (rec.MAX_REQUEST_TOKEN_BYTES + 10)),
+    for bad_frame in (
+        frame.rstrip(b"\n"),
+        frame + frame,
+        frame + b"trailing",
+        frame.replace(b"compose-config", b"compose\x00config"),
+        b"{}\n" * 4096,
     ):
         with pytest.raises(rec.RecoveryError):
-            rec.decode_request_token(bad_tok)
+            rec.decode_request_frame(bad_frame)
 
-    # Unknown fields, forbidden secret operands, and unapproved operations refused.
+    # Unknown fields, path operands, secret operands, and unapproved operations refused.
     with pytest.raises(rec.RecoveryError):
-        rec.encode_request_token(dict(payload, unexpected="x"))
+        rec.encode_request_frame(dict(payload, unexpected="x"))
     bad_ops = dict(payload)
-    bad_ops["operands"] = dict(payload["operands"], token_secret="nope")
+    bad_ops["operands"] = dict(payload["operands"], compose_file="/tmp/evil.yml")
     with pytest.raises(rec.RecoveryError):
-        rec.encode_request_token(bad_ops)
+        rec.encode_request_frame(bad_ops)
     bad_action = dict(payload, operation="compose-down")
     with pytest.raises(rec.RecoveryError):
-        rec.encode_request_token(bad_action)
+        rec.encode_request_frame(bad_action)
 
 
 def test_r3_helper_response_identity_bindings() -> None:
     good = json.dumps({
         "schema_version": rec.HELPER_RESPONSE_SCHEMA_VERSION,
+        "protocol": rec.HELPER_PROTOCOL_VERSION,
         "request_id": "req-resp-0001",
-        "helper_protocol_version": rec.HELPER_PROTOCOL_VERSION,
-        "helper_source_sha256": rec.HELPER_SOURCE_SHA256,
+        "authorization_id": "auth-resp-0001",
+        "helper_sha256": rec.HELPER_SOURCE_SHA256,
         "operation": "compose-config",
-        "ok": True,
+        "status": "success",
+        "authorization_state": "active",
+        "attempt_posture": rec.ATTEMPT_READ_ONLY,
+        "environment_posture": rec.ENV_POSTURE_CLEAR,
+        "audit_id": "aud-0001",
         "result": {"project_name": EXPECTED_COMPOSE_PROJECT, "services": {}},
         "error": None,
     }).encode("utf-8")
     parsed = rec.validate_helper_response(
-        good, expected_request_id="req-resp-0001", expected_operation="compose-config"
+        good,
+        expected_request_id="req-resp-0001",
+        expected_operation="compose-config",
+        expected_authorization_id="auth-resp-0001",
     )
-    assert parsed["ok"] is True
+    assert parsed["status"] == "success"
 
-    # Mutated source hash, version, request_id, operation, or N1 banner noise refused.
+    # Mutated hash, protocol, request_id, auth_id, operation, status, or N1 banner refused.
     for mut in (
-        {"helper_source_sha256": "0" * 64},
-        {"helper_protocol_version": "other-v0"},
+        {"helper_sha256": "0" * 64},
+        {"protocol": "other-v0"},
         {"request_id": "req-other-0002"},
+        {"authorization_id": "auth-other-0002"},
         {"operation": "inspect"},
+        {"status": "bogus_status"},
     ):
         obj = json.loads(good.decode("utf-8"))
         obj.update(mut)
@@ -2769,6 +2795,7 @@ def test_r3_helper_response_identity_bindings() -> None:
                 json.dumps(obj).encode("utf-8"),
                 expected_request_id="req-resp-0001",
                 expected_operation="compose-config",
+                expected_authorization_id="auth-resp-0001",
             )
     # N1 startup banner contamination.
     with pytest.raises(rec.RecoveryError):
@@ -2776,6 +2803,7 @@ def test_r3_helper_response_identity_bindings() -> None:
             b"Welcome to Ubuntu 24.04 LTS\n" + good,
             expected_request_id="req-resp-0001",
             expected_operation="compose-config",
+            expected_authorization_id="auth-resp-0001",
         )
 
 
@@ -2793,27 +2821,61 @@ def test_c1_c2_real_runners_execute_via_mocked_popen(tmp_path: Path) -> None:
     # 2. SSH + ProductionDockerRunner + TargetHelperHTTPRunner reusing full SSH config.
     ssh_calls: list[dict[str, Any]] = []
 
-    def _dynamic_helper_popen(argv: Any, **kwargs: Any) -> Any:
-        token = argv[-1]
-        decoded = rec.decode_request_token(token)
-        result: Any = {"project_name": EXPECTED_COMPOSE_PROJECT, "services": {}}
-        if decoded["operation"] == "local-http-get":
-            result = {"status": 200, "body": {"status": "ok"}}
-        resp_bytes = (
-            json.dumps({
-                "schema_version": rec.HELPER_RESPONSE_SCHEMA_VERSION,
-                "request_id": decoded["request_id"],
-                "helper_protocol_version": rec.HELPER_PROTOCOL_VERSION,
-                "helper_source_sha256": rec.HELPER_SOURCE_SHA256,
-                "operation": decoded["operation"],
-                "ok": True,
-                "result": result,
-                "error": None,
-            })
-            + "\n"
-        ).encode("utf-8")
-        factory = _make_fake_popen_class(stdout=resp_bytes, recorded_calls=ssh_calls)
-        return factory(argv, **kwargs)
+    class _DynamicHelperProc:
+        def __init__(self, argv: Any, **kwargs: Any) -> None:
+            import io
+
+            self.argv = list(argv)
+            self.kwargs = kwargs
+            self.stdin = io.BytesIO()
+            self._orig_close = self.stdin.close
+            self._captured_stdin = b""
+            self.stderr = io.BytesIO(b"")
+            self.stdout = io.BytesIO()
+            self._done = False
+
+            def _capture_close() -> None:
+                self._captured_stdin = self.stdin.getvalue()
+                decoded = rec.decode_request_frame(self._captured_stdin)
+                result: Any = {"project_name": EXPECTED_COMPOSE_PROJECT, "services": {}}
+                if decoded["operation"] == "local-http-get":
+                    result = {"status": 200, "body": {"status": "ok"}}
+                resp_bytes = (
+                    json.dumps({
+                        "schema_version": rec.HELPER_RESPONSE_SCHEMA_VERSION,
+                        "protocol": rec.HELPER_PROTOCOL_VERSION,
+                        "request_id": decoded["request_id"],
+                        "authorization_id": decoded["authorization_id"],
+                        "helper_sha256": rec.HELPER_SOURCE_SHA256,
+                        "operation": decoded["operation"],
+                        "status": "success",
+                        "authorization_state": "active",
+                        "attempt_posture": rec.ATTEMPT_READ_ONLY,
+                        "environment_posture": rec.ENV_POSTURE_CLEAR,
+                        "audit_id": "aud-c1c2-0001",
+                        "result": result,
+                        "error": None,
+                    })
+                    + "\n"
+                ).encode("utf-8")
+                self.stdout = io.BytesIO(resp_bytes)
+                self._orig_close()
+
+            self.stdin.close = _capture_close  # type: ignore[method-assign]
+            ssh_calls.append({"argv": self.argv, "kwargs": self.kwargs, "proc": self})
+
+        def poll(self) -> int | None:
+            return 0 if self._done else None
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._done = True
+            return 0
 
     ssh = rec.SystemSSHRunner(
         ssh_target="op@preprod.example",
@@ -2821,7 +2883,7 @@ def test_c1_c2_real_runners_execute_via_mocked_popen(tmp_path: Path) -> None:
         identity_file="/home/op/.ssh/id_test",
         known_hosts_file="/home/op/.ssh/known_hosts_test",
         connect_timeout=10,
-        process_factory=_dynamic_helper_popen,
+        process_factory=_DynamicHelperProc,
     )
     docker = rec.ProductionDockerRunner(
         ssh=ssh,
@@ -2830,18 +2892,25 @@ def test_c1_c2_real_runners_execute_via_mocked_popen(tmp_path: Path) -> None:
         bundle_root="/srv/tiny",
         deployment_root="/srv/deploy",
         secret_root="/srv/secrets",
+        candidate_id="cand-001",
+        manifest_sha256=MANIFEST,
+        authorization_id="auth-c1c2-0001",
+        authorization_nonce="N" * 44,
     )
     dres = docker.run_compose(
         {"action": "compose-config", "project": EXPECTED_COMPOSE_PROJECT},
         timeout_seconds=30,
     )
     assert json.loads(dres.stdout.decode())["project_name"] == EXPECTED_COMPOSE_PROJECT
+    assert dres.audit_id == "aud-c1c2-0001"
+    assert dres.helper_sha256 == rec.HELPER_SOURCE_SHA256
     sent_argv = ssh_calls[0]["argv"]
     assert "UserKnownHostsFile=/home/op/.ssh/known_hosts_test" in sent_argv
     assert "-p" in sent_argv and "2222" in sent_argv
-    assert sent_argv[-4:-1] == ["python3", "-I", "-"]
-    assert sent_argv[-1].startswith("v1.")
-    assert ssh_calls[0]["proc"]._captured_stdin == rec.HELPER_SOURCE_BYTES
+    assert tuple(sent_argv[-4:]) == rec.FIXED_SUDO_HELPER_ARGV
+    decoded_sent = rec.decode_request_frame(ssh_calls[0]["proc"]._captured_stdin)
+    assert decoded_sent["operation"] == "compose-config"
+    assert decoded_sent["authorization_id"] == "auth-c1c2-0001"
 
     http_runner = rec.TargetHelperHTTPRunner(
         ssh=ssh,
@@ -2850,6 +2919,10 @@ def test_c1_c2_real_runners_execute_via_mocked_popen(tmp_path: Path) -> None:
         bundle_root="/srv/tiny",
         deployment_root="/srv/deploy",
         secret_root="/srv/secrets",
+        candidate_id="cand-001",
+        manifest_sha256=MANIFEST,
+        authorization_id="auth-c1c2-0001",
+        authorization_nonce="N" * 44,
     )
     assert http_runner.get(rec.TARGET_HEALTH_URL, timeout_seconds=30) == {"status": "ok"}
 
@@ -2867,6 +2940,10 @@ def test_r2_n3_streaming_caps_timeouts_and_unknown_outcomes(tmp_path: Path) -> N
         bundle_root="/srv/tiny",
         deployment_root="/srv/deploy",
         secret_root="/srv/secrets",
+        candidate_id="cand-001",
+        manifest_sha256=MANIFEST,
+        authorization_id="auth-n3-0001",
+        authorization_nonce="N" * 44,
         target_env_file="/srv/deploy/.env",
     )
     # Mutation-capable op hitting stdout flood raises RunnerUnknownOutcomeError (N3 orphan risk).
@@ -2887,6 +2964,10 @@ def test_r2_n3_streaming_caps_timeouts_and_unknown_outcomes(tmp_path: Path) -> N
         bundle_root="/srv/tiny",
         deployment_root="/srv/deploy",
         secret_root="/srv/secrets",
+        candidate_id="cand-001",
+        manifest_sha256=MANIFEST,
+        authorization_id="auth-n3-0002",
+        authorization_nonce="N" * 44,
         target_env_file="/srv/deploy/.env",
     )
     with pytest.raises(rec.RunnerUnknownOutcomeError):
@@ -3154,10 +3235,13 @@ def test_r6_inspect_blocks_on_missing_prerequisite_and_preserves_env_posture(tmp
         exit_code=0,
         stdout=json.dumps({
             "python_version": "3.11.9",
-            "uid": 1000,
-            "euid": 1000,
-            "gid": 1000,
-            "unprivileged": True,
+            "uid": 0,
+            "euid": 0,
+            "gid": 0,
+            "invoking_uid": 1000,
+            "helper_identity_verified": True,
+            "filesystem_trust_verified": True,
+            "helper_sha256": rec.HELPER_SOURCE_SHA256,
             "docker_os": "linux",
             "docker_arch": "amd64",
             "compose_version": "2.29.0",
@@ -3171,8 +3255,9 @@ def test_r6_inspect_blocks_on_missing_prerequisite_and_preserves_env_posture(tmp
         rec.run_inspect(ctx, inspect_artifact_path=str(tmp_path / "blocked.json"))
 
 
-def test_n4_offline_python3_isolated_helper_real_execution(tmp_path: Path) -> None:
-    import subprocess as _sub
+def test_n4_offline_persistent_helper_real_execution(tmp_path: Path) -> None:
+    from scripts import recovery_helper_admin as admin
+    from scripts import tiny_agent_lab_preprod_recovery_helper as helper_mod
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -3189,7 +3274,7 @@ def test_n4_offline_python3_isolated_helper_real_execution(tmp_path: Path) -> No
     }))
     docker_script.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
+        "import json, sys\n"
         f"with open({str(log_path)!r}, 'a') as f:\n"
         "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         f"if sys.argv[1:3] == ['exec', '{EXPECTED_COMPOSE_PROJECT}-redis-1']:\n"
@@ -3204,57 +3289,98 @@ def test_n4_offline_python3_isolated_helper_real_execution(tmp_path: Path) -> No
 
     bundle_dir = tmp_path / "bundle"
     bundle_dir.mkdir()
-    compose_path = bundle_dir / "docker-compose.yml"
+    compose_path = bundle_dir / "compose.release.yaml"
     compose_path.write_text("services: {}\n")
     deploy_dir = tmp_path / "deploy"
     deploy_dir.mkdir()
     secret_dir = tmp_path / "secrets"
     secret_dir.mkdir()
 
-    env = rec.build_subprocess_env(purpose="inspect")
-    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    root_sim = tmp_path / "host-sim"
+    runtime = helper_mod.HelperRuntime(
+        launcher_path=str(root_sim / "libexec" / "helper"),
+        helper_source_path=str(root_sim / "libexec" / "helper.py"),
+        identity_path=str(root_sim / "etc" / "helper-identity.json"),
+        state_root=str(root_sim / "var" / "state"),
+        docker_bin=str(docker_script),
+        trusted_uid=os.getuid(),
+        trusted_gid=os.getgid(),
+        accepted_ancestor_uids=frozenset({0, os.getuid()}),
+        accepted_deployment_uids=frozenset({0, os.getuid()}),
+        require_root_euid=False,
+    )
+    admin.install_helper_offline(
+        launcher_bytes=rec.HELPER_LAUNCHER_BYTES,
+        reviewed_launcher_sha256=rec.HELPER_LAUNCHER_SHA256,
+        source_bytes=rec.HELPER_SOURCE_BYTES,
+        reviewed_helper_sha256=rec.HELPER_SOURCE_SHA256,
+        source_commit=COMMIT,
+        installation_generation=1,
+        installed_at="2026-12-09T20:00:00Z",
+        installed_by="tom",
+        runtime=runtime,
+    )
+    _auth, raw_nonce = admin.create_authorization(
+        runtime=runtime,
+        authorization_id="auth-n4-0001",
+        candidate_id="cand-001",
+        manifest_sha256=MANIFEST,
+        helper_sha256=rec.HELPER_SOURCE_SHA256,
+        operation_class="post_recovery_verification",
+        created_by="tom",
+        deployment={
+            "compose_project": EXPECTED_COMPOSE_PROJECT,
+            "redis_volume": EXPECTED_RESOLVED_REDIS_VOLUME,
+            "redis_container": f"{EXPECTED_COMPOSE_PROJECT}-redis-1",
+            "network": EXPECTED_RESOLVED_NETWORK,
+            "bundle_root": str(bundle_dir),
+            "compose_file": str(compose_path),
+            "deployment_root": str(deploy_dir),
+            "secret_root": str(secret_dir),
+            "target_env_file": None,
+            "expected_uid": None,
+            "expected_gid": None,
+            "allow_env_0640": False,
+        },
+    )
 
-    for op, operands in (
-        ("compose-config", {
-            "project": EXPECTED_COMPOSE_PROJECT,
-            "compose_file": str(compose_path),
-            "bundle_root": str(bundle_dir),
-            "deployment_root": str(deploy_dir),
-            "secret_root": str(secret_dir),
-        }),
-        ("redis-healthcheck", {
-            "project": EXPECTED_COMPOSE_PROJECT,
-            "compose_file": str(compose_path),
-            "bundle_root": str(bundle_dir),
-            "deployment_root": str(deploy_dir),
-            "secret_root": str(secret_dir),
-            "container": f"{EXPECTED_COMPOSE_PROJECT}-redis-1",
-        }),
-    ):
-        req_id = f"offline-n4-{op}"
-        token = rec.encode_request_token({
-            "schema_version": rec.HELPER_REQUEST_SCHEMA_VERSION,
-            "helper_protocol_version": rec.HELPER_PROTOCOL_VERSION,
-            "request_id": req_id,
-            "expected_helper_sha256": rec.HELPER_SOURCE_SHA256,
-            "operation": op,
-            "inner_timeout": 20,
-            "operands": operands,
-        })
-        proc = _sub.run(
-            [sys.executable, "-I", "-", token],
-            input=rec.HELPER_SOURCE_BYTES,
-            capture_output=True,
-            env=env,
-            timeout=15,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr.decode()
-        resp = rec.validate_helper_response(
-            proc.stdout, expected_request_id=req_id, expected_operation=op
-        )
-        assert resp["ok"] is True
-        assert "NO_LEAK" not in proc.stdout.decode()
+    old_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = "/nonexistent"
+    try:
+        for op, operands in (
+            ("compose-config", {"project": EXPECTED_COMPOSE_PROJECT}),
+            ("redis-healthcheck", {
+                "project": EXPECTED_COMPOSE_PROJECT,
+                "container": f"{EXPECTED_COMPOSE_PROJECT}-redis-1",
+            }),
+        ):
+            req_id = f"offline-n4-{op}"
+            frame = rec.encode_request_frame({
+                "schema_version": rec.HELPER_REQUEST_SCHEMA_VERSION,
+                "protocol": rec.HELPER_PROTOCOL_VERSION,
+                "authorization_id": "auth-n4-0001",
+                "authorization_nonce": raw_nonce,
+                "request_id": req_id,
+                "operation": op,
+                "candidate_id": "cand-001",
+                "manifest_sha256": MANIFEST,
+                "helper_sha256": rec.HELPER_SOURCE_SHA256,
+                "inner_timeout": 20,
+                "operands": operands,
+            })
+            code, stdout_bytes = helper_mod.handle_stdin_bytes(frame, runtime=runtime)
+            assert code == 0, stdout_bytes.decode()
+            resp = rec.validate_helper_response(
+                stdout_bytes,
+                expected_request_id=req_id,
+                expected_operation=op,
+                expected_authorization_id="auth-n4-0001",
+            )
+            assert resp["status"] == "success"
+            assert resp["audit_id"].startswith("aud-")
+            assert "NO_LEAK" not in stdout_bytes.decode()
+    finally:
+        os.environ["PATH"] = old_path
     recorded = [json.loads(line) for line in log_path.read_text().splitlines()]
     assert recorded[0] == [
         "compose", "--project-name", EXPECTED_COMPOSE_PROJECT,
@@ -3272,40 +3398,94 @@ def test_default_cli_wires_real_runners_and_runs_through_mocked_popen(
 ) -> None:
     spec = make_spec(tmp_path)
     inspect_out = tmp_path / "cli-inspect.json"
+    nonce_file = tmp_path / "auth.nonce"
+    nonce_file.write_text("N" * 44)
+    os.chmod(nonce_file, 0o600)
 
     def _mock_popen(argv: Any, **kwargs: Any) -> Any:
         if argv and argv[0] == "git":
             out = (spec["expected_source_commit"] + "\n").encode() if "rev-parse" in argv else b""
             return _make_fake_popen_class(stdout=out)(argv, **kwargs)
-        tok = argv[-1]
-        decoded = rec.decode_request_token(tok)
-        resp = json.dumps({
-            "schema_version": rec.HELPER_RESPONSE_SCHEMA_VERSION,
-            "request_id": decoded["request_id"],
-            "helper_protocol_version": rec.HELPER_PROTOCOL_VERSION,
-            "helper_source_sha256": rec.HELPER_SOURCE_SHA256,
-            "operation": decoded["operation"],
-            "ok": True,
-            "result": {
-                "python_version": "3.11.9",
-                "uid": 1000,
-                "euid": 1000,
-                "gid": 1000,
-                "unprivileged": True,
-                "docker_os": "linux",
-                "docker_arch": "arm64",
-                "compose_version": "2.29.0",
-                "secret_root": {"generation_id": "a" * 32, "leaf_count": 6},
-                "local_http": {"reachable": True, "status": 200},
-                "json_only_framing": True,
-            },
-            "error": None,
-        }).encode("utf-8") + b"\n"
-        return _make_fake_popen_class(stdout=resp)(argv, **kwargs)
+        import io
+
+        class _Proc:
+            def __init__(self, a: Any, **kw: Any) -> None:
+                self.argv = list(a)
+                self.stdin = io.BytesIO()
+                self._orig_close = self.stdin.close
+                self.stdout = io.BytesIO()
+                self.stderr = io.BytesIO(b"")
+                self._done = False
+
+                def _cap() -> None:
+                    decoded = rec.decode_request_frame(self.stdin.getvalue())
+                    result: Any = {"sealed": True, "authorization_id": decoded["authorization_id"]}
+                    if decoded["operation"] == "probe-prerequisites":
+                        result = {
+                            "python_version": "3.11.9",
+                            "uid": 0,
+                            "euid": 0,
+                            "gid": 0,
+                            "invoking_uid": 1000,
+                            "helper_identity_verified": True,
+                            "filesystem_trust_verified": True,
+                            "helper_sha256": rec.HELPER_SOURCE_SHA256,
+                            "docker_os": "linux",
+                            "docker_arch": "arm64",
+                            "compose_version": "2.29.0",
+                            "secret_root": {"generation_id": "a" * 32, "leaf_count": 6},
+                            "local_http": {"reachable": True, "status": 200},
+                            "json_only_framing": True,
+                        }
+                    resp = json.dumps({
+                        "schema_version": rec.HELPER_RESPONSE_SCHEMA_VERSION,
+                        "protocol": rec.HELPER_PROTOCOL_VERSION,
+                        "request_id": decoded["request_id"],
+                        "authorization_id": decoded["authorization_id"],
+                        "helper_sha256": rec.HELPER_SOURCE_SHA256,
+                        "operation": decoded["operation"],
+                        "status": "success",
+                        "authorization_state": "active",
+                        "attempt_posture": rec.ATTEMPT_READ_ONLY,
+                        "environment_posture": rec.ENV_POSTURE_CLEAR,
+                        "audit_id": "aud-cli-0001",
+                        "result": result,
+                        "error": None,
+                    }).encode("utf-8") + b"\n"
+                    self.stdout = io.BytesIO(resp)
+                    self._orig_close()
+
+                self.stdin.close = _cap  # type: ignore[method-assign]
+
+            def poll(self) -> int | None:
+                return 0 if self._done else None
+
+            def terminate(self) -> None:
+                return None
+
+            def kill(self) -> None:
+                return None
+
+            def wait(self, timeout: float | None = None) -> int:
+                self._done = True
+                return 0
+
+        return _Proc(argv, **kwargs)
 
     monkeypatch.setattr(rec.subprocess, "Popen", _mock_popen)
-    rc = rec.main(["inspect", *_cli_base(spec), "--inspect-artifact", str(inspect_out)])
+    rc = rec.main([
+        "inspect",
+        *_cli_base(spec),
+        "--inspect-artifact",
+        str(inspect_out),
+        "--authorization-id",
+        "auth-cli-0001",
+        "--authorization-nonce-file",
+        str(nonce_file),
+    ])
     assert rc == 0
     saved = json.loads(inspect_out.read_text())
     assert saved["helper_source_sha256"] == rec.HELPER_SOURCE_SHA256
     assert saved["attempt_posture"] == rec.ATTEMPT_READ_ONLY
+    assert saved["prerequisites"]["helper_audit"]["audit_id"] == "aud-cli-0001"
+    assert ("N" * 44) not in json.dumps(saved)

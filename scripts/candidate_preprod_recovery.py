@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
 """ADR-0016 Increment 5 pre-production same-candidate recovery tooling.
 
-Checkpoint 2 implements the complete executable operator-side controller,
-including real bounded production runners, exact command translation, and
-an unprivileged, ephemeral, standard-library-only target helper streamed
-over OpenSSH stdin (``python3 -I - v1.<bounded-base64url-request-token>``).
+Implements the executable operator-side controller with bounded production
+runners, exact command translation, and a persistent root-owned,
+standard-library-only target helper invoked over hardened OpenSSH via one
+fixed no-argument sudo command
+(``sudo -n -- /usr/local/libexec/tiny-agent-lab-preprod-recovery-helper``)
+with one canonical UTF-8 JSON request frame on stdin.
 Offline tests inject fakes or mock low-level process/transport/filesystem/
 network boundaries; no test executes live SSH, Docker, Cloudflare, or
 remote HTTP endpoints.
 
-Execution topology (accepted):
+Execution topology (amended persistent helper):
 
 - Mac-side operator controller from an exact clean repository checkout.
 - Remote operations use the system SSH binary with hardened options and
-  an unprivileged, ephemeral, fixed-source Python helper over stdin.
+  invoke the fixed persistent root-owned helper via ``sudo -n --``.
 - Target-local application checks execute inside the helper against
   ``http://127.0.0.1:8080`` (unauthenticated endpoints per orchestrator
   API contract).
 - Public-ingress verification runs directly from the operator network.
-- No tool is copied to or installed on the target host; privilege
-  escalation (such as ``sudo``) is never used.
+- No arbitrary shell, Python, Docker, Compose, filesystem, or environment
+  selection crosses the privileged boundary.
 - The Candidate Bundle remains unchanged.
 
 Public CLI: ``inspect``, ``recover``, ``verify``.
@@ -53,7 +55,6 @@ Standard library plus in-repo authoritative contracts only.
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import ipaddress
 import itertools
@@ -127,11 +128,16 @@ INSPECT_SCHEMA_VERSION = 1
 RECOVER_SCHEMA_VERSION = 1
 VERIFY_SCHEMA_VERSION = 1
 LOCK_SCHEMA_VERSION = 1
-HELPER_PROTOCOL_VERSION = "adr0016-inc5-helper-v1"
+HELPER_PROTOCOL_VERSION = "adr0016-inc5-helper-v2"
+HELPER_INSTALLED_PATH = "/usr/local/libexec/tiny-agent-lab-preprod-recovery-helper"
+FIXED_SUDO_HELPER_ARGV = ("sudo", "-n", "--", HELPER_INSTALLED_PATH)
 
 MAX_CAPTURE_BYTES = 262144
-MAX_HELPER_SOURCE_BYTES = 65536
-MAX_REQUEST_TOKEN_BYTES = 4096
+# Bounded 192 KiB sanity cap when loading scripts/tiny_agent_lab_preprod_recovery_helper.py
+# (not a request-size or privilege boundary; digest pinning and 8 KiB frame limits govern runtime trust).
+MAX_HELPER_SOURCE_BYTES = 196608
+MAX_HELPER_REQUEST_BYTES = 8192
+MAX_REQUEST_TOKEN_BYTES = MAX_HELPER_REQUEST_BYTES
 MAX_HELPER_RESPONSE_BYTES = 262144
 MAX_ENV_FILE_BYTES = 262144
 MAX_HTTP_HEADERS = 64
@@ -407,6 +413,8 @@ class CommandResult:
     stdout: bytes
     stderr: bytes
     truncated: bool = False
+    audit_id: str | None = None
+    helper_sha256: str | None = None
 
 
 def _bound_output(data: bytes) -> tuple[bytes, bool]:
@@ -1149,6 +1157,19 @@ def validate_required_identities(spec: Mapping[str, Any], *, for_recover: bool) 
         raise RecoveryError("allow_env_0640 requires explicit expected_uid and expected_gid")
     if allow_0640:
         validated["allow_env_0640"] = True
+    if spec.get("authorization_id") not in (None, ""):
+        auth_id = spec["authorization_id"]
+        if not isinstance(auth_id, str) or not _REQUEST_ID_RE.match(auth_id):
+            raise RecoveryError("authorization_id is malformed")
+        validated["authorization_id"] = auth_id
+    if spec.get("authorization_nonce") not in (None, ""):
+        raise RecoveryError(
+            "inline authorization_nonce is prohibited; provide authorization_nonce_file instead"
+        )
+    if spec.get("authorization_nonce_file") not in (None, ""):
+        validated["authorization_nonce_file"] = validate_path_role(
+            spec["authorization_nonce_file"], field="authorization_nonce_file"
+        )
     return validated
 
 
@@ -1179,34 +1200,40 @@ SSH_BASE_OPTIONS = (
 
 
 def validate_remote_argv(remote_argv: Sequence[str]) -> tuple[str, ...]:
-    """Enforce the strict reviewed remote-token grammar.
+    """Enforce the single permitted SSH remote invocation: ``FIXED_SUDO_HELPER_ARGV``.
 
-    Because OpenSSH serializes the remote command through the remote
-    shell, every token must be inert under shell serialization: no
-    whitespace, no control characters, and no shell metacharacters.
+    Production SSH execution accepts ONLY the fixed no-argument sudo
+    invocation ``sudo -n -- /usr/local/libexec/tiny-agent-lab-preprod-recovery-helper``.
+    All arbitrary shell, Python, Docker, sudo flags, helper arguments, and
+    alternate paths are refused fail-closed.
     """
     if not remote_argv:
         raise RecoveryError("explicit remote argv is required")
+    tokens = tuple(remote_argv)
+    if tokens != FIXED_SUDO_HELPER_ARGV:
+        raise RecoveryError(
+            "remote command outside closed allowlist; fixed helper invocation only"
+        )
+    return tokens
+
+
+def validate_compose_translation_argv(compose_argv: Sequence[str]) -> tuple[str, ...]:
+    """Validate inert translation-only Docker/Compose argv shapes (never SSH-executable)."""
+    if not compose_argv:
+        raise RecoveryError("compose translation argv is required")
     checked: list[str] = []
-    for part in remote_argv:
+    for part in compose_argv:
         if part == "--":
-            raise RecoveryError("remote argv must not carry a bare '--' token")
-        if not isinstance(part, str):
+            raise RecoveryError("compose translation argv must not carry a bare '--' token")
+        if not isinstance(part, str) or not _REMOTE_TOKEN_RE.match(part):
             raise RecoveryError(
-                f"remote argv token refused: {sanitize_text(part, limit=120)!r}"
-            )
-        if part.startswith("v1.") and len(part) <= MAX_REQUEST_TOKEN_BYTES:
-            if not _REQUEST_TOKEN_RE.match(part):
-                raise RecoveryError(
-                    f"remote argv token refused: {sanitize_text(part, limit=120)!r}"
-                )
-        elif not _REMOTE_TOKEN_RE.match(part):
-            raise RecoveryError(
-                f"remote argv token refused: {sanitize_text(part, limit=120)!r}"
+                f"compose translation token refused: {sanitize_text(part, limit=120)!r}"
             )
         checked.append(part)
+    if checked[0] != "docker":
+        raise RecoveryError("compose translation must begin with 'docker'")
     if len(checked) > 64:
-        raise RecoveryError("remote argv exceeds the bounded token count")
+        raise RecoveryError("compose translation argv exceeds bounded token count")
     return tuple(checked)
 
 
@@ -1269,10 +1296,10 @@ def build_git_argv(repository_root: str, *args: str) -> tuple[str, ...]:
     return ("git", "-C", repository_root, *args)
 
 
-# --- Bounded request token, helper identity, and streaming Popen (R1-R4) -----
+# --- Bounded stdin JSON request, helper identity, and streaming Popen -----
 
-HELPER_REQUEST_SCHEMA_VERSION = "adr0016.increment5.helper.request.v1"
-HELPER_RESPONSE_SCHEMA_VERSION = "adr0016.increment5.helper.response.v1"
+HELPER_REQUEST_SCHEMA_VERSION = "adr0016.increment5.helper.request.v2"
+HELPER_RESPONSE_SCHEMA_VERSION = "adr0016.increment5.helper.response.v2"
 HELPER_OPERATIONS = frozenset(
     {
         "probe-prerequisites",
@@ -1280,8 +1307,9 @@ HELPER_OPERATIONS = frozenset(
         "compose-ps",
         "status-query",
         "inspect",
+        "authorization-status",
+        "seal-authorization",
         "service-stop",
-        "service-start",
         "service-create",
         "service-up",
         "container-rm",
@@ -1291,7 +1319,17 @@ HELPER_OPERATIONS = frozenset(
     }
 )
 HELPER_MUTATION_OPERATIONS = frozenset(
-    {"service-stop", "service-start", "service-create", "service-up", "container-rm"}
+    {"service-stop", "service-create", "service-up", "container-rm", "local-http-post"}
+)
+HELPER_RESPONSE_STATUSES = frozenset(
+    {
+        "success",
+        "authorization_refusal",
+        "prerequisite_block",
+        "failure_before_mutation",
+        "failure_after_mutation_started",
+        "unknown_or_ambiguous_outcome",
+    }
 )
 HELPER_LOCAL_ENDPOINTS = frozenset(
     {
@@ -1303,28 +1341,25 @@ HELPER_LOCAL_ENDPOINTS = frozenset(
         "tasks-create",
     }
 )
-REQUEST_TOKEN_FIELDS = frozenset(
+REQUEST_FIELDS = frozenset(
     {
         "schema_version",
-        "helper_protocol_version",
+        "protocol",
+        "authorization_id",
+        "authorization_nonce",
         "request_id",
-        "expected_helper_sha256",
         "operation",
+        "candidate_id",
+        "manifest_sha256",
+        "helper_sha256",
         "inner_timeout",
         "operands",
     }
 )
+REQUEST_TOKEN_FIELDS = REQUEST_FIELDS
 REQUEST_OPERAND_FIELDS = frozenset(
     {
         "project",
-        "compose_file",
-        "bundle_root",
-        "deployment_root",
-        "secret_root",
-        "target_env_file",
-        "expected_uid",
-        "expected_gid",
-        "allow_env_0640",
         "service",
         "container",
         "inspect_kind",
@@ -1334,7 +1369,8 @@ REQUEST_OPERAND_FIELDS = frozenset(
     }
 )
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}\Z")
-_REQUEST_TOKEN_RE = re.compile(r"^v1\.[A-Za-z0-9_-]+\Z")
+_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}\Z")
+_IMAGE_INSPECT_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,255}@sha256:[0-9a-f]{64}\Z")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SECRET_FORBIDDEN_KEY_HINTS = (
     "secret",
@@ -1376,23 +1412,31 @@ def _json_loads_no_dups(raw: str, *, what: str) -> Any:
 
 
 def validate_request_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate the closed non-secret helper request payload schema."""
+    """Validate the closed non-secret persistent helper request payload schema."""
     if not isinstance(payload, Mapping):
         raise RecoveryError("helper request payload must be a mapping")
-    if set(payload) != REQUEST_TOKEN_FIELDS:
+    if set(payload) != REQUEST_FIELDS:
         raise RecoveryError(
-            f"helper request payload keys mismatch: expected {sorted(REQUEST_TOKEN_FIELDS)}"
+            f"helper request payload keys mismatch: expected {sorted(REQUEST_FIELDS)}"
         )
     if payload["schema_version"] != HELPER_REQUEST_SCHEMA_VERSION:
         raise RecoveryError("helper request schema_version mismatch")
-    if payload["helper_protocol_version"] != HELPER_PROTOCOL_VERSION:
-        raise RecoveryError("helper_protocol_version mismatch")
+    if payload["protocol"] != HELPER_PROTOCOL_VERSION:
+        raise RecoveryError("helper protocol mismatch")
+    auth_id = payload["authorization_id"]
+    if not isinstance(auth_id, str) or not _REQUEST_ID_RE.match(auth_id):
+        raise RecoveryError("helper authorization_id is malformed")
+    auth_nonce = payload["authorization_nonce"]
+    if not isinstance(auth_nonce, str) or not _NONCE_RE.match(auth_nonce):
+        raise RecoveryError("helper authorization_nonce is malformed")
     request_id = payload["request_id"]
     if not isinstance(request_id, str) or not _REQUEST_ID_RE.match(request_id):
         raise RecoveryError("helper request_id is malformed")
-    helper_sha = payload["expected_helper_sha256"]
+    candidate_id = validate_candidate_field(payload["candidate_id"])
+    manifest_sha = validate_manifest_digest_field(payload["manifest_sha256"])
+    helper_sha = payload["helper_sha256"]
     if not isinstance(helper_sha, str) or not _HEX64_RE.match(helper_sha):
-        raise RecoveryError("expected_helper_sha256 must be 64 lowercase hex chars")
+        raise RecoveryError("helper_sha256 must be 64 lowercase hex chars")
     operation = payload["operation"]
     if not isinstance(operation, str) or operation not in HELPER_OPERATIONS:
         raise RecoveryError(f"helper operation refused: {sanitize_text(operation)!r}")
@@ -1407,78 +1451,82 @@ def validate_request_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise RecoveryError(
             f"unexpected helper operands refused: {sorted(unexpected_ops)}"
         )
+    non_nonce_rendered = json.dumps(
+        {k: v for k, v in payload.items() if k != "authorization_nonce"},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).lower()
+    if auth_nonce.lower() in non_nonce_rendered:
+        raise RecoveryError("authorization_nonce must not appear in non-nonce fields")
+    for hint in (
+        "runtime_token",
+        "redis_password",
+        "tunnel_token",
+        "tunnel token",
+        "bearer ",
+        "runtime_credential_pepper",
+        "assignment_proof_pepper",
+        "private_key",
+    ):
+        if hint in non_nonce_rendered:
+            raise RecoveryError("helper request contains prohibited secret-bearing content")
+
     cleaned_ops: dict[str, Any] = {}
     for k, v in operands.items():
-        if k in ("project", "compose_file", "bundle_root", "deployment_root", "secret_root", "target_env_file"):
-            if v is None and k == "target_env_file":
-                continue
-            if k == "project":
-                if v != EXPECTED_COMPOSE_PROJECT:
-                    raise RecoveryError("helper project must match governed project")
-                cleaned_ops[k] = v
-            else:
-                cleaned_ops[k] = validate_path_role(v, field=f"operand_{k}")
-        elif k in ("expected_uid", "expected_gid"):
-            if v is not None:
-                cleaned_ops[k] = validate_bounded_int(k, v, 0, 2147483647)
-        elif k == "allow_env_0640":
-            if type(v) is not bool:
-                raise RecoveryError("allow_env_0640 must be a boolean")
+        if v is None:
+            continue
+        if k == "project":
+            if v != EXPECTED_COMPOSE_PROJECT:
+                raise RecoveryError("helper project must match governed project")
             cleaned_ops[k] = v
         elif k == "service":
-            if v is not None:
-                cleaned_ops[k] = validate_service_name(v)
+            cleaned_ops[k] = validate_service_name(v)
         elif k == "container":
-            if v is not None:
-                cleaned_ops[k] = validate_docker_name(v, field="operand_container")
+            name = validate_docker_name(v, field="operand_container")
+            if "/" in name or ".." in name:
+                raise RecoveryError("operand container must not contain path separators")
+            cleaned_ops[k] = name
         elif k == "inspect_kind":
-            if v is not None:
-                if v not in ("volume", "image", "container"):
-                    raise RecoveryError("operand inspect_kind invalid")
-                cleaned_ops[k] = v
+            if v not in ("volume", "image", "container"):
+                raise RecoveryError("operand inspect_kind invalid")
+            cleaned_ops[k] = v
         elif k == "inspect_target":
-            if v is not None:
-                if not isinstance(v, str) or not v or len(v) > 256 or _CONTROL_RE.search(v):
-                    raise RecoveryError("operand inspect_target invalid")
-                cleaned_ops[k] = v
+            if not isinstance(v, str) or not v or len(v) > 320 or _CONTROL_RE.search(v) or ".." in v:
+                raise RecoveryError("operand inspect_target invalid")
+            cleaned_ops[k] = v
         elif k == "local_endpoint":
-            if v is not None:
-                if v not in HELPER_LOCAL_ENDPOINTS:
-                    raise RecoveryError(f"operand local_endpoint refused: {v!r}")
-                cleaned_ops[k] = v
+            if v not in HELPER_LOCAL_ENDPOINTS:
+                raise RecoveryError(f"operand local_endpoint refused: {v!r}")
+            cleaned_ops[k] = v
         elif k == "task_id":
-            if v is not None:
-                cleaned_ops[k] = validate_task_id_field(v, field="operand_task_id")
-    # Operation-specific mandatory non-secret field assertions
+            tid = validate_task_id_field(v, field="operand_task_id")
+            if "/" in tid or ".." in tid:
+                raise RecoveryError("operand task_id must not contain path separators")
+            cleaned_ops[k] = tid
+
     if (
-        operation in ("service-stop", "service-start", "service-create", "service-up", "status-query")
-        and (
-            "service" not in cleaned_ops
-            or "project" not in cleaned_ops
-            or "compose_file" not in cleaned_ops
-            or "bundle_root" not in cleaned_ops
-        )
+        operation in ("service-stop", "service-create", "service-up", "status-query")
+        and "service" not in cleaned_ops
     ):
-        raise RecoveryError(f"helper operation {operation} missing required compose operands")
-    if (
-        operation in ("compose-config", "compose-ps")
-        and (
-            "project" not in cleaned_ops
-            or "compose_file" not in cleaned_ops
-            or "bundle_root" not in cleaned_ops
-        )
-    ):
-        raise RecoveryError(f"helper operation {operation} missing required compose operands")
+        raise RecoveryError(f"helper operation {operation} missing required service operand")
     if (
         operation in ("container-rm", "redis-healthcheck")
         and cleaned_ops.get("container") != exact_redis_container_name(EXPECTED_COMPOSE_PROJECT)
     ):
         raise RecoveryError(f"helper operation {operation} requires exact Redis container")
-    if (
-        operation == "inspect"
-        and ("inspect_kind" not in cleaned_ops or "inspect_target" not in cleaned_ops)
-    ):
-        raise RecoveryError("helper inspect operation requires inspect_kind and inspect_target")
+    if operation == "inspect":
+        kind = cleaned_ops.get("inspect_kind")
+        target = cleaned_ops.get("inspect_target")
+        if not kind or not isinstance(target, str):
+            raise RecoveryError("helper inspect operation requires inspect_kind and inspect_target")
+        if kind == "image":
+            if not _IMAGE_INSPECT_RE.match(target):
+                raise RecoveryError("inspect image target must pin sha256 digest")
+            if ":" in target.partition("@")[0].rpartition("/")[2]:
+                raise RecoveryError("mutable tag refused in inspect image target")
+        elif "/" in target or not _DOCKER_NAME_RE.match(target):
+            raise RecoveryError("inspect target must be valid non-path Docker name")
     if operation in ("local-http-get", "local-http-post"):
         endpoint = cleaned_ops.get("local_endpoint")
         if not endpoint:
@@ -1489,58 +1537,56 @@ def validate_request_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
             raise RecoveryError(f"helper endpoint {endpoint} requires task_id")
     return {
         "schema_version": HELPER_REQUEST_SCHEMA_VERSION,
-        "helper_protocol_version": HELPER_PROTOCOL_VERSION,
+        "protocol": HELPER_PROTOCOL_VERSION,
+        "authorization_id": auth_id,
+        "authorization_nonce": auth_nonce,
         "request_id": request_id,
-        "expected_helper_sha256": helper_sha,
         "operation": operation,
+        "candidate_id": candidate_id,
+        "manifest_sha256": manifest_sha,
+        "helper_sha256": helper_sha,
         "inner_timeout": inner_timeout,
         "operands": cleaned_ops,
     }
 
 
-def encode_request_token(payload: Mapping[str, Any]) -> str:
-    """Encode a closed, canonical, bounded ``v1.<base64url>`` request token."""
+def encode_request_frame(payload: Mapping[str, Any]) -> bytes:
+    """Encode a closed, canonical UTF-8 JSON request followed by one newline."""
     validated = validate_request_payload(payload)
     canonical = json.dumps(
         validated, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
-    encoded = base64.urlsafe_b64encode(canonical).decode("ascii").rstrip("=")
-    token = f"v1.{encoded}"
-    if len(token.encode("ascii")) > MAX_REQUEST_TOKEN_BYTES:
-        raise RecoveryError("helper request token exceeds 4096-byte cap")
-    if not _REQUEST_TOKEN_RE.match(token):
-        raise RecoveryError("encoded helper request token violates alphabet")
-    return token
+    frame = canonical + b"\n"
+    if len(frame) > MAX_HELPER_REQUEST_BYTES:
+        raise RecoveryError("helper request frame exceeds 8192-byte cap")
+    if b"\x00" in frame:
+        raise RecoveryError("helper request frame contains NUL byte")
+    return frame
 
 
-def decode_request_token(token: str) -> dict[str, Any]:
-    """Decode and strictly verify one ``v1.<base64url-without-padding>`` token."""
-    if not isinstance(token, str):
-        raise RecoveryError("helper request token must be a string")
-    if token.startswith("-"):
-        raise RecoveryError("helper request token must not start with '-'")
-    if "=" in token or any(ch.isspace() for ch in token):
-        raise RecoveryError("helper request token must not contain padding or whitespace")
-    if len(token.encode("utf-8", errors="replace")) > MAX_REQUEST_TOKEN_BYTES:
-        raise RecoveryError("helper request token exceeds 4096-byte cap")
-    if not _REQUEST_TOKEN_RE.match(token):
-        raise RecoveryError("helper request token syntax rejected")
-    b64_part = token[3:]
-    padded = b64_part + ("=" * ((4 - (len(b64_part) % 4)) % 4))
+def decode_request_frame(raw_bytes: bytes) -> dict[str, Any]:
+    """Decode and strictly verify one canonical UTF-8 JSON request frame."""
+    if not isinstance(raw_bytes, bytes) or not raw_bytes:
+        raise RecoveryError("helper request frame must be nonempty bytes")
+    if len(raw_bytes) > MAX_HELPER_REQUEST_BYTES:
+        raise RecoveryError("helper request frame exceeds 8192-byte cap")
+    if b"\x00" in raw_bytes:
+        raise RecoveryError("helper request frame contains NUL byte")
+    if not raw_bytes.endswith(b"\n"):
+        raise RecoveryError("helper request frame must end with newline")
+    body_bytes = raw_bytes[:-1]
+    if b"\n" in body_bytes or b"\r" in body_bytes:
+        raise RecoveryError("helper request frame must contain exactly one frame")
     try:
-        raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
-    except (ValueError, UnicodeEncodeError) as exc:
-        raise RecoveryError("helper request token base64url invalid") from exc
-    try:
-        raw_text = raw_bytes.decode("utf-8")
+        raw_text = body_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
-        raise RecoveryError("helper request token is not valid UTF-8") from exc
-    obj = _json_loads_no_dups(raw_text, what="helper request token")
+        raise RecoveryError("helper request frame is not valid UTF-8") from exc
+    obj = _json_loads_no_dups(raw_text, what="helper request frame")
     canonical = json.dumps(
         obj, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
-    if raw_bytes != canonical:
-        raise RecoveryError("helper request token JSON must be strictly canonical")
+    if body_bytes != canonical:
+        raise RecoveryError("helper request frame JSON must be strictly canonical")
     return validate_request_payload(obj)
 
 
@@ -1549,6 +1595,7 @@ def validate_helper_response(
     *,
     expected_request_id: str,
     expected_operation: str,
+    expected_authorization_id: str | None = None,
     expected_helper_sha256: str | None = None,
     unknown_on_failure: bool = False,
 ) -> dict[str, Any]:
@@ -1576,11 +1623,16 @@ def validate_helper_response(
         ) from exc
     expected_keys = {
         "schema_version",
+        "protocol",
         "request_id",
-        "helper_protocol_version",
-        "helper_source_sha256",
+        "authorization_id",
+        "helper_sha256",
         "operation",
-        "ok",
+        "status",
+        "authorization_state",
+        "attempt_posture",
+        "environment_posture",
+        "audit_id",
         "result",
         "error",
     }
@@ -1588,16 +1640,20 @@ def validate_helper_response(
         raise err_cls("helper response keys do not match closed schema")
     if obj["schema_version"] != HELPER_RESPONSE_SCHEMA_VERSION:
         raise err_cls("helper response schema_version mismatch")
-    if obj["helper_protocol_version"] != HELPER_PROTOCOL_VERSION:
+    if obj["protocol"] != HELPER_PROTOCOL_VERSION:
         raise err_cls("helper response protocol version mismatch")
-    if obj["helper_source_sha256"] != expected_sha:
-        raise err_cls("helper response source SHA-256 mismatch")
+    if obj["helper_sha256"] != expected_sha:
+        raise err_cls("helper response SHA-256 mismatch")
     if obj["request_id"] != expected_request_id:
         raise err_cls("helper response request_id mismatch")
+    if expected_authorization_id is not None and obj["authorization_id"] != expected_authorization_id:
+        raise err_cls("helper response authorization_id mismatch")
     if obj["operation"] != expected_operation:
         raise err_cls("helper response operation mismatch")
-    if type(obj["ok"]) is not bool:
-        raise err_cls("helper response ok flag must be boolean")
+    if obj["status"] not in HELPER_RESPONSE_STATUSES:
+        raise err_cls("helper response status invalid")
+    if not isinstance(obj["audit_id"], str):
+        raise err_cls("helper response audit_id must be a string")
     return obj
 
 
@@ -1813,941 +1869,25 @@ def _run_bounded_subprocess(
     return int(rc), bytes(stdout_buf), bytes(stderr_buf)
 
 
-HELPER_SOURCE = r'''
-import base64
-import hashlib
-import hmac
-import http.client
-import json
-import os
-import platform
-import re
-import shutil
-import stat
-import subprocess
-import sys
-import urllib.error
-import urllib.request
-
-HELPER_PROTOCOL_VERSION = "adr0016-inc5-helper-v1"
-REQUEST_SCHEMA_VERSION = "adr0016.increment5.helper.request.v1"
-RESPONSE_SCHEMA_VERSION = "adr0016.increment5.helper.response.v1"
-EXPECTED_PROJECT = "autonomous-agent-lab"
-SIX_SERVICES = (
-    "redis",
-    "orchestrator",
-    "worker-1",
-    "research-agent-1",
-    "research-agent-2",
-    "analysis-agent-1",
+HELPER_LAUNCHER_PATH = (
+    REPO_ROOT / "scripts" / "tiny_agent_lab_preprod_recovery_helper_launcher.py"
 )
-ATOMIC_RUNTIME_KEYS = (
-    "RUNTIME_CREDENTIAL_PEPPER",
-    "ASSIGNMENT_PROOF_PEPPER",
-    "RUNTIME_PRINCIPALS_JSON",
-    "RUNTIME_TOKEN_WORKER",
-    "RUNTIME_TOKEN_RESEARCH_1",
-    "RUNTIME_TOKEN_RESEARCH_2",
-    "RUNTIME_TOKEN_ANALYSIS_1",
-)
-APPROVED_PRINCIPALS = (
-    "principal-worker-1",
-    "principal-research-1",
-    "principal-research-2",
-    "principal-analysis-1",
-)
-APPROVED_AGENT_BINDING = {
-    "principal-worker-1": "worker-1",
-    "principal-research-1": "research-agent-1",
-    "principal-research-2": "research-agent-2",
-    "principal-analysis-1": "analysis-agent-1",
-}
-APPROVED_CAPS = {
-    "principal-worker-1": {"general"},
-    "principal-research-1": {"research"},
-    "principal-research-2": {"research"},
-    "principal-analysis-1": {"analysis"},
-}
-RECOGNIZED_CAPS = frozenset(
-    {"general", "research", "analysis", "recovery_operator", "wave_cancel_operator", "trace_reader"}
-)
-ALLOWED_PRINCIPAL_KEYS = frozenset(
-    {"principal_id", "bound_agent_id", "token_digest", "authorized_capabilities", "active"}
-)
-REDIS_IDENTITIES = (
-    "orchestrator",
-    "worker-1",
-    "research-agent-1",
-    "research-agent-2",
-    "analysis-agent-1",
-    "healthcheck",
-)
-ALLOWED_OPERATIONS = frozenset(
-    {
-        "probe-prerequisites",
-        "compose-config",
-        "compose-ps",
-        "status-query",
-        "inspect",
-        "service-stop",
-        "service-start",
-        "service-create",
-        "service-up",
-        "container-rm",
-        "redis-healthcheck",
-        "local-http-get",
-        "local-http-post",
-    }
-)
-REQUEST_FIELDS = frozenset(
-    {
-        "schema_version",
-        "helper_protocol_version",
-        "request_id",
-        "expected_helper_sha256",
-        "operation",
-        "inner_timeout",
-        "operands",
-    }
-)
-LOCAL_ENDPOINT_PATHS = {
-    "health": "/health",
-    "agents": "/api/agents",
-    "tasks-create": "/api/tasks",
-}
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-GEN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-REDIS_SECRET_RE = re.compile(rb"^[A-Za-z0-9_-]{32,}$")
-ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-DOCKER_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
-TASK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
-REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
-TOKEN_RE = re.compile(r"^v1\.[A-Za-z0-9_-]+$")
-MAX_TOKEN_BYTES = 4096
-MAX_ENV_BYTES = 262144
-MAX_HTTP_BYTES = 262144
-MAX_SUBPROC_STDOUT = 262144
-MAX_SUBPROC_STDERR = 65536
-PRIVATE_MASK = 0o077
-FALLBACK_PATH = "/usr/local/bin:/usr/bin:/bin"
+HELPER_LAUNCHER_BYTES = HELPER_LAUNCHER_PATH.read_bytes()
+if len(HELPER_LAUNCHER_BYTES) > 16384:
+    raise RuntimeError("HELPER_LAUNCHER exceeds bounded size")
+HELPER_LAUNCHER = HELPER_LAUNCHER_BYTES.decode("utf-8")
+HELPER_LAUNCHER_SHA256 = hashlib.sha256(HELPER_LAUNCHER_BYTES).hexdigest()
+
+def validate_helper_source_bytes(raw_bytes: bytes) -> bytes:
+    """Enforce the bounded MAX_HELPER_SOURCE_BYTES module-load sanity cap."""
+    if len(raw_bytes) > MAX_HELPER_SOURCE_BYTES:
+        raise RuntimeError("HELPER_SOURCE exceeds MAX_HELPER_SOURCE_BYTES")
+    return raw_bytes
 
 
-class HelperError(Exception):
-    pass
-
-
-def _json_loads_strict(text, what):
-    def no_dups(pairs):
-        out = {}
-        for k, v in pairs:
-            if k in out:
-                raise HelperError(f"{what}: duplicate key")
-            out[k] = v
-        return out
-
-    def no_nan(c):
-        raise HelperError(f"{what}: non-finite number")
-
-    try:
-        return json.loads(text, object_pairs_hook=no_dups, parse_constant=no_nan)
-    except HelperError:
-        raise
-    except Exception as exc:
-        raise HelperError(f"{what}: malformed JSON: {exc.__class__.__name__}")
-
-
-def _decode_token(raw_token):
-    if not isinstance(raw_token, str):
-        raise HelperError("token must be string")
-    if len(raw_token.encode("utf-8", errors="replace")) > MAX_TOKEN_BYTES:
-        raise HelperError("token exceeds 4096 bytes")
-    if raw_token.startswith("-") or "=" in raw_token or not TOKEN_RE.match(raw_token):
-        raise HelperError("token format rejected")
-    b64 = raw_token[3:]
-    padded = b64 + ("=" * ((4 - (len(b64) % 4)) % 4))
-    try:
-        raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
-        text = raw_bytes.decode("utf-8")
-    except Exception:
-        raise HelperError("token decoding failed")
-    obj = _json_loads_strict(text, "token")
-    canonical = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    if raw_bytes != canonical:
-        raise HelperError("token JSON is not canonical")
-    if not isinstance(obj, dict) or set(obj) != REQUEST_FIELDS:
-        raise HelperError("token schema fields invalid")
-    if obj["schema_version"] != REQUEST_SCHEMA_VERSION:
-        raise HelperError("request schema_version mismatch")
-    if obj["helper_protocol_version"] != HELPER_PROTOCOL_VERSION:
-        raise HelperError("helper_protocol_version mismatch")
-    req_id = obj["request_id"]
-    if not isinstance(req_id, str) or not REQUEST_ID_RE.match(req_id):
-        raise HelperError("request_id invalid")
-    sha = obj["expected_helper_sha256"]
-    if not isinstance(sha, str) or not HEX64_RE.match(sha):
-        raise HelperError("expected_helper_sha256 invalid")
-    op = obj["operation"]
-    if not isinstance(op, str) or op not in ALLOWED_OPERATIONS:
-        raise HelperError("operation refused")
-    inner_timeout = obj["inner_timeout"]
-    if type(inner_timeout) is not int or inner_timeout < 5 or inner_timeout > 220:
-        raise HelperError("inner_timeout out of bounds")
-    operands = obj["operands"]
-    if not isinstance(operands, dict):
-        raise HelperError("operands must be dict")
-    return obj
-
-
-def _clean_env(extra_env=None):
-    env = {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC0"}
-    for key in ("PATH", "HOME", "DOCKER_HOST"):
-        val = os.environ.get(key)
-        if val is not None and "\x00" not in val and "\n" not in val and "\r" not in val:
-            env[key] = val
-    env.setdefault("PATH", FALLBACK_PATH)
-    if extra_env:
-        for k, v in extra_env.items():
-            if not isinstance(k, str) or not ENV_KEY_RE.match(k):
-                raise HelperError("invalid env key")
-            if k in ("LANG", "LC_ALL", "TZ", "PATH", "HOME", "DOCKER_HOST"):
-                raise HelperError(f"deployment env must not override {k}")
-            if not isinstance(v, str) or "\x00" in v:
-                raise HelperError("invalid env value")
-            env[k] = v
-    return env
-
-
-def _lexical_check_path(raw_path, what):
-    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
-        raise HelperError(f"{what}: empty or NUL path")
-    if not os.path.isabs(raw_path):
-        raise HelperError(f"{what}: must be absolute path")
-    parts = [p for p in raw_path.split("/") if p]
-    if "." in parts or ".." in parts:
-        raise HelperError(f"{what}: dot segments refused")
-    return "/" + "/".join(parts) if parts else "/"
-
-
-def _refuse_symlinked_ancestors(target_path, what):
-    parts = [p for p in target_path.split("/") if p]
-    anchor_len = 0
-    probe = "/"
-    for idx, part in enumerate(parts[:-1]):
-        probe = os.path.join(probe, part)
-        if not os.path.lexists(probe):
-            break
-        try:
-            st = os.lstat(probe)
-        except OSError:
-            raise HelperError(f"{what}: ancestor unreadable")
-        if os.path.realpath(probe) == probe and not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode):
-            anchor_len = idx + 1
-    current = "/" + "/".join(parts[:anchor_len]) if anchor_len else "/"
-    for part in parts[anchor_len:-1]:
-        current = os.path.join(current, part)
-        try:
-            st = os.lstat(current)
-        except OSError:
-            raise HelperError(f"{what}: ancestor missing or unreadable")
-        if stat.S_ISLNK(st.st_mode):
-            raise HelperError(f"{what}: symlinked ancestor refused")
-        if not stat.S_ISDIR(st.st_mode):
-            raise HelperError(f"{what}: non-directory ancestor refused")
-        if stat.S_IMODE(st.st_mode) & stat.S_IWOTH:
-            raise HelperError(f"{what}: world-writable parent ancestor refused")
-
-
-def _parse_dotenv_bytes(raw):
-    if b"\x00" in raw:
-        raise HelperError("env: NUL byte rejected")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise HelperError("env: invalid UTF-8 rejected")
-    if "\x00" in text:
-        raise HelperError("env: NUL byte rejected")
-    for idx, ch in enumerate(text):
-        if ch == "\r" and (idx + 1 >= len(text) or text[idx + 1] != "\n"):
-            raise HelperError("env: lone CR rejected")
-    values = {}
-    shell_ops = ("$(", "`", "&&", "||", ";", "|", ">", "<")
-    for raw_line in text.split("\n"):
-        line = raw_line.removesuffix("\r")
-        if raw_line.endswith("\r") and "\r" in line:
-            raise HelperError("env: lone CR rejected")
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith(("export ", "export\t")):
-            raise HelperError("env: export prefix rejected")
-        if "=" not in line:
-            raise HelperError("env: missing '=' rejected")
-        key, _, val = line.partition("=")
-        key = key.strip()
-        if not key or not ENV_KEY_RE.match(key):
-            raise HelperError("env: malformed key rejected")
-        if any(op in key for op in (":", "+", "-", "?", "*")) or "+=" in line.split("=", 1)[0]:
-            raise HelperError("env: shell assignment operator rejected")
-        for op in shell_ops:
-            if op in key:
-                raise HelperError("env: shell operator rejected")
-        if key in values:
-            raise HelperError("env: duplicate key rejected")
-        values[key] = val
-    return values
-
-
-def _parse_master_secret(raw):
-    if not isinstance(raw, str) or not raw or not raw.strip() or raw != raw.strip():
-        raise HelperError("atomic runtime pepper rejected")
-    try:
-        decoded = base64.b64decode(raw.encode("ascii"), validate=True)
-        if len(decoded) >= 32:
-            return decoded
-    except Exception:
-        pass
-    utf8_bytes = raw.encode("utf-8")
-    if len(utf8_bytes) >= 32:
-        return utf8_bytes
-    raise HelperError("atomic runtime pepper shorter than 32 bytes")
-
-
-def _validate_atomic_runtime(env):
-    present = [k for k in ATOMIC_RUNTIME_KEYS if k in env]
-    if not present:
-        return {"provisioned": False, "member_count": 0}
-    if set(present) != set(ATOMIC_RUNTIME_KEYS):
-        raise HelperError("partial atomic runtime group rejected")
-    for k in ATOMIC_RUNTIME_KEYS:
-        v = env[k]
-        if not isinstance(v, str) or not v.strip():
-            raise HelperError("atomic runtime member empty")
-        if k != "RUNTIME_PRINCIPALS_JSON" and (v != v.strip() or any(ch.isspace() for ch in v)):
-            raise HelperError("atomic runtime member contains whitespace")
-    _parse_master_secret(env["RUNTIME_CREDENTIAL_PEPPER"])
-    _parse_master_secret(env["ASSIGNMENT_PROOF_PEPPER"])
-    principals = _json_loads_strict(env["RUNTIME_PRINCIPALS_JSON"], "RUNTIME_PRINCIPALS_JSON")
-    if not isinstance(principals, dict) or set(principals) != set(APPROVED_PRINCIPALS):
-        raise HelperError("RUNTIME_PRINCIPALS_JSON principal set invalid")
-    seen_digests = set()
-    token_map = {
-        "principal-worker-1": env["RUNTIME_TOKEN_WORKER"],
-        "principal-research-1": env["RUNTIME_TOKEN_RESEARCH_1"],
-        "principal-research-2": env["RUNTIME_TOKEN_RESEARCH_2"],
-        "principal-analysis-1": env["RUNTIME_TOKEN_ANALYSIS_1"],
-    }
-    if len(set(token_map.values())) != 4:
-        raise HelperError("duplicate runtime tokens rejected")
-    pepper = env["RUNTIME_CREDENTIAL_PEPPER"].encode("utf-8")
-    for pid in APPROVED_PRINCIPALS:
-        cfg = principals[pid]
-        if not isinstance(cfg, dict) or (set(cfg) - ALLOWED_PRINCIPAL_KEYS):
-            raise HelperError("principal config invalid")
-        emb = cfg.get("principal_id")
-        if emb is not None and (not isinstance(emb, str) or emb.strip() != pid):
-            raise HelperError("principal_id mismatch")
-        if cfg.get("active") is not True:
-            raise HelperError("principal inactive")
-        if not isinstance(cfg.get("bound_agent_id"), str) or cfg["bound_agent_id"].strip() != APPROVED_AGENT_BINDING[pid]:
-            raise HelperError("principal bound_agent_id mismatch")
-        caps = cfg.get("authorized_capabilities")
-        if not isinstance(caps, list) or not caps:
-            raise HelperError("principal capabilities invalid")
-        clean_caps = set()
-        for c in caps:
-            if not isinstance(c, str) or c.strip() not in RECOGNIZED_CAPS:
-                raise HelperError("unrecognized capability")
-            clean_caps.add(c.strip())
-        if clean_caps != APPROVED_CAPS[pid]:
-            raise HelperError("principal capability mismatch")
-        dig = cfg.get("token_digest")
-        if not isinstance(dig, str) or not HEX64_RE.match(dig) or dig in seen_digests:
-            raise HelperError("principal token_digest invalid")
-        seen_digests.add(dig)
-        actual = hmac.new(pepper, token_map[pid].strip().encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(actual, dig):
-            raise HelperError("principal token digest mismatch")
-    return {"provisioned": True, "member_count": len(ATOMIC_RUNTIME_KEYS)}
-
-
-def _validate_target_env(env_path, *, expected_uid=None, expected_gid=None, allow_0640=False):
-    clean = _lexical_check_path(env_path, "target_env_file")
-    _refuse_symlinked_ancestors(clean, "target_env_file")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(clean, flags)
-    except OSError as exc:
-        raise HelperError(f"target .env open failed: {exc.__class__.__name__}")
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise HelperError("target .env must be a regular file")
-        if st.st_size > MAX_ENV_BYTES:
-            raise HelperError("target .env exceeds size limit")
-        mode = stat.S_IMODE(st.st_mode)
-        allowed_modes = {0o600}
-        if allow_0640:
-            if expected_gid is None or st.st_gid != expected_gid:
-                raise HelperError("target .env 0640 requires expected_gid match")
-            allowed_modes.add(0o640)
-        if mode not in allowed_modes:
-            raise HelperError(f"target .env mode {oct(mode)} refused")
-        if expected_uid is not None and st.st_uid != expected_uid:
-            raise HelperError("target .env uid mismatch")
-        if expected_gid is not None and st.st_gid != expected_gid:
-            raise HelperError("target .env gid mismatch")
-        raw = os.read(fd, MAX_ENV_BYTES + 1)
-        if len(raw) > MAX_ENV_BYTES:
-            raise HelperError("target .env exceeds size limit")
-    finally:
-        os.close(fd)
-    parsed = _parse_dotenv_bytes(raw)
-    runtime_facts = _validate_atomic_runtime(parsed)
-    return parsed, {"mode": oct(mode), "key_count": len(parsed), "runtime_group": runtime_facts}
-
-
-def _validate_bundle_root(bundle_root, compose_file):
-    b_clean = _lexical_check_path(bundle_root, "bundle_root")
-    _refuse_symlinked_ancestors(b_clean, "bundle_root")
-    try:
-        st = os.lstat(b_clean)
-    except OSError:
-        raise HelperError("bundle_root missing or unreadable")
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise HelperError("bundle_root must be real directory")
-    if os.path.lexists(os.path.join(b_clean, ".env")):
-        raise HelperError("unexpected .env inside Candidate Bundle root refused")
-    c_clean = _lexical_check_path(compose_file, "compose_file")
-    _refuse_symlinked_ancestors(c_clean, "compose_file")
-    try:
-        cst = os.lstat(c_clean)
-    except OSError:
-        raise HelperError("compose_file missing or unreadable")
-    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode):
-        raise HelperError("compose_file must be regular non-symlink file")
-    b_real = os.path.realpath(b_clean)
-    c_real = os.path.realpath(c_clean)
-    if c_real != b_real and not c_real.startswith(b_real + "/"):
-        raise HelperError("compose_file must reside under bundle_root")
-    return b_clean, c_clean
-
-
-def _validate_secret_root(secret_root, bundle_root, *, expected_uid=None, expected_gid=None):
-    s_clean = _lexical_check_path(secret_root, "secret_root")
-    _refuse_symlinked_ancestors(s_clean, "secret_root")
-    try:
-        s_st = os.lstat(s_clean)
-    except OSError:
-        raise HelperError("secret_root missing or unreadable")
-    if stat.S_ISLNK(s_st.st_mode) or not stat.S_ISDIR(s_st.st_mode):
-        raise HelperError("secret_root must be real directory")
-    s_real = os.path.realpath(s_clean)
-    b_real = os.path.realpath(bundle_root)
-    if s_real == b_real or s_real.startswith(b_real + "/"):
-        raise HelperError("secret_root must stay outside bundle_root")
-    gen_dir = os.path.join(s_clean, "generations")
-    try:
-        g_st = os.lstat(gen_dir)
-    except OSError:
-        raise HelperError("secret_root/generations missing")
-    if stat.S_ISLNK(g_st.st_mode) or not stat.S_ISDIR(g_st.st_mode) or (g_st.st_mode & PRIVATE_MASK):
-        raise HelperError("secret_root/generations invalid type or non-private permissions")
-    cur_link = os.path.join(s_clean, "current")
-    try:
-        c_st = os.lstat(cur_link)
-        target = os.readlink(cur_link)
-    except OSError:
-        raise HelperError("secret_root/current missing or unreadable")
-    if not stat.S_ISLNK(c_st.st_mode):
-        raise HelperError("secret_root/current must be symlink")
-    if os.path.isabs(target) or ".." in target.split("/"):
-        raise HelperError("secret_root/current target unsafe")
-    if not re.fullmatch(r"generations/[0-9a-f]{32}", target):
-        raise HelperError("secret_root/current target shape invalid")
-    gen_id = target.split("/", 1)[1]
-    sel_dir = os.path.join(gen_dir, gen_id)
-    try:
-        d_st = os.lstat(sel_dir)
-    except OSError:
-        raise HelperError("selected secret generation missing")
-    if stat.S_ISLNK(d_st.st_mode) or not stat.S_ISDIR(d_st.st_mode) or (d_st.st_mode & PRIVATE_MASK):
-        raise HelperError("selected secret generation invalid type or permissions")
-    meta_path = os.path.join(sel_dir, "metadata.json")
-    try:
-        m_st = os.lstat(meta_path)
-    except OSError:
-        raise HelperError("secret generation metadata missing")
-    if stat.S_ISLNK(m_st.st_mode) or not stat.S_ISREG(m_st.st_mode) or (m_st.st_mode & PRIVATE_MASK):
-        raise HelperError("secret generation metadata invalid type or permissions")
-    if m_st.st_size > 4096:
-        raise HelperError("secret generation metadata exceeds 4096 bytes")
-    if expected_uid is not None and m_st.st_uid != expected_uid:
-        raise HelperError("secret generation metadata uid mismatch")
-    if expected_gid is not None and m_st.st_gid != expected_gid:
-        raise HelperError("secret generation metadata gid mismatch")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(meta_path, flags)
-    except OSError:
-        raise HelperError("secret generation metadata unreadable")
-    try:
-        meta_raw = os.read(fd, 4097)
-    finally:
-        os.close(fd)
-    if len(meta_raw) > 4096:
-        raise HelperError("secret generation metadata exceeds 4096 bytes")
-    try:
-        meta = _json_loads_strict(meta_raw.decode("ascii"), "secret metadata")
-    except Exception:
-        raise HelperError("secret generation metadata invalid JSON")
-    if not isinstance(meta, dict) or set(meta) != {"generation_id", "identity_generations"}:
-        raise HelperError("secret generation metadata keys invalid")
-    if meta["generation_id"] != gen_id:
-        raise HelperError("secret generation metadata generation_id mismatch")
-    id_gens = meta["identity_generations"]
-    if not isinstance(id_gens, dict) or set(id_gens) != set(REDIS_IDENTITIES):
-        raise HelperError("secret generation metadata identity set invalid")
-    for ident in REDIS_IDENTITIES:
-        if not isinstance(id_gens[ident], str) or not GEN_ID_RE.match(id_gens[ident]):
-            raise HelperError("secret generation metadata identity generation invalid")
-    try:
-        names = sorted(os.listdir(sel_dir))
-    except OSError:
-        raise HelperError("selected secret generation unlistable")
-    expected_names = sorted([*REDIS_IDENTITIES, "metadata.json"])
-    if names != expected_names:
-        raise HelperError("secret generation leaf inventory mismatch")
-    for ident in REDIS_IDENTITIES:
-        leaf = os.path.join(sel_dir, ident)
-        try:
-            l_st = os.lstat(leaf)
-        except OSError:
-            raise HelperError(f"secret leaf {ident} missing")
-        if stat.S_ISLNK(l_st.st_mode) or not stat.S_ISREG(l_st.st_mode) or (l_st.st_mode & PRIVATE_MASK):
-            raise HelperError(f"secret leaf {ident} invalid type or non-private permissions")
-        if expected_uid is not None and l_st.st_uid != expected_uid:
-            raise HelperError(f"secret leaf {ident} uid mismatch")
-        if expected_gid is not None and l_st.st_gid != expected_gid:
-            raise HelperError(f"secret leaf {ident} gid mismatch")
-        try:
-            lfd = os.open(leaf, flags)
-            try:
-                lraw = os.read(lfd, 4097)
-            finally:
-                os.close(lfd)
-            if len(lraw) > 4096 or not REDIS_SECRET_RE.match(lraw):
-                raise HelperError(f"secret leaf {ident} invalid format")
-        except PermissionError:
-            raise HelperError(f"secret leaf {ident} unreadable")
-    return {"generation_id": gen_id, "leaf_count": len(REDIS_IDENTITIES)}
-
-
-def _run_cmd(argv, *, env, timeout_seconds):
-    try:
-        res = subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            shell=False,
-            env=env,
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        raise HelperError(f"child command timed out after {timeout_seconds}s")
-    except OSError as exc:
-        raise HelperError(f"child command failed to start: {exc.__class__.__name__}")
-    if len(res.stdout) > MAX_SUBPROC_STDOUT:
-        raise HelperError("child stdout exceeded cap")
-    if len(res.stderr) > MAX_SUBPROC_STDERR:
-        raise HelperError("child stderr exceeded cap")
-    return res.returncode, res.stdout.decode("utf-8", errors="replace"), res.stderr.decode("utf-8", errors="replace")
-
-
-def _project_compose_config(raw_text, *, project, bundle_root):
-    raw = _json_loads_strict(raw_text, "compose-config")
-    if not isinstance(raw, dict):
-        raise HelperError("compose-config must return JSON object")
-    services_in = raw.get("services")
-    if not isinstance(services_in, dict):
-        raise HelperError("compose-config missing services")
-    projected_services = {}
-    for svc_name, svc_cfg in services_in.items():
-        if not isinstance(svc_name, str) or not isinstance(svc_cfg, dict):
-            continue
-        vols = []
-        for v in (svc_cfg.get("volumes") or []):
-            if isinstance(v, dict):
-                vols.append({"type": v.get("type"), "source": v.get("source"), "target": v.get("target")})
-        ports = []
-        for p in (svc_cfg.get("ports") or []):
-            if isinstance(p, dict):
-                ports.append({"published": p.get("published"), "target": p.get("target"), "protocol": p.get("protocol")})
-        nets = svc_cfg.get("networks")
-        net_names = sorted(nets) if isinstance(nets, dict) else (list(nets) if isinstance(nets, list) else [])
-        entry = {
-            "image": svc_cfg.get("image"),
-            "networks": net_names,
-            "volumes": vols,
-            "ports": ports,
-        }
-        if "restart" in svc_cfg and isinstance(svc_cfg.get("restart"), str):
-            entry["policy"] = svc_cfg["restart"]
-        projected_services[svc_name] = entry
-    top_vols = sorted(raw.get("volumes", {})) if isinstance(raw.get("volumes"), dict) else []
-    top_nets = sorted(raw.get("networks", {})) if isinstance(raw.get("networks"), dict) else []
-    return {
-        "project_name": raw.get("name") or project,
-        "working_dir": bundle_root,
-        "services": projected_services,
-        "volumes": top_vols,
-        "networks": top_nets,
-        "cloudflared_absent": "cloudflared" not in projected_services,
-    }
-
-
-def _project_inspect(raw_text, *, kind):
-    arr = _json_loads_strict(raw_text, "docker inspect")
-    if not isinstance(arr, list) or len(arr) != 1 or not isinstance(arr[0], dict):
-        raise HelperError("docker inspect must return single-element JSON array")
-    obj = arr[0]
-    if kind == "volume":
-        return [{
-            "name": obj.get("Name"),
-            "driver": obj.get("Driver"),
-            "mountpoint": obj.get("Mountpoint"),
-        }]
-    if kind == "image":
-        return [{
-            "id": obj.get("Id"),
-            "repo_tags": list(obj.get("RepoTags") or []),
-            "repo_digests": list(obj.get("RepoDigests") or []),
-            "architecture": obj.get("Architecture"),
-            "os": obj.get("Os"),
-        }]
-    cfg = obj.get("Config") if isinstance(obj.get("Config"), dict) else {}
-    state_obj = obj.get("State") if isinstance(obj.get("State"), dict) else {}
-    health_obj = state_obj.get("Health") if isinstance(state_obj.get("Health"), dict) else {}
-    nets_obj = (obj.get("NetworkSettings") or {}).get("Networks") if isinstance(obj.get("NetworkSettings"), dict) else {}
-    ports_obj = (obj.get("NetworkSettings") or {}).get("Ports") if isinstance(obj.get("NetworkSettings"), dict) else {}
-    labels_obj = cfg.get("Labels") if isinstance(cfg.get("Labels"), dict) else {}
-    mounts = []
-    for m in (obj.get("Mounts") or []):
-        if isinstance(m, dict):
-            mounts.append({
-                "type": m.get("Type"),
-                "name": m.get("Name"),
-                "source": m.get("Source") or m.get("Name") or "",
-                "destination": m.get("Destination"),
-            })
-    projected_ports = {}
-    if isinstance(ports_obj, dict):
-        for k, v in ports_obj.items():
-            if isinstance(k, str):
-                projected_ports[k] = [
-                    {"host_ip": b.get("HostIp"), "host_port": b.get("HostPort")}
-                    for b in (v or [])
-                    if isinstance(b, dict)
-                ]
-    return [{
-        "id": obj.get("Id"),
-        "name": str(obj.get("Name", "")).lstrip("/"),
-        "image": cfg.get("Image") or obj.get("Image"),
-        "image_id": obj.get("Image"),
-        "state": state_obj.get("Status"),
-        "health": health_obj.get("Status"),
-        "restarts": obj.get("RestartCount", 0),
-        "compose_labels": {
-            k: v for k, v in labels_obj.items()
-            if isinstance(k, str) and k.startswith("com.docker.compose.")
-        },
-        "mounts": mounts,
-        "networks": sorted(nets_obj) if isinstance(nets_obj, dict) else [],
-        "ports": projected_ports,
-    }]
-
-
-def _parse_compose_ps(raw_text):
-    stripped = raw_text.strip()
-    if not stripped:
-        return []
-    if stripped.startswith("["):
-        arr = _json_loads_strict(stripped, "compose ps")
-        return arr if isinstance(arr, list) else []
-    rows = []
-    for line in stripped.splitlines():
-        line = line.strip()
-        if line:
-            rows.append(_json_loads_strict(line, "compose ps line"))
-    return rows
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, "redirects disabled", headers, fp)
-
-
-def _local_http_call(method, path, *, timeout_seconds, body_bytes=None):
-    url = f"http://127.0.0.1:8080{path}"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
-    headers = {"Accept": "application/json"}
-    if method == "POST":
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
-    try:
-        with opener.open(req, timeout=timeout_seconds) as resp:
-            status = getattr(resp, "status", None)
-            if status is None:
-                status = resp.getcode()
-            if 300 <= status < 400:
-                raise HelperError("local HTTP redirect refused")
-            raw = resp.read(MAX_HTTP_BYTES + 1)
-            if len(raw) > MAX_HTTP_BYTES:
-                raise HelperError("local HTTP body exceeded cap")
-            return status, _json_loads_strict(raw.decode("utf-8"), "local HTTP response")
-    except urllib.error.HTTPError as exc:
-        raise HelperError(f"local HTTP failed with status {exc.code}")
-    except urllib.error.URLError as exc:
-        raise HelperError(f"local HTTP transport error: {exc.reason}")
-
-
-def _handle_operation(req):
-    op = req["operation"]
-    ops = req["operands"]
-    timeout_s = req["inner_timeout"]
-    clean_env = _clean_env()
-
-    if op == "probe-prerequisites":
-        b_clean, c_clean = _validate_bundle_root(ops["bundle_root"], ops["compose_file"])
-        secret_fact = _validate_secret_root(
-            ops["secret_root"],
-            b_clean,
-            expected_uid=ops.get("expected_uid"),
-            expected_gid=ops.get("expected_gid"),
-        )
-        env_fact = None
-        if ops.get("target_env_file"):
-            _, env_fact = _validate_target_env(
-                ops["target_env_file"],
-                expected_uid=ops.get("expected_uid"),
-                expected_gid=ops.get("expected_gid"),
-                allow_0640=bool(ops.get("allow_env_0640", False)),
-            )
-        rc_dv, out_dv, _ = _run_cmd(["docker", "version", "--format", "json"], env=clean_env, timeout_seconds=timeout_s)
-        if rc_dv != 0:
-            raise HelperError("docker daemon inaccessible without elevated privileges")
-        dv = _json_loads_strict(out_dv, "docker version")
-        srv = dv.get("Server") if isinstance(dv, dict) else None
-        if not isinstance(srv, dict):
-            raise HelperError("docker daemon server info unavailable")
-        os_name = str(srv.get("Os", "")).lower()
-        arch_name = str(srv.get("Arch", "")).lower()
-        rc_dc, out_dc, _ = _run_cmd(["docker", "compose", "version", "--short"], env=clean_env, timeout_seconds=timeout_s)
-        if rc_dc != 0 or not out_dc.strip():
-            raise HelperError("docker compose v2 unavailable without elevated privileges")
-        rc_cf, out_cf, _ = _run_cmd(["docker", "ps", "-a", "--filter", "name=cloudflared", "--format", "{{.Names}}"], env=clean_env, timeout_seconds=timeout_s)
-        cloudflared_containers = [line.strip() for line in out_cf.splitlines() if line.strip()] if rc_cf == 0 else []
-        try:
-            http_status, _ = _local_http_call("GET", "/health", timeout_seconds=min(timeout_s, 15))
-            local_http = {"reachable": True, "status": http_status}
-        except HelperError as exc:
-            local_http = {"reachable": False, "detail": str(exc)}
-        return {
-            "python_version": ".".join(str(x) for x in sys.version_info[:3]),
-            "uid": os.getuid(),
-            "euid": os.geteuid(),
-            "gid": os.getgid(),
-            "unprivileged": os.geteuid() != 0,
-            "platform": platform.system().lower(),
-            "machine": platform.machine().lower(),
-            "docker_os": os_name,
-            "docker_arch": arch_name,
-            "compose_version": out_dc.strip()[:64],
-            "secret_root": secret_fact,
-            "target_env": env_fact,
-            "cloudflared_containers": cloudflared_containers,
-            "local_http": local_http,
-            "json_only_framing": True,
-        }
-
-    if op == "compose-config":
-        b_clean, c_clean = _validate_bundle_root(ops["bundle_root"], ops["compose_file"])
-        argv = [
-            "docker", "compose", "--project-name", ops["project"],
-            "--project-directory", b_clean, "-f", c_clean,
-            "config", "--no-interpolate", "--format", "json",
-        ]
-        rc, out, err = _run_cmd(argv, env=clean_env, timeout_seconds=timeout_s)
-        if rc != 0:
-            raise HelperError(f"compose config failed rc={rc}: {err[:240]}")
-        return _project_compose_config(out, project=ops["project"], bundle_root=b_clean)
-
-    if op in ("compose-ps", "status-query"):
-        b_clean, c_clean = _validate_bundle_root(ops["bundle_root"], ops["compose_file"])
-        argv = [
-            "docker", "compose", "--project-name", ops["project"],
-            "--project-directory", b_clean, "-f", c_clean,
-            "ps", "--format", "json",
-        ]
-        if op == "status-query":
-            argv.append(ops["service"])
-        rc, out, err = _run_cmd(argv, env=clean_env, timeout_seconds=timeout_s)
-        if rc != 0:
-            raise HelperError(f"{op} failed rc={rc}: {err[:240]}")
-        rows = _parse_compose_ps(out)
-        if op == "status-query":
-            if len(rows) != 1 or not isinstance(rows[0], dict):
-                raise HelperError("status-query expected exactly one container row")
-            row = rows[0]
-            cname = row.get("Name") or f"{ops['project']}-{ops['service']}-1"
-            image_ref = row.get("Image")
-            if not image_ref and cname:
-                irc, iout, _ = _run_cmd(["docker", "inspect", cname], env=clean_env, timeout_seconds=timeout_s)
-                if irc == 0:
-                    proj = _project_inspect(iout, kind="container")
-                    image_ref = proj[0].get("image")
-            return {
-                "service": ops["service"],
-                "running": str(row.get("State", "")).lower() == "running",
-                "healthy": str(row.get("Health", "")).lower() == "healthy",
-                "container": cname,
-                "image": image_ref or "",
-            }
-        return [
-            {
-                "service": r.get("Service"),
-                "running": str(r.get("State", "")).lower() == "running",
-                "healthy": str(r.get("Health", "")).lower() == "healthy",
-                "container": r.get("Name"),
-                "image": r.get("Image", ""),
-            }
-            for r in rows if isinstance(r, dict)
-        ]
-
-    if op == "inspect":
-        kind = ops["inspect_kind"]
-        target = ops["inspect_target"]
-        if kind != "image" and not DOCKER_NAME_RE.match(target):
-            raise HelperError("inspect target name invalid")
-        argv = ["docker", "inspect", target]
-        rc, out, err = _run_cmd(argv, env=clean_env, timeout_seconds=timeout_s)
-        if rc != 0:
-            raise HelperError(f"docker inspect failed rc={rc}: {err[:240]}")
-        return _project_inspect(out, kind=kind)
-
-    if op in ("service-stop", "service-start", "service-create", "service-up"):
-        b_clean, c_clean = _validate_bundle_root(ops["bundle_root"], ops["compose_file"])
-        exec_env = clean_env
-        if op in ("service-start", "service-create", "service-up"):
-            if not ops.get("target_env_file"):
-                raise HelperError(f"{op} requires validated target_env_file")
-            parsed_env, _ = _validate_target_env(
-                ops["target_env_file"],
-                expected_uid=ops.get("expected_uid"),
-                expected_gid=ops.get("expected_gid"),
-                allow_0640=bool(ops.get("allow_env_0640", False)),
-            )
-            exec_env = _clean_env(parsed_env)
-        base = [
-            "docker", "compose", "--project-name", ops["project"],
-            "--project-directory", b_clean, "-f", c_clean,
-        ]
-        if op == "service-stop":
-            argv = [*base, "stop", ops["service"]]
-        elif op == "service-start":
-            argv = [*base, "start", ops["service"]]
-        else:
-            argv = [*base, "up", "--detach", "--no-deps", "--no-build", "--pull", "never", ops["service"]]
-        rc, _, err = _run_cmd(argv, env=exec_env, timeout_seconds=timeout_s)
-        if rc != 0:
-            raise HelperError(f"{op} failed rc={rc}: {err[:240]}")
-        return {"service": ops["service"], "action": op, "returncode": rc}
-
-    if op == "container-rm":
-        argv = ["docker", "rm", ops["container"]]
-        rc, _, err = _run_cmd(argv, env=clean_env, timeout_seconds=timeout_s)
-        if rc != 0:
-            raise HelperError(f"container-rm failed rc={rc}: {err[:240]}")
-        return {"container": ops["container"], "returncode": rc}
-
-    if op == "redis-healthcheck":
-        argv = ["docker", "exec", ops["container"], "/bin/sh", "/usr/local/bin/redis-healthcheck.sh"]
-        rc, out, err = _run_cmd(argv, env=clean_env, timeout_seconds=timeout_s)
-        if rc != 0:
-            raise HelperError(f"redis-healthcheck failed rc={rc}: {err[:240]}")
-        return {"container": ops["container"], "returncode": rc, "healthy": True, "detail": out.strip()[:120]}
-
-    if op == "local-http-get":
-        ep = ops["local_endpoint"]
-        if ep in LOCAL_ENDPOINT_PATHS:
-            path = LOCAL_ENDPOINT_PATHS[ep]
-        else:
-            tid = ops.get("task_id")
-            if not isinstance(tid, str) or not TASK_ID_RE.match(tid):
-                raise HelperError("task_id missing or invalid")
-            suffix = {"task-result": "result", "task-collaboration": "collaboration", "task-children": "children"}[ep]
-            path = f"/api/tasks/{tid}/{suffix}"
-        status, body = _local_http_call("GET", path, timeout_seconds=timeout_s)
-        return {"status": status, "body": body}
-
-    if op == "local-http-post":
-        if ops.get("local_endpoint") != "tasks-create":
-            raise HelperError("local-http-post endpoint refused")
-        probe_body = b'{"capability":"general","prompt":"recovery smoke probe"}'
-        status, body = _local_http_call("POST", "/api/tasks", timeout_seconds=timeout_s, body_bytes=probe_body)
-        return {"status": status, "body": body}
-
-    raise HelperError(f"unsupported operation {op}")
-
-
-def main():
-    req_id = ""
-    expected_sha = ""
-    op = ""
-    try:
-        if len(sys.argv) != 2:
-            raise HelperError("exact single v1 token argv required")
-        req = _decode_token(sys.argv[1])
-        req_id = req["request_id"]
-        expected_sha = req["expected_helper_sha256"]
-        op = req["operation"]
-        result = _handle_operation(req)
-        resp = {
-            "schema_version": RESPONSE_SCHEMA_VERSION,
-            "request_id": req_id,
-            "helper_protocol_version": HELPER_PROTOCOL_VERSION,
-            "helper_source_sha256": expected_sha,
-            "operation": op,
-            "ok": True,
-            "result": result,
-            "error": None,
-        }
-        sys.stdout.write(json.dumps(resp, separators=(",", ":"), allow_nan=False) + "\n")
-        sys.stdout.flush()
-        return 0
-    except Exception as exc:
-        resp = {
-            "schema_version": RESPONSE_SCHEMA_VERSION,
-            "request_id": req_id,
-            "helper_protocol_version": HELPER_PROTOCOL_VERSION,
-            "helper_source_sha256": expected_sha,
-            "operation": op,
-            "ok": False,
-            "result": None,
-            "error": str(exc)[:240],
-        }
-        sys.stdout.write(json.dumps(resp, separators=(",", ":"), allow_nan=False) + "\n")
-        sys.stdout.flush()
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
-
-HELPER_SOURCE_BYTES = HELPER_SOURCE.lstrip("\n").encode("utf-8")
-if len(HELPER_SOURCE_BYTES) > MAX_HELPER_SOURCE_BYTES:
-    raise RuntimeError("HELPER_SOURCE exceeds MAX_HELPER_SOURCE_BYTES")
+HELPER_SOURCE_PATH = REPO_ROOT / "scripts" / "tiny_agent_lab_preprod_recovery_helper.py"
+HELPER_SOURCE_BYTES = validate_helper_source_bytes(HELPER_SOURCE_PATH.read_bytes())
+HELPER_SOURCE = HELPER_SOURCE_BYTES.decode("utf-8")
 HELPER_SOURCE_SHA256 = hashlib.sha256(HELPER_SOURCE_BYTES).hexdigest()
 
 
@@ -2958,12 +2098,10 @@ def translate_compose_operation_to_argv(
         "-f",
         compose_file,
     ]
-    if action in ("service-stop", "service-create", "service-up", "service-start"):
+    if action in ("service-stop", "service-create", "service-up"):
         validate_service_name(service)
         if action == "service-stop":
             argv = [*compose_base, "stop", service]
-        elif action == "service-start":
-            argv = [*compose_base, "start", service]
         else:
             # Creation path: start-or-create without build, pull, or orphans.
             argv = [
@@ -3012,7 +2150,7 @@ def translate_compose_operation_to_argv(
         raise RecoveryError("image pulls are refused during recovery; pinned images only")
     else:
         raise RecoveryError(f"untranslatable compose action refused: {action!r}")
-    validate_remote_argv(argv)
+    validate_compose_translation_argv(argv)
     refuse_prohibited_final_argv(argv)
     return tuple(argv)
 
@@ -3071,7 +2209,7 @@ class SubprocessLocalRunner:
 
 
 class SystemSSHRunner:
-    """Production unprivileged OpenSSH runner executing the ephemeral helper on stdin."""
+    """Production OpenSSH runner invoking the persistent root-owned helper via fixed sudo."""
 
     def __init__(
         self,
@@ -3135,31 +2273,36 @@ class SystemSSHRunner:
 
     def run_helper(
         self,
-        request_token: str,
+        request_frame: bytes,
         *,
         timeout_seconds: int,
         expected_request_id: str,
         expected_operation: str,
+        expected_authorization_id: str | None = None,
     ) -> dict[str, Any]:
-        """Execute ``python3 -I - <token>`` over OpenSSH with ``HELPER_SOURCE`` on stdin."""
+        """Execute ``sudo -n -- /usr/local/libexec/tiny-agent-lab-preprod-recovery-helper`` over OpenSSH."""
         validate_bounded_int("ssh timeout", timeout_seconds, 15, 240)
-        decoded = decode_request_token(request_token)
+        decoded = decode_request_frame(request_frame)
         if decoded["request_id"] != expected_request_id:
             raise RecoveryError("request_id mismatch before SSH invocation")
         if decoded["operation"] != expected_operation:
             raise RecoveryError("operation mismatch before SSH invocation")
-        if decoded["expected_helper_sha256"] != HELPER_SOURCE_SHA256:
-            raise RecoveryError("expected_helper_sha256 mismatch before SSH invocation")
+        if (
+            expected_authorization_id is not None
+            and decoded["authorization_id"] != expected_authorization_id
+        ):
+            raise RecoveryError("authorization_id mismatch before SSH invocation")
+        if decoded["helper_sha256"] != HELPER_SOURCE_SHA256:
+            raise RecoveryError("helper_sha256 mismatch before SSH invocation")
         if decoded["inner_timeout"] > timeout_seconds - 10:
             raise RecoveryError("helper inner timeout violates outer SSH headroom requirement")
-        remote_cmd = ("python3", "-I", "-", request_token)
-        ssh_argv = self.build_remote(remote_cmd)
+        ssh_argv = self.build_remote(FIXED_SUDO_HELPER_ARGV)
         env = build_subprocess_env(purpose="ssh")
         unknown_on_err = expected_operation in HELPER_MUTATION_OPERATIONS
         rc, out, err = _run_bounded_subprocess(
             ssh_argv,
             env=env,
-            stdin_bytes=HELPER_SOURCE_BYTES,
+            stdin_bytes=request_frame,
             timeout_seconds=timeout_seconds,
             max_stdout_bytes=MAX_HELPER_RESPONSE_BYTES,
             max_stderr_bytes=65536,
@@ -3179,16 +2322,29 @@ class SystemSSHRunner:
             out,
             expected_request_id=expected_request_id,
             expected_operation=expected_operation,
+            expected_authorization_id=decoded["authorization_id"],
             expected_helper_sha256=HELPER_SOURCE_SHA256,
             unknown_on_failure=unknown_on_err,
         )
-        if rc != 0 or not resp["ok"]:
-            detail = sanitize_text(resp.get("error") or f"rc={rc}", limit=240)
-            if unknown_on_err:
+        if rc != 0 or resp["status"] != "success":
+            raw_err = str(resp.get("error") or f"rc={rc}")
+            detail = (
+                raw_err[:240]
+                if resp["status"] == "prerequisite_block" and raw_err.startswith("BLOCKED:")
+                else sanitize_text(raw_err, limit=240)
+            )
+            if unknown_on_err or resp["status"] in (
+                "failure_after_mutation_started",
+                "unknown_or_ambiguous_outcome",
+            ):
                 raise RunnerUnknownOutcomeError(
                     f"ssh helper {expected_operation} failed after dispatch: {detail}"
                 )
-            raise RecoveryError(f"ssh helper {expected_operation} refused: {detail}")
+            if detail.startswith("BLOCKED:"):
+                raise RecoveryError(detail)
+            raise RecoveryError(
+                f"ssh helper {expected_operation} refused ({resp['status']}): {detail}"
+            )
         return resp
 
     def run(
@@ -3198,26 +2354,11 @@ class SystemSSHRunner:
         *,
         timeout_seconds: int,
     ) -> CommandResult:
-        """Accept only the closed fixed ``python3 -I - <v1.token>`` helper framing."""
+        """Refuse arbitrary remote commands; persistent helper stdin JSON only."""
         if ssh_target != self.ssh_target:
             raise RecoveryError("ssh target mismatch refused")
-        tokens = tuple(remote_argv)
-        if len(tokens) != 4 or tokens[:3] != ("python3", "-I", "-"):
-            raise RecoveryError(
-                "arbitrary SSH commands are refused; closed ephemeral helper protocol only"
-            )
-        decoded = decode_request_token(tokens[3])
-        resp = self.run_helper(
-            tokens[3],
-            timeout_seconds=timeout_seconds,
-            expected_request_id=decoded["request_id"],
-            expected_operation=decoded["operation"],
-        )
-        return CommandResult(
-            argv=tuple(remote_argv),
-            exit_code=0,
-            stdout=json.dumps(resp, separators=(",", ":"), allow_nan=False).encode("utf-8"),
-            stderr=b"",
+        raise RecoveryError(
+            "arbitrary SSH commands are refused; closed persistent sudo helper stdin protocol only"
         )
 
 
@@ -3233,6 +2374,10 @@ class ProductionDockerRunner:
         bundle_root: str,
         deployment_root: str,
         secret_root: str,
+        candidate_id: str | None = None,
+        manifest_sha256: str | None = None,
+        authorization_id: str | None = None,
+        authorization_nonce: str | None = None,
         target_env_file: str | None = None,
         expected_uid: int | None = None,
         expected_gid: int | None = None,
@@ -3250,6 +2395,24 @@ class ProductionDockerRunner:
             deployment_root, field="deployment_root"
         )
         self._secret_root = validate_path_role(secret_root, field="secret_root")
+        self._candidate_id = (
+            validate_candidate_field(candidate_id) if candidate_id is not None else None
+        )
+        self._manifest_sha256 = (
+            validate_manifest_digest_field(manifest_sha256)
+            if manifest_sha256 is not None
+            else None
+        )
+        if authorization_id is not None and (
+            not isinstance(authorization_id, str) or not _REQUEST_ID_RE.match(authorization_id)
+        ):
+            raise RecoveryError("Docker runner authorization_id malformed")
+        self._authorization_id = authorization_id
+        if authorization_nonce is not None and (
+            not isinstance(authorization_nonce, str) or not _NONCE_RE.match(authorization_nonce)
+        ):
+            raise RecoveryError("Docker runner authorization_nonce malformed")
+        self._authorization_nonce = authorization_nonce
         self._target_env_file = (
             validate_path_role(target_env_file, field="target_env_file")
             if target_env_file is not None
@@ -3268,30 +2431,22 @@ class ProductionDockerRunner:
             project_directory=self._bundle_root,
         )
 
-    def build_request_token(
+    def build_request_frame(
         self,
         operation: Mapping[str, Any],
         *,
         timeout_seconds: int,
         request_id: str | None = None,
-    ) -> tuple[str, str, str]:
-        """Validate operation policy and build an encoded ``v1.`` request token."""
-        self.build_remote_argv(operation)
+    ) -> tuple[bytes, str, str, str]:
+        """Validate operation policy and build an encoded canonical JSON stdin frame."""
+        if not self._authorization_id or not self._authorization_nonce:
+            raise RecoveryError("Docker runner requires authorization_id and authorization_nonce")
+        if not self._candidate_id or not self._manifest_sha256:
+            raise RecoveryError("Docker runner requires candidate_id and manifest_sha256")
         action = str(operation.get("action"))
-        operands: dict[str, Any] = {
-            "project": self._project,
-            "compose_file": self._compose_file,
-            "bundle_root": self._bundle_root,
-            "deployment_root": self._deployment_root,
-            "secret_root": self._secret_root,
-            "allow_env_0640": self._allow_env_0640,
-        }
-        if self._target_env_file is not None:
-            operands["target_env_file"] = self._target_env_file
-        if self._expected_uid is not None:
-            operands["expected_uid"] = self._expected_uid
-        if self._expected_gid is not None:
-            operands["expected_gid"] = self._expected_gid
+        if action not in ("authorization-status", "seal-authorization"):
+            self.build_remote_argv(operation)
+        operands: dict[str, Any] = {"project": self._project}
         if operation.get("service") is not None:
             operands["service"] = operation["service"]
         if operation.get("container") is not None:
@@ -3304,40 +2459,60 @@ class ProductionDockerRunner:
         inner_timeout = derive_helper_inner_timeout(timeout_seconds)
         payload = {
             "schema_version": HELPER_REQUEST_SCHEMA_VERSION,
-            "helper_protocol_version": HELPER_PROTOCOL_VERSION,
+            "protocol": HELPER_PROTOCOL_VERSION,
+            "authorization_id": self._authorization_id,
+            "authorization_nonce": self._authorization_nonce,
             "request_id": req_id,
-            "expected_helper_sha256": HELPER_SOURCE_SHA256,
             "operation": action,
+            "candidate_id": self._candidate_id,
+            "manifest_sha256": self._manifest_sha256,
+            "helper_sha256": HELPER_SOURCE_SHA256,
             "inner_timeout": inner_timeout,
             "operands": operands,
         }
-        token = encode_request_token(payload)
-        return token, req_id, action
+        frame = encode_request_frame(payload)
+        return frame, req_id, action, self._authorization_id
 
     def run_compose(
         self, operation: Mapping[str, Any], *, timeout_seconds: int
     ) -> CommandResult:
-        """Execute one closed Docker/Compose operation through the unprivileged SSH helper."""
+        """Execute one closed Docker/Compose operation through the persistent SSH helper."""
         validate_bounded_int("docker timeout", timeout_seconds, 15, 240)
-        token, req_id, action = self.build_request_token(
+        frame, req_id, action, auth_id = self.build_request_frame(
             operation, timeout_seconds=timeout_seconds
         )
         resp = self._ssh.run_helper(
-            token,
+            frame,
             timeout_seconds=timeout_seconds,
             expected_request_id=req_id,
             expected_operation=action,
+            expected_authorization_id=auth_id,
+        )
+        argv = (
+            FIXED_SUDO_HELPER_ARGV
+            if action in ("authorization-status", "seal-authorization")
+            else self.build_remote_argv(operation)
         )
         return CommandResult(
-            argv=self.build_remote_argv(operation),
+            argv=argv,
             exit_code=0,
             stdout=json.dumps(resp["result"], separators=(",", ":"), allow_nan=False).encode("utf-8"),
             stderr=b"",
+            audit_id=resp.get("audit_id"),
+            helper_sha256=resp.get("helper_sha256"),
         )
+
+    def seal_authorization(self, *, timeout_seconds: int) -> dict[str, Any]:
+        """Seal the active authorization session after clean completion."""
+        res = self.run_compose(
+            {"action": "seal-authorization", "project": self._project},
+            timeout_seconds=timeout_seconds,
+        )
+        return dict(_decode_json(res.stdout, what="seal-authorization"))
 
 
 class TargetHelperHTTPRunner:
-    """Target-local loopback HTTP runner routed through the unprivileged SSH helper."""
+    """Target-local loopback HTTP runner routed through the persistent SSH helper."""
 
     def __init__(
         self,
@@ -3348,6 +2523,11 @@ class TargetHelperHTTPRunner:
         bundle_root: str,
         deployment_root: str,
         secret_root: str,
+        candidate_id: str | None = None,
+        manifest_sha256: str | None = None,
+        authorization_id: str | None = None,
+        authorization_nonce: str | None = None,
+        audit_sink: list[dict[str, str]] | None = None,
     ) -> None:
         if not isinstance(ssh, SystemSSHRunner):
             raise RecoveryError("Target HTTP runner must reuse configured SystemSSHRunner")
@@ -3359,6 +2539,25 @@ class TargetHelperHTTPRunner:
         self._bundle_root = validate_path_role(bundle_root, field="bundle_root")
         self._deployment_root = validate_path_role(deployment_root, field="deployment_root")
         self._secret_root = validate_path_role(secret_root, field="secret_root")
+        self._candidate_id = (
+            validate_candidate_field(candidate_id) if candidate_id is not None else None
+        )
+        self._manifest_sha256 = (
+            validate_manifest_digest_field(manifest_sha256)
+            if manifest_sha256 is not None
+            else None
+        )
+        if authorization_id is not None and (
+            not isinstance(authorization_id, str) or not _REQUEST_ID_RE.match(authorization_id)
+        ):
+            raise RecoveryError("Target HTTP runner authorization_id malformed")
+        self._authorization_id = authorization_id
+        if authorization_nonce is not None and (
+            not isinstance(authorization_nonce, str) or not _NONCE_RE.match(authorization_nonce)
+        ):
+            raise RecoveryError("Target HTTP runner authorization_nonce malformed")
+        self._authorization_nonce = authorization_nonce
+        self._audit_sink = audit_sink
 
     def _parse_local_endpoint(self, url: str) -> tuple[str, str | None]:
         if not isinstance(url, str) or not url.startswith(f"{TARGET_LOCAL_BASE_URL}/"):
@@ -3392,33 +2591,46 @@ class TargetHelperHTTPRunner:
         timeout_seconds: int,
     ) -> Any:
         validate_bounded_int("target http timeout", timeout_seconds, 15, 240)
+        if not self._authorization_id or not self._authorization_nonce:
+            raise RecoveryError("Target HTTP runner requires authorization_id and authorization_nonce")
+        if not self._candidate_id or not self._manifest_sha256:
+            raise RecoveryError("Target HTTP runner requires candidate_id and manifest_sha256")
         req_id = uuid.uuid4().hex[:24]
         operands: dict[str, Any] = {
             "project": self._project,
-            "compose_file": self._compose_file,
-            "bundle_root": self._bundle_root,
-            "deployment_root": self._deployment_root,
-            "secret_root": self._secret_root,
             "local_endpoint": endpoint,
         }
         if task_id is not None:
             operands["task_id"] = task_id
         payload = {
             "schema_version": HELPER_REQUEST_SCHEMA_VERSION,
-            "helper_protocol_version": HELPER_PROTOCOL_VERSION,
+            "protocol": HELPER_PROTOCOL_VERSION,
+            "authorization_id": self._authorization_id,
+            "authorization_nonce": self._authorization_nonce,
             "request_id": req_id,
-            "expected_helper_sha256": HELPER_SOURCE_SHA256,
             "operation": operation,
+            "candidate_id": self._candidate_id,
+            "manifest_sha256": self._manifest_sha256,
+            "helper_sha256": HELPER_SOURCE_SHA256,
             "inner_timeout": derive_helper_inner_timeout(timeout_seconds),
             "operands": operands,
         }
-        token = encode_request_token(payload)
+        frame = encode_request_frame(payload)
         resp = self._ssh.run_helper(
-            token,
+            frame,
             timeout_seconds=timeout_seconds,
             expected_request_id=req_id,
             expected_operation=operation,
+            expected_authorization_id=self._authorization_id,
         )
+        if self._audit_sink is not None and resp.get("audit_id"):
+            self._audit_sink.append(
+                {
+                    "operation": operation,
+                    "audit_id": str(resp["audit_id"]),
+                    "helper_sha256": str(resp["helper_sha256"]),
+                }
+            )
         result = resp.get("result")
         if not isinstance(result, Mapping) or "body" not in result:
             raise RecoveryError(f"target-local HTTP {endpoint} returned malformed envelope")
@@ -4010,6 +3222,7 @@ class RecoveryContext:
     clock: Clock
     evidence: EvidenceWriter
     heartbeat_log: list[dict[str, str]] = field(default_factory=list)
+    helper_audit_records: list[dict[str, str]] = field(default_factory=list)
     lock_path: str | None = None
     lock_id: str | None = None
     holder: str | None = None
@@ -4598,8 +3811,14 @@ def _validate_prerequisite_fact(
         raise RecoveryError(
             f"BLOCKED: target python3 {py_ver!r} is below minimum {MIN_TARGET_PYTHON[0]}.{MIN_TARGET_PYTHON[1]}"
         )
-    if prereq.get("unprivileged") is not True:
-        raise RecoveryError("BLOCKED: target helper must execute as unprivileged SSH operator")
+    if prereq.get("helper_identity_verified") is not True:
+        raise RecoveryError("BLOCKED: target helper identity verification missing")
+    if prereq.get("filesystem_trust_verified") is not True:
+        raise RecoveryError("BLOCKED: target helper filesystem trust verification missing")
+    if prereq.get("unprivileged") is True or prereq.get("euid") != 0:
+        raise RecoveryError(
+            "BLOCKED: target helper must execute as persistent root-owned helper (euid=0)"
+        )
     exp_os, _, exp_cpu = expected_arch.partition("/")
     actual_os = str(prereq.get("docker_os") or "").lower()
     actual_arch = str(prereq.get("docker_arch") or "").lower()
@@ -4645,6 +3864,12 @@ def run_inspect(ctx: RecoveryContext, *, inspect_artifact_path: str) -> dict[str
         expected_arch=spec["expected_arch"],
         require_target_env=bool(spec.get("target_env_file")),
     )
+    if prereq_result.audit_id:
+        prereq_fact["helper_audit"] = {
+            "audit_id": prereq_result.audit_id,
+            "helper_sha256": prereq_result.helper_sha256 or HELPER_SOURCE_SHA256,
+        }
+        ctx.helper_audit_records.append(dict(prereq_fact["helper_audit"]))
     lock_caveat: str | None = None
     env_posture = ENV_POSTURE_CLEAR
     if spec.get("lock_path"):
@@ -4718,15 +3943,25 @@ def _docker_invoke(
     except BaseException as exc:
         raise _normalize_runner_error(exc, what=what) from exc
     _require_ok(result, what=what)
+    shape: dict[str, Any] = {
+        "action": operation.get("action"),
+        "service": operation.get("service"),
+        "argv": list(argv),
+    }
+    if result.audit_id:
+        shape["audit_id"] = result.audit_id
+        shape["helper_sha256"] = result.helper_sha256 or HELPER_SOURCE_SHA256
+        ctx.helper_audit_records.append(
+            {
+                "audit_id": result.audit_id,
+                "helper_sha256": result.helper_sha256 or HELPER_SOURCE_SHA256,
+            }
+        )
     _record_op(
         operations,
         phase=phase,
         kind="docker",
-        shape={
-            "action": operation.get("action"),
-            "service": operation.get("service"),
-            "argv": list(argv),
-        },
+        shape=shape,
         outcome="ok",
     )
     return result, argv
@@ -5880,6 +5115,8 @@ def run_verify(
         lock_caveat = "no retained lock path supplied; retention unverified"
         env_posture = ENV_POSTURE_UNVERIFIED_LOCK_OMITTED
     disposition = "verified" if unresolved is None else "refused-unresolved-lock"
+    if ctx.helper_audit_records:
+        checks["helper_audits"] = list(ctx.helper_audit_records)
     artifact = build_verify_artifact(
         spec=spec,
         recover_digest=recover_digest,
@@ -5909,16 +5146,25 @@ def _docker_raw(
         result = ctx.docker.run_compose(operation, timeout_seconds=timeout_seconds)
     except BaseException as exc:
         raise _normalize_runner_error(exc, what=what) from exc
-    return _require_ok_result(result, what=what)
+    checked = _require_ok_result(result, what=what)
+    if checked.audit_id:
+        ctx.helper_audit_records.append(
+            {
+                "audit_id": checked.audit_id,
+                "helper_sha256": checked.helper_sha256 or HELPER_SOURCE_SHA256,
+            }
+        )
+    return checked
 
 
 # --- CLI (wired dispatch, validated before runner construction) --------------
 
 RECOVER_HELP = """Mutation-capable same-candidate recovery (30 phases).
 
-UNPRIVILEGED EPHEMERAL HELPER: Streams the reviewed stdlib-only Python
-helper over hardened OpenSSH stdin as the operator account (no sudo).
-Target stdout must stay clean JSON-only framed; unexpected shell
+PERSISTENT ROOT-OWNED HELPER: Invokes the fixed reviewed helper on the
+target host via ``sudo -n -- /usr/local/libexec/tiny-agent-lab-preprod-recovery-helper``
+over hardened OpenSSH with one canonical UTF-8 JSON request frame on
+stdin. Target stdout must stay clean JSON-only framed; unexpected shell
 startup noise fails closed. Timeout or transport ambiguity leaves any
 remote Docker/Compose child conservatively classified until human review.
 
@@ -5988,6 +5234,8 @@ def _add_identity_arguments(parser: argparse.ArgumentParser, *, need_lock_holder
     parser.add_argument("--allow-target-env-0640", action="store_true")
     parser.add_argument("--expected-uid", type=int, default=None)
     parser.add_argument("--expected-gid", type=int, default=None)
+    parser.add_argument("--authorization-id", default=None)
+    parser.add_argument("--authorization-nonce-file", default=None)
     if need_lock_holder:
         parser.add_argument("--preprod-lock-path", required=True)
         parser.add_argument("--holder", required=True)
@@ -6021,11 +5269,47 @@ def _read_deployment_env_file(path: str | None) -> bytes | None:
     return raw
 
 
+def _read_authorization_nonce_file(path: str | None) -> str | None:
+    if path is None:
+        return None
+    validate_path_role(path, field="authorization_nonce_file")
+    _refuse_symlinked_ancestors_lexical(Path(path).parent, label="authorization_nonce")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise RecoveryError(f"authorization nonce file unreadable: {exc.__class__.__name__}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RecoveryError("authorization nonce file must be regular file")
+        if st.st_nlink != 1:
+            raise RecoveryError("authorization nonce file must not be hard-linked")
+        if stat.S_IMODE(st.st_mode) not in (0o400, 0o600):
+            raise RecoveryError("authorization nonce file must have private permissions (0600 or 0400)")
+        raw = os.read(fd, 513)
+    finally:
+        os.close(fd)
+    if len(raw) > 512:
+        raise RecoveryError("authorization nonce file exceeds bounded size")
+    if b"\x00" in raw:
+        raise RecoveryError("authorization nonce file contains NUL byte")
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RecoveryError("authorization nonce file must be valid UTF-8") from exc
+    cleaned = decoded.removesuffix("\n")
+    if not _NONCE_RE.match(cleaned):
+        raise RecoveryError("authorization nonce file must contain exactly one valid nonce")
+    return cleaned
+
+
 def build_spec_from_args(args: argparse.Namespace) -> dict[str, Any]:
     """Build and strictly validate the operator spec before runners exist."""
     known_child_ids = list(args.known_child_id or [])
     if len(set(known_child_ids)) != len(known_child_ids):
         raise RecoveryError("duplicate known child ID refused")
+    nonce_file = getattr(args, "authorization_nonce_file", None)
     spec: dict[str, Any] = {
         "repository_root": args.repository_root,
         "expected_source_commit": args.expected_source_commit,
@@ -6059,6 +5343,8 @@ def build_spec_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "allow_env_0640": bool(getattr(args, "allow_target_env_0640", False)),
         "expected_uid": getattr(args, "expected_uid", None),
         "expected_gid": getattr(args, "expected_gid", None),
+        "authorization_id": getattr(args, "authorization_id", None),
+        "authorization_nonce_file": nonce_file,
     }
     deployment_env = _read_deployment_env_file(args.deployment_env_file)
     if deployment_env is not None:
@@ -6079,15 +5365,17 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the exact public CLI: inspect, recover, verify."""
     parser = argparse.ArgumentParser(
         prog="candidate_preprod_recovery",
+        allow_abbrev=False,
         description=(
             "ADR-0016 Increment 5 same-candidate pre-production recovery tooling "
-            "(unprivileged ephemeral helper over hardened OpenSSH stdin; "
+            "(persistent root-owned helper over hardened OpenSSH fixed sudo; "
             "attempt-scoped READ_ONLY_THIS_ATTEMPT vs environment posture)."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
     inspect_p = sub.add_parser(
         "inspect",
+        allow_abbrev=False,
         help="read-only pre-recovery inspection and target prerequisite probe",
     )
     _add_identity_arguments(inspect_p, need_lock_holder=False)
@@ -6096,6 +5384,7 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_p.add_argument("--verify-artifact", default=None)
     recover_p = sub.add_parser(
         "recover",
+        allow_abbrev=False,
         help="mutation-capable same-candidate recovery",
         description=RECOVER_HELP,
     )
@@ -6106,6 +5395,7 @@ def build_parser() -> argparse.ArgumentParser:
     recover_p.add_argument("--verify-artifact", default=None)
     verify_p = sub.add_parser(
         "verify",
+        allow_abbrev=False,
         help="read-only recovery verification",
         description=VERIFY_HELP,
     )
@@ -6122,9 +5412,23 @@ def build_runner_bundle(spec: Mapping[str, Any]) -> dict[str, Any]:
 
     ``ProductionDockerRunner`` and ``TargetHelperHTTPRunner`` both reuse
     the fully configured ``SystemSSHRunner`` (preserving port, identity
-    file, known-hosts file, and connect timeout). External ingress runs
-    solely through ``UrllibHTTPRunner`` pinned to ``public_base_url``.
+    file, known-hosts file, and connect timeout) and require explicit
+    authorization session credentials. External ingress runs solely
+    through ``UrllibHTTPRunner`` pinned to ``public_base_url``.
     """
+    auth_id = spec.get("authorization_id")
+    if spec.get("authorization_nonce") not in (None, ""):
+        raise RecoveryError(
+            "inline authorization_nonce is prohibited; provide authorization_nonce_file instead"
+        )
+    nonce_file = spec.get("authorization_nonce_file")
+    if not isinstance(auth_id, str) or not _REQUEST_ID_RE.match(auth_id):
+        raise RecoveryError("production runner bundle requires valid authorization_id")
+    if not isinstance(nonce_file, str) or not nonce_file.strip():
+        raise RecoveryError("production runner bundle requires authorization_nonce_file")
+    auth_nonce = _read_authorization_nonce_file(nonce_file)
+    if not isinstance(auth_nonce, str) or not _NONCE_RE.match(auth_nonce):
+        raise RecoveryError("production runner bundle requires valid authorization_nonce_file")
     ssh = SystemSSHRunner(
         ssh_target=spec["ssh_target"],
         port=spec.get("ssh_port"),
@@ -6143,6 +5447,10 @@ def build_runner_bundle(spec: Mapping[str, Any]) -> dict[str, Any]:
             bundle_root=spec["bundle_root"],
             deployment_root=spec["deployment_root"],
             secret_root=spec["secret_root"],
+            candidate_id=spec["candidate_id"],
+            manifest_sha256=spec["manifest_sha256"],
+            authorization_id=auth_id,
+            authorization_nonce=auth_nonce,
             target_env_file=spec.get("target_env_file"),
             expected_uid=spec.get("expected_uid"),
             expected_gid=spec.get("expected_gid"),
@@ -6155,6 +5463,10 @@ def build_runner_bundle(spec: Mapping[str, Any]) -> dict[str, Any]:
             bundle_root=spec["bundle_root"],
             deployment_root=spec["deployment_root"],
             secret_root=spec["secret_root"],
+            candidate_id=spec["candidate_id"],
+            manifest_sha256=spec["manifest_sha256"],
+            authorization_id=auth_id,
+            authorization_nonce=auth_nonce,
         ),
         "external_http": UrllibHTTPRunner(allowed_authority=public_authority),
         "clock": SystemClock(),
@@ -6193,6 +5505,8 @@ def main(
             clock=bundle["clock"],
             evidence=bundle["evidence"],
         )
+        if isinstance(bundle["http"], TargetHelperHTTPRunner):
+            bundle["http"]._audit_sink = ctx.helper_audit_records
     except RecoveryError as exc:
         print(f"candidate_preprod_recovery: runner setup refused: {exc}", file=sys.stderr)
         return 2
@@ -6204,6 +5518,8 @@ def main(
         ctx.spec = dict(spec)
         try:
             artifact = run_inspect(ctx, inspect_artifact_path=args.inspect_artifact)
+            if isinstance(bundle["docker"], ProductionDockerRunner):
+                bundle["docker"].seal_authorization(timeout_seconds=spec["phase_timeout"])
         except RecoveryError as exc:
             print(f"candidate_preprod_recovery: inspect refused: {exc}", file=sys.stderr)
             return 1
@@ -6223,6 +5539,11 @@ def main(
                 expected_uid=args.expected_uid,
                 expected_gid=args.expected_gid,
             )
+            if (
+                artifact["final_classification"] == "RECOVERED-verify-required"
+                and isinstance(bundle["docker"], ProductionDockerRunner)
+            ):
+                bundle["docker"].seal_authorization(timeout_seconds=spec["phase_timeout"])
         except RecoveryError as exc:
             print(f"candidate_preprod_recovery: recover refused: {exc}", file=sys.stderr)
             return 1
@@ -6239,6 +5560,11 @@ def main(
                 recover_artifact_path=args.recover_artifact,
                 expected_recover_digest=args.approved_recover_digest,
             )
+            if (
+                artifact["final_disposition"] == "verified"
+                and isinstance(bundle["docker"], ProductionDockerRunner)
+            ):
+                bundle["docker"].seal_authorization(timeout_seconds=spec["phase_timeout"])
         except RecoveryError as exc:
             print(f"candidate_preprod_recovery: verify refused: {exc}", file=sys.stderr)
             return 1
