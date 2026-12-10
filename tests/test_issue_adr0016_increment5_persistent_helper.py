@@ -13,9 +13,11 @@ import io
 import json
 import multiprocessing
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,48 @@ from scripts.candidate_production_guards import (
 CANDIDATE_ID = "20261209-3e916a199306-r48243252383"
 MANIFEST_SHA = "6d0ae1be6166f8f690390b7b9ae4df712aa7cb774d456bda57530caf277ee66b"
 SOURCE_COMMIT = "73a3510018503a3ceb5aa9bd77ebc00e21ff65b6"
+
+
+def _has_safe_ancestors(path: Path) -> bool:
+    real = Path(os.path.realpath(path))
+    cur = Path("/")
+    for part in ("", *real.parts[1:]):
+        cur = cur / part if part else cur
+        st = os.stat(cur)
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+    return True
+
+
+@pytest.fixture
+def safe_tmp_path(tmp_path: Path) -> Any:
+    """Return a temp directory whose ancestor chain has no group/world-write bits."""
+    if _has_safe_ancestors(tmp_path):
+        yield tmp_path
+        return
+    for cand in (
+        os.environ.get("RUNNER_TEMP"),
+        os.environ.get("XDG_RUNTIME_DIR"),
+        str(Path.home()),
+    ):
+        if not cand:
+            continue
+        cand_p = Path(os.path.realpath(cand))
+        if (
+            cand_p.is_dir()
+            and os.access(cand_p, os.W_OK | os.X_OK)
+            and _has_safe_ancestors(cand_p)
+        ):
+            created = Path(tempfile.mkdtemp(prefix="tal-pytest-", dir=str(cand_p)))
+            os.chmod(created, 0o700)
+            try:
+                yield created
+            finally:
+                shutil.rmtree(created, ignore_errors=True)
+            return
+    pytest.fail(
+        f"No temporary directory without group/world-writable ancestors (tmp_path={tmp_path})"
+    )
 
 
 def _make_runtime(
@@ -255,7 +299,8 @@ def test_negative_arbitrary_sudo_and_helper_cli_arguments(tmp_path: Path) -> Non
         ssh.run("ubuntu@home-core-dev.example", ["sudo", "docker", "ps"], timeout_seconds=30)
 
 
-def test_negative_request_channel_forbidden_fields_and_framing(tmp_path: Path) -> None:
+def test_negative_request_channel_forbidden_fields_and_framing(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     rt, _, _, _, nonce = _install_and_authorize(tmp_path, cmd_runner=_ok_cmd_runner)
     base = _req_payload(nonce=nonce)
 
@@ -359,7 +404,8 @@ def test_negative_production_runtime_rejects_non_root_paths(tmp_path: Path) -> N
     assert json.loads(out)["status"] != "success"
 
 
-def test_negative_filesystem_trust_symlinks_hardlinks_modes_and_ancestors(tmp_path: Path) -> None:
+def test_negative_filesystem_trust_symlinks_hardlinks_modes_and_ancestors(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     rt, _, _, _, nonce = _install_and_authorize(tmp_path, cmd_runner=_ok_cmd_runner)
     payload = _req_payload(nonce=nonce, request_id="req-fs-0001")
 
@@ -456,7 +502,8 @@ def test_negative_filesystem_trust_symlinks_hardlinks_modes_and_ancestors(tmp_pa
     assert c == 1 and "untrusted ancestor" in r["error"]
 
 
-def test_negative_identity_digest_missing_malformed_and_generation_drift(tmp_path: Path) -> None:
+def test_negative_identity_digest_missing_malformed_and_generation_drift(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     rt, _, _, _, nonce = _install_and_authorize(tmp_path, cmd_runner=_ok_cmd_runner)
     payload = _req_payload(nonce=nonce, request_id="req-id-0001")
 
@@ -506,7 +553,8 @@ def test_negative_identity_digest_missing_malformed_and_generation_drift(tmp_pat
 
 # --- 3. Authorization, replay, expiry, revocation, helper replacement --------
 
-def test_negative_authorization_bindings_expiry_revocation_exhaustion_replay(tmp_path: Path) -> None:
+def test_negative_authorization_bindings_expiry_revocation_exhaustion_replay(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     # Read-only authorization refuses mutation & local-http-post
     rt_ro, _, _, _, nonce_ro = _install_and_authorize(
         tmp_path / "ro",
@@ -646,7 +694,8 @@ def test_negative_authorization_bindings_expiry_revocation_exhaustion_replay(tmp
     assert c_rev == 1 and "revoked" in r_rev["error"]
 
 
-def test_helper_replacement_invalidates_old_authorizations(tmp_path: Path) -> None:
+def test_helper_replacement_invalidates_old_authorizations(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     rt, _, _, _, nonce = _install_and_authorize(
         tmp_path, op_class="read_only_inspection", cmd_runner=_ok_cmd_runner
     )
@@ -684,7 +733,8 @@ def test_helper_replacement_invalidates_old_authorizations(tmp_path: Path) -> No
 
 # --- 4. Crash-consistency ordering, ambiguous outcomes, and audit non-secrecy ---
 
-def test_crash_consistency_and_ambiguous_mutation_interrupts_state(tmp_path: Path) -> None:
+def test_crash_consistency_and_ambiguous_mutation_interrupts_state(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     def _failing_mut_cmd(argv: list[str], *, env: dict[str, str], timeout_seconds: int) -> tuple[int, str, str]:
         raise helper_mod.HelperError("child timed out", status="unknown_or_ambiguous_outcome")
 
@@ -757,7 +807,8 @@ def test_crash_consistency_and_ambiguous_mutation_interrupts_state(tmp_path: Pat
     assert c_crash == 1 and r_crash["status"] == "authorization_refusal"
 
 
-def test_audit_records_bound_for_accepted_and_refused_with_no_secrets(tmp_path: Path) -> None:
+def test_audit_records_bound_for_accepted_and_refused_with_no_secrets(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     rt, _, _, _, nonce = _install_and_authorize(
         tmp_path, op_class="read_only_inspection", cmd_runner=_ok_cmd_runner
     )
@@ -806,7 +857,8 @@ def test_audit_records_bound_for_accepted_and_refused_with_no_secrets(tmp_path: 
 
 # --- 5. Inert sudoers, migration, removal, and install safety gates -----------
 
-def test_admin_templates_migration_removal_and_system_path_guards(tmp_path: Path) -> None:
+def test_admin_templates_migration_removal_and_system_path_guards(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     sudoers_path = (
         Path(__file__).resolve().parents[1]
         / "infrastructure"
@@ -890,7 +942,8 @@ def test_admin_templates_migration_removal_and_system_path_guards(tmp_path: Path
     assert set(helper_mod.ALLOWED_OPERATIONS) == set(rec.HELPER_OPERATIONS)
 
 
-def test_post_recovery_verification_class_and_nonce_redaction_in_errors(tmp_path: Path) -> None:
+def test_post_recovery_verification_class_and_nonce_redaction_in_errors(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     rt, _, _, _, nonce = _install_and_authorize(
         tmp_path,
         op_class="post_recovery_verification",
@@ -1089,8 +1142,9 @@ def test_b01_inline_nonce_rejected_and_nonce_file_hardened(tmp_path: Path) -> No
 # --- 7. Correction M-01: Launcher isolation, /usr/bin/docker, hostile env ---
 
 def test_m01_launcher_isolation_absolute_docker_and_hostile_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    safe_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    tmp_path = safe_tmp_path
     root = Path(os.path.realpath(tmp_path)) / "launch-sim"
     usr_bin = root / "usr" / "bin"
     libexec = root / "usr" / "local" / "libexec"
@@ -1196,7 +1250,8 @@ def test_m01_launcher_isolation_absolute_docker_and_hostile_env(
 
 # --- 8. Correction M-02: Deployment-path trust, O_NOFOLLOW, and drift ---
 
-def test_m02_deployment_path_trust_and_drift_refusal(tmp_path: Path) -> None:
+def test_m02_deployment_path_trust_and_drift_refusal(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     launched: list[list[str]] = []
 
     def _track_cmd(argv: list[str], *, env: dict[str, str], timeout_seconds: int) -> tuple[int, str, str]:
@@ -1284,7 +1339,8 @@ def test_m02_deployment_path_trust_and_drift_refusal(tmp_path: Path) -> None:
 
 # --- 9. Correction M-03: Exact single-project, volume, container, network binding ---
 
-def test_m03_single_project_topology_exact_binding(tmp_path: Path) -> None:
+def test_m03_single_project_topology_exact_binding(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     launched: list[list[str]] = []
 
     def _track_cmd(argv: list[str], *, env: dict[str, str], timeout_seconds: int) -> tuple[int, str, str]:
@@ -1376,8 +1432,9 @@ def test_m03_single_project_topology_exact_binding(tmp_path: Path) -> None:
 # --- 10. Correction M-04: local-http-post ambiguity & mutation posture ---
 
 def test_m04_local_http_post_mutation_and_ambiguity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    safe_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    tmp_path = safe_tmp_path
     # 1. Successful local-http-post sets MUTATION_STARTED without REDIS_WRITE_ASSUMED.
     rt_ok, _, _, _, nonce_ok = _install_and_authorize(
         tmp_path / "ok",
@@ -1514,7 +1571,8 @@ def test_m04_local_http_post_mutation_and_ambiguity(
 
 # --- 11. Correction M-05: Concurrency and durability failure windows ---
 
-def test_m05_concurrency_and_durability_failures(tmp_path: Path) -> None:
+def test_m05_concurrency_and_durability_failures(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     # 1. Cross-process concurrency: same authorization, same request_id AND different request_ids.
     rt, _, _, _, nonce = _install_and_authorize(
         tmp_path / "mp", op_class="same_candidate_recovery", max_requests=2, cmd_runner=_ok_cmd_runner
@@ -1701,7 +1759,8 @@ def test_m05_concurrency_and_durability_failures(tmp_path: Path) -> None:
 
 # --- 12. Corrections m-01, m-02, m-03 ---
 
-def test_m01_m02_m03_remote_validation_lock_mode_and_service_start_removal(tmp_path: Path) -> None:
+def test_m01_m02_m03_remote_validation_lock_mode_and_service_start_removal(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     # m-02: Tampered helper.lock mode (0644 instead of 0600) must fail closed, not silently chmod back to 0600.
     rt, _, _, _, nonce = _install_and_authorize(tmp_path, cmd_runner=_ok_cmd_runner)
     lock_file = Path(rt.state_root) / "state" / "helper.lock"

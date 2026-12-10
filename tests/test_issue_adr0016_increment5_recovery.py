@@ -11,8 +11,10 @@ from __future__ import annotations
 import ast
 import json
 import os
+import shutil
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Self
 
@@ -3049,7 +3051,9 @@ def test_b2_target_projections_strip_sentinel_secrets() -> None:
     )
     assert sentinel not in json.dumps(proj_compose)
     assert proj_compose["project_name"] == EXPECTED_COMPOSE_PROJECT
-    assert proj_compose["services"]["orchestrator"]["image"].startswith("ghcr.io/")
+    assert proj_compose["services"]["orchestrator"]["image"] == (
+        "ghcr.io/tiny/orchestrator@sha256:" + "a" * 64
+    )
 
     raw_inspect = json.dumps([{
         "Id": "cid-123",
@@ -3112,7 +3116,50 @@ def test_b3_parity_dotenv_and_atomic_runtime_validation() -> None:
             ns["_validate_atomic_runtime"](case)
 
 
-def test_r4_target_env_and_secret_root_and_http_safety(tmp_path: Path) -> None:
+def _has_safe_ancestors(path: Path) -> bool:
+    real = Path(os.path.realpath(path))
+    cur = Path("/")
+    for part in ("", *real.parts[1:]):
+        cur = cur / part if part else cur
+        st = os.stat(cur)
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+    return True
+
+
+@pytest.fixture
+def safe_tmp_path(tmp_path: Path) -> Any:
+    """Return a temp directory whose ancestor chain has no group/world-write bits."""
+    if _has_safe_ancestors(tmp_path):
+        yield tmp_path
+        return
+    for cand in (
+        os.environ.get("RUNNER_TEMP"),
+        os.environ.get("XDG_RUNTIME_DIR"),
+        str(Path.home()),
+    ):
+        if not cand:
+            continue
+        cand_p = Path(os.path.realpath(cand))
+        if (
+            cand_p.is_dir()
+            and os.access(cand_p, os.W_OK | os.X_OK)
+            and _has_safe_ancestors(cand_p)
+        ):
+            created = Path(tempfile.mkdtemp(prefix="tal-pytest-", dir=str(cand_p)))
+            os.chmod(created, 0o700)
+            try:
+                yield created
+            finally:
+                shutil.rmtree(created, ignore_errors=True)
+            return
+    pytest.fail(
+        f"No temporary directory without group/world-writable ancestors (tmp_path={tmp_path})"
+    )
+
+
+def test_r4_target_env_and_secret_root_and_http_safety(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     ns = _load_helper_namespace()
     bundle_dir = tmp_path / "bundle"
     bundle_dir.mkdir()
@@ -3255,7 +3302,8 @@ def test_r6_inspect_blocks_on_missing_prerequisite_and_preserves_env_posture(tmp
         rec.run_inspect(ctx, inspect_artifact_path=str(tmp_path / "blocked.json"))
 
 
-def test_n4_offline_persistent_helper_real_execution(tmp_path: Path) -> None:
+def test_n4_offline_persistent_helper_real_execution(safe_tmp_path: Path) -> None:
+    tmp_path = safe_tmp_path
     from scripts import recovery_helper_admin as admin
     from scripts import tiny_agent_lab_preprod_recovery_helper as helper_mod
 
