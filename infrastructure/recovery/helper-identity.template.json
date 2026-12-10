@@ -1,0 +1,30 @@
+{
+  "helper_source_path": "/usr/local/libexec/tiny-agent-lab-preprod-recovery-helper.py",
+  "installation_generation": 1,
+  "installed_at": "1970-01-01T00:00:00Z",
+  "installed_by": "tom",
+  "installed_helper_sha256": "<64-hex-sha256-recomputed-on-host>",
+  "installed_launcher_sha256": "<64-hex-launcher-sha256-recomputed-on-host>",
+  "launcher_path": "/usr/local/libexec/tiny-agent-lab-preprod-recovery-helper",
+  "protocol": "adr0016-inc5-helper-v2",
+  "reviewed_helper_sha256": "<64-hex-sha256-of-scripts/tiny_agent_lab_preprod_recovery_helper.py>",
+  "reviewed_launcher_sha256": "<64-hex-sha256-of-scripts/tiny_agent_lab_preprod_recovery_helper_launcher.py>",
+  "schema_version": 1,
+  "source_commit": "<40-hex-git-commit>",
+  "supported_operations": [
+    "authorization-status",
+    "compose-config",
+    "compose-ps",
+    "container-rm",
+    "inspect",
+    "local-http-get",
+    "local-http-post",
+    "probe-prerequisites",
+    "redis-healthcheck",
+    "seal-authorization",
+    "service-create",
+    "service-stop",
+    "service-up",
+    "status-query"
+  ]
+}
