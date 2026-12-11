@@ -4217,18 +4217,18 @@ def run_recover(
         )
         # 2: verify-candidate: re-assert exact bindings from the artifact.
         _phase("verify-candidate")
-        for field in ("candidate_id", "manifest_sha256"):
-            if spec[field] != inspect_doc.get(field):
-                raise RecoveryError(f"candidate binding mismatch: {field}")
+        for binding_field in ("candidate_id", "manifest_sha256"):
+            if spec[binding_field] != inspect_doc.get(binding_field):
+                raise RecoveryError(f"candidate binding mismatch: {binding_field}")
         _record_op(
             operations, phase="verify-candidate", kind="identity",
             shape={"candidate_id": spec["candidate_id"]}, outcome="ok",
         )
         # 3: verify-bundle-contract: arch, source, and images vs the artifact.
         _phase("verify-bundle-contract")
-        for field in ("expected_arch", "source_commit"):
-            if spec[field] != inspect_doc.get(field):
-                raise RecoveryError(f"bundle contract mismatch: {field}")
+        for contract_field in ("expected_arch", "source_commit"):
+            if spec[contract_field] != inspect_doc.get(contract_field):
+                raise RecoveryError(f"bundle contract mismatch: {contract_field}")
         validate_image_map(inspect_doc.get("expected_images"))
         if dict(inspect_doc.get("expected_images", {})) != dict(spec["expected_images"]):
             raise RecoveryError("bundle contract mismatch: expected_images")
@@ -4293,9 +4293,9 @@ def run_recover(
         for key in ("ssh_identity_file", "ssh_known_hosts_file"):
             if raw.get(key) is not None:
                 validate_path_role(raw[key], field=key)
-        for field in ("compose_project", "redis_volume", "network"):
-            if spec[field] != inspect_doc.get(field):
-                raise RecoveryError(f"identity mismatch: {field}")
+        for identity_field in ("compose_project", "redis_volume", "network"):
+            if spec[identity_field] != inspect_doc.get(identity_field):
+                raise RecoveryError(f"identity mismatch: {identity_field}")
         _record_op(
             operations, phase="validate-identities", kind="validation",
             shape={"ssh_target": f"{user}@{host}"}, outcome="ok",
