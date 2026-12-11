@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from scripts import candidate_preprod_recovery as rec
+from scripts import generate_redis_secrets as gen_secrets
 from scripts import recovery_helper_admin as admin
 from scripts import tiny_agent_lab_preprod_recovery_helper as helper_mod
 from scripts import tiny_agent_lab_preprod_recovery_helper_launcher as launcher_mod
@@ -32,6 +33,8 @@ from scripts.candidate_production_guards import (
     EXPECTED_COMPOSE_PROJECT,
     EXPECTED_RESOLVED_NETWORK,
     EXPECTED_RESOLVED_REDIS_VOLUME,
+    GuardError,
+    assess_host_secret_root,
 )
 
 CANDIDATE_ID = "20261209-3e916a199306-r48243252383"
@@ -115,7 +118,7 @@ def _make_runtime(
         "generation_id": gen_id,
         "identity_generations": {k: gen_id for k in helper_mod.REDIS_IDENTITIES},
     }
-    meta_path = gen_dir / "metadata.json"
+    meta_path = gen_dir / "generation.json"
     meta_path.write_text(json.dumps(meta))
     os.chmod(meta_path, 0o600)
     for ident in helper_mod.REDIS_IDENTITIES:
@@ -1799,3 +1802,106 @@ def test_f01_helper_source_bytes_bound_maintenance_headroom() -> None:
     assert rec.validate_helper_source_bytes(b"x" * rec.MAX_HELPER_SOURCE_BYTES)
     with pytest.raises(RuntimeError, match="MAX_HELPER_SOURCE_BYTES"):
         rec.validate_helper_source_bytes(b"x" * (rec.MAX_HELPER_SOURCE_BYTES + 1))
+
+
+def _make_real_generated_secret_tree(tmp_path: Path) -> tuple[Path, Path, gen_secrets.GenerationInfo, int, int]:
+    root = Path(os.path.realpath(tmp_path)) / "real-parity"
+    bundle_dir = root / "deployments" / CANDIDATE_ID
+    bundle_dir.mkdir(parents=True)
+    (bundle_dir / "compose.release.yaml").write_text("services: {}\n")
+    secret_root = root / "secrets" / "redis"
+    gen_secrets.generate_secrets(secret_root)
+    info = gen_secrets.get_generation_info(secret_root)
+    uid = os.getuid()
+    gid = os.getgid()
+    return root, bundle_dir, info, uid, gid
+
+
+def test_secret_root_parity_with_real_generator_and_production_guard(safe_tmp_path: Path) -> None:
+    root, bundle_dir, info, uid, gid = _make_real_generated_secret_tree(safe_tmp_path)
+    secret_root = root / "secrets" / "redis"
+    guard_assessment = assess_host_secret_root(
+        secret_root,
+        bundle_root=bundle_dir,
+        expected_uid=uid,
+        expected_gid=gid,
+    )
+    assert guard_assessment.generation_id == info.generation_id
+    assert guard_assessment.identities == helper_mod.REDIS_IDENTITIES
+    assert guard_assessment.ownership_assessed is True
+    assert set(info.identity_generations) == set(helper_mod.REDIS_IDENTITIES)
+    assert all(helper_mod.GEN_ID_RE.match(v) for v in info.identity_generations.values())
+
+    helper_fact = helper_mod._validate_secret_root(
+        str(secret_root),
+        str(bundle_dir),
+        accepted_ancestor_uids=frozenset({0, uid}),
+        accepted_deployment_uids=frozenset({0, uid}),
+        deployment_root=str(root),
+        expected_uid=uid,
+        expected_gid=gid,
+    )
+    assert helper_fact == {
+        "generation_id": info.generation_id,
+        "leaf_count": len(helper_mod.REDIS_IDENTITIES),
+    }
+
+
+def test_secret_root_refuses_stale_metadata_json_only(safe_tmp_path: Path) -> None:
+    root, bundle_dir, info, uid, gid = _make_real_generated_secret_tree(safe_tmp_path)
+    secret_root = root / "secrets" / "redis"
+    gen_file = info.path / "generation.json"
+    stale_file = info.path / "metadata.json"
+    stale_file.write_bytes(gen_file.read_bytes())
+    os.chmod(stale_file, 0o600)
+    gen_file.unlink()
+
+    with pytest.raises(
+        GuardError,
+        match=r"secret generation metadata is missing or unreadable:.*generation\.json$",
+    ):
+        assess_host_secret_root(
+            secret_root,
+            bundle_root=bundle_dir,
+            expected_uid=uid,
+            expected_gid=gid,
+        )
+    with pytest.raises(
+        helper_mod.HelperError,
+        match=r"^secret generation leaf inventory mismatch$",
+    ):
+        helper_mod._validate_secret_root(
+            str(secret_root),
+            str(bundle_dir),
+            accepted_ancestor_uids=frozenset({0, uid}),
+            accepted_deployment_uids=frozenset({0, uid}),
+            deployment_root=str(root),
+            expected_uid=uid,
+            expected_gid=gid,
+        )
+
+
+def test_secret_root_refuses_both_generation_and_metadata_json(safe_tmp_path: Path) -> None:
+    root, bundle_dir, info, uid, gid = _make_real_generated_secret_tree(safe_tmp_path)
+    secret_root = root / "secrets" / "redis"
+    extra_file = info.path / "metadata.json"
+    extra_file.write_bytes((info.path / "generation.json").read_bytes())
+    os.chmod(extra_file, 0o600)
+
+    with pytest.raises(GuardError):
+        assess_host_secret_root(
+            secret_root,
+            bundle_root=bundle_dir,
+            expected_uid=uid,
+            expected_gid=gid,
+        )
+    with pytest.raises(helper_mod.HelperError, match="inventory mismatch"):
+        helper_mod._validate_secret_root(
+            str(secret_root),
+            str(bundle_dir),
+            accepted_ancestor_uids=frozenset({0, uid}),
+            accepted_deployment_uids=frozenset({0, uid}),
+            deployment_root=str(root),
+            expected_uid=uid,
+            expected_gid=gid,
+        )

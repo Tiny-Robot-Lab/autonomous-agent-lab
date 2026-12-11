@@ -333,7 +333,7 @@ satisfies all required target capabilities:
   `parse_master_secret`, `validate_principal_config_registry`, and
   `verify_token`;
 - non-secret structural validation of `secret_root` (generations layout,
-  relative `current` symlink, `metadata.json` shape, private permissions
+  relative `current` symlink, `generation.json` shape, private permissions
   `0o077 == 0`, six required principal leaves without leaking secret bytes);
 - clean `bundle_root` (`--project-directory`) without a conflicting `.env`
   inside the immutable Candidate Bundle;
