@@ -1607,11 +1607,11 @@ def _validate_secret_root(
             names = sorted(os.listdir(sel_fd))
         except OSError as exc:
             raise HelperError("selected secret generation unlistable") from exc
-        expected_names = sorted([*REDIS_IDENTITIES, "metadata.json"])
+        expected_names = sorted([*REDIS_IDENTITIES, "generation.json"])
         if names != expected_names:
             raise HelperError("secret generation leaf inventory mismatch")
         try:
-            meta_fd = os.open("metadata.json", file_flags, dir_fd=sel_fd)
+            meta_fd = os.open("generation.json", file_flags, dir_fd=sel_fd)
         except OSError as exc:
             raise HelperError("secret generation metadata missing") from exc
         m_st = os.fstat(meta_fd)
