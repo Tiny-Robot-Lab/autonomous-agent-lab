@@ -4,6 +4,6 @@
 -r services/analysis_agent/requirements.txt
 pytest>=9.2.0
 anyio>=4.16.0
-ruff>=0.17.5
+ruff>=0.17.6
 PyYAML==6.0.3
 
