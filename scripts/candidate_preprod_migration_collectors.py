@@ -37,6 +37,8 @@ import secrets
 import stat
 import sys
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -204,6 +206,22 @@ def bundle_identities(manifest: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def bundle_app_images(manifest: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """Map each ``WRITER_SERVICES`` entry to ``(pinned_ref, linux_arm64_digest)``."""
+    images = manifest["images"]
+    mapping = {
+        "orchestrator": images["orchestrator"],
+        "worker": images["worker"],
+        "research-agent": images["research_agent"],
+        "research-agent-2": images["research_agent"],
+        "analysis-agent": images["analysis_agent"],
+    }
+    return {
+        service: (f"{entry['repository']}@{entry['index_digest']}", entry["linux_arm64_digest"])
+        for service, entry in mapping.items()
+    }
+
+
 # --- Shared observations -----------------------------------------------------
 
 
@@ -303,6 +321,30 @@ def target_containers(docker: IsolatedDocker, volume: str) -> list[dict[str, Any
         for c in docker.containers(value)
     }
     return [_target_container(c, docker.image_manifest(ident)) for ident, c in sorted(found.items())]
+
+
+def target_project_containers(docker: IsolatedDocker) -> list[dict[str, Any]]:
+    """Every target-project application container in ``WRITER_SERVICES``."""
+    found = docker.containers(f"label={_PROJECT_LABEL}={EXPECTED_COMPOSE_PROJECT}")
+    apps = [c for c in found if _service(c) in guards.WRITER_SERVICES]
+    result: list[dict[str, Any]] = []
+    for c in sorted(apps, key=lambda item: item["id"]):
+        projected = _target_container(c, docker.image_manifest(c["id"]))
+        result.append(
+            {
+                "id": projected["id"],
+                "project": projected["project"],
+                "service": projected["service"],
+                "status": projected["status"],
+                "image": projected["image"],
+                "image_manifest": projected["image_manifest"],
+                "networks": projected["networks"],
+                "mounts": projected["mounts"],
+                "restart_policy": projected["restart_policy"],
+                **_state(c),
+            }
+        )
+    return result
 
 
 def target_observation(docker: IsolatedDocker, volume: str) -> dict[str, Any]:
@@ -677,6 +719,135 @@ class TargetProcessCollector(_Collector):
                 raise MigrationGuardError("redis-server was not observed; the target may still be running")
             self._sleep(_REDIS_EXEC_POLL_SECONDS)
         return self._sink.emit("redis-process", observed)
+
+
+def _default_orchestrator_health() -> tuple[int, str]:
+    """Query the loopback orchestrator ``/health`` endpoint defined in compose.yaml."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=3) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            body = json.loads(resp.read(4096).decode("utf-8"))
+            if isinstance(body, dict) and isinstance(body.get("status"), str):
+                return int(status), body["status"]
+            return int(status), "invalid"
+    except (urllib.error.URLError, OSError, ValueError):
+        return 0, "unreachable"
+
+
+def _parse_restart_count(raw: str) -> int:
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise MigrationGuardError("container restart count is malformed") from exc
+
+
+def _aof_enabled(cmd: Any) -> bool:
+    if not isinstance(cmd, list):
+        return False
+    for idx, token in enumerate(cmd[:-1]):
+        if token == "--appendonly" and cmd[idx + 1] == "yes":
+            return True
+    return False
+
+
+class TargetApplicationCollector(_Collector):
+    """Target Redis health, orchestrator readiness, and local validation."""
+
+    def __init__(
+        self,
+        docker: IsolatedDocker,
+        scope: MigrationScope,
+        sink: EvidenceSink,
+        *,
+        secret_root: str,
+        check_orchestrator_health: Callable[[], tuple[int, str]] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        super().__init__(docker, scope, sink)
+        self._secret_root = canonical_directory(secret_root, "secret root")
+        self._check_orchestrator_health = check_orchestrator_health or _default_orchestrator_health
+        self._monotonic = monotonic
+        self._sleep = sleep
+
+    @property
+    def secret_root(self) -> str:
+        return self._secret_root
+
+    def _container_health(self, container_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        containers = self._docker.containers(f"id={container_id}")
+        if len(containers) != 1 or containers[0]["id"] != container_id:
+            raise MigrationGuardError("target container was not found")
+        c = containers[0]
+        health = self._docker.text(
+            "inspect", "--type", "container", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{end}}",
+            container_id,
+        ).strip()  # fmt: skip
+        restarts = _parse_restart_count(_restart_count(self._docker, container_id))
+        return (
+            {
+                **_state(c),
+                "health_status": health or "unknown",
+                "restart_count": restarts,
+            },
+            c,
+        )
+
+    def target_redis_health(self, container_id: str) -> str:
+        deadline = self._monotonic() + _REDIS_EXEC_TIMEOUT_SECONDS
+        state, raw = self._container_health(container_id)
+        while state["health_status"] != "healthy":
+            if state["running"] is not True or state["restarting"] is not False or state["paused"] is True:
+                raise MigrationGuardError("target redis stopped or paused before becoming healthy")
+            if self._monotonic() >= deadline:
+                raise MigrationGuardError("target redis did not become healthy within timeout")
+            self._sleep(_REDIS_EXEC_POLL_SECONDS)
+            state, raw = self._container_health(container_id)
+        return self._sink.emit(
+            "target-redis-health",
+            {
+                "container_id": container_id,
+                **state,
+                "aof_enabled": _aof_enabled(raw.get("config_cmd")),
+            },
+        )
+
+    def orchestrator_ready(self) -> str:
+        deadline = self._monotonic() + _REDIS_EXEC_TIMEOUT_SECONDS
+        while True:
+            apps = {c["service"]: c for c in target_project_containers(self._docker)}
+            orch = apps.get("orchestrator")
+            if orch is None:
+                raise MigrationGuardError("target orchestrator container was not found")
+            state, _ = self._container_health(orch["id"])
+            if state["running"] is not True or state["restarting"] is not False or state["paused"] is True:
+                raise MigrationGuardError("target orchestrator stopped or paused before becoming ready")
+            http_status, payload_status = self._check_orchestrator_health()
+            if state["health_status"] == "healthy" and http_status == 200 and payload_status == "ok":
+                return self._sink.emit(
+                    "target-orchestrator-ready",
+                    {
+                        "container_id": orch["id"],
+                        **state,
+                        "http_status": http_status,
+                        "health_payload_status": payload_status,
+                    },
+                )
+            if self._monotonic() >= deadline:
+                raise MigrationGuardError("target orchestrator did not become ready within timeout")
+            self._sleep(_REDIS_EXEC_POLL_SECONDS)
+
+    def target_application_validation(self, redis_container_id: str) -> str:
+        services = old_services(self._docker, self._scope)
+        old_writers = {name: _state(services[name]) for name in guards.WRITER_SERVICES}
+        return self._sink.emit(
+            "target-application-validation",
+            {
+                "redis_container_id": redis_container_id,
+                "containers": target_project_containers(self._docker),
+                "old_writers": old_writers,
+            },
+        )
 
 
 def _read_log(fd: int) -> bytes:

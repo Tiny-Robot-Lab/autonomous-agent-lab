@@ -28,14 +28,20 @@ from scripts import candidate_preprod_migration_env as env
 from scripts import candidate_preprod_migration_guards as guards
 from scripts.candidate_manifest import RELEASE_COMPOSE_FILE_NAME
 from scripts.candidate_preprod_migration_collectors import (
+    bundle_app_images,
     bundle_identities,
     canonical_directory,
     require_process_access,
     target_containers,
     target_observation,
+    target_project_containers,
     verified_manifest,
 )
-from scripts.candidate_preprod_migration_controller import TargetCreateRequest, TargetStartRequest
+from scripts.candidate_preprod_migration_controller import (
+    TargetApplicationStartRequest,
+    TargetCreateRequest,
+    TargetStartRequest,
+)
 from scripts.candidate_preprod_migration_docker import IsolatedDocker
 from scripts.candidate_preprod_migration_guards import MigrationGuardError
 from scripts.candidate_production_guards import (
@@ -74,6 +80,18 @@ class ComposeTargetRuntime:
         self._env_file = env_file
         self._created = False
         self._started = False
+        self._apps_created = False
+        self._orchestrator_started = False
+        self._apps_started = False
+        self._app_ids: dict[str, str] | None = None
+
+    @property
+    def secret_root(self) -> str:
+        return self._secret_root
+
+    @property
+    def expected_app_images(self) -> dict[str, tuple[str, str]]:
+        return bundle_app_images(verified_manifest(self._bundle_dir))
 
     def verify_environment(self, target: guards.TargetPolicy) -> None:
         """Refuse unless the env file is the one the approved policy names."""
@@ -155,3 +173,70 @@ class ComposeTargetRuntime:
         arm64 = self._verify_bundle(request)  # support scripts are read when the container starts
         guards.validate_target_platform(observed["containers"], manifest_digest=arm64)
         self._docker.text("start", request.container_id)
+
+    def create_target_applications(self, request: TargetApplicationStartRequest) -> None:
+        if self._apps_created:
+            raise MigrationGuardError("target application creation was already attempted")
+        self._apps_created = True
+        self._verify_bundle(request)
+        existing = self._docker.containers(f"label=com.docker.compose.project={EXPECTED_COMPOSE_PROJECT}")
+        unexpected = [
+            c for c in existing if (c["labels"] or {}).get("com.docker.compose.service") != "redis"
+        ]
+        if unexpected:
+            raise MigrationGuardError("target application containers already exist")
+        self._docker.text(
+            "compose", "--project-name", EXPECTED_COMPOSE_PROJECT,
+            "--project-directory", self._bundle_dir,
+            "--file", f"{self._bundle_dir}/{RELEASE_COMPOSE_FILE_NAME}",
+            "--env-file", self._env_file,
+            "create", "--pull", "never", "--no-build", "--no-recreate", "--no-deps",
+            *guards.WRITER_SERVICES,
+            timeout=_COMPOSE_TIMEOUT,
+        )  # fmt: skip
+        self._verify_env(request.compose_sha256, request.env_sha256, request.accepted_defaults)
+        services = guards.validate_target_app_containers(
+            target_project_containers(self._docker),
+            secret_root=self._secret_root,
+            expected_images=self.expected_app_images,
+            expected_status="created",
+        )
+        self._app_ids = {service: doc["id"] for service, doc in services.items()}
+
+    def start_target_orchestrator(self, request: TargetApplicationStartRequest) -> None:
+        if not self._apps_created or self._orchestrator_started or self._app_ids is None:
+            raise MigrationGuardError("target orchestrator cannot be started in this state")
+        self._orchestrator_started = True
+        self._verify_bundle(request)
+        services = guards.validate_target_app_containers(
+            target_project_containers(self._docker),
+            secret_root=self._secret_root,
+            expected_images=self.expected_app_images,
+            expected_status="created",
+        )
+        if {s: d["id"] for s, d in services.items()} != self._app_ids:
+            raise MigrationGuardError("target application container identities changed")
+        self._docker.text("start", self._app_ids["orchestrator"])
+
+    def start_target_applications(self, request: TargetApplicationStartRequest) -> None:
+        if not self._orchestrator_started or self._apps_started or self._app_ids is None:
+            raise MigrationGuardError("target applications cannot be started before orchestrator")
+        self._apps_started = True
+        self._verify_bundle(request)
+        services = guards.validate_target_app_containers(
+            target_project_containers(self._docker),
+            secret_root=self._secret_root,
+            expected_images=self.expected_app_images,
+            expected_status=None,
+        )
+        if {s: d["id"] for s, d in services.items()} != self._app_ids:
+            raise MigrationGuardError("target application container identities changed")
+        orch = services["orchestrator"]
+        if not (orch["running"] is True and orch["restarting"] is False and orch["paused"] is False):
+            raise MigrationGuardError("target orchestrator is not running")
+        for service in guards.WRITER_SERVICES:
+            if service == "orchestrator":
+                continue
+            if services[service]["status"] != "created":
+                raise MigrationGuardError(f"target {service} was already started")
+            self._docker.text("start", self._app_ids[service])

@@ -47,8 +47,16 @@ class Fakes:
     """One object standing in for every injected interface, with an ordered call log."""
 
     verifier_image = "docker.io/library/python@sha256:" + "ef" * 32
+    secret_root = "/synthetic/secrets"
 
     def __init__(self, harness: Harness) -> None:
+        self.expected_app_images = {
+            service: (
+                f"ghcr.io/tiny-robot-lab/tiny-agent-lab-{service}@sha256:{'cd' * 32}",
+                "sha256:" + "ab" * 32,
+            )
+            for service in guards.WRITER_SERVICES
+        }
         self.h = harness
         self.calls: list[str] = []
         self.seen: dict[str, tuple[str, bool]] = {}
@@ -166,6 +174,15 @@ class Fakes:
     def start_target_redis(self, request: controller.TargetStartRequest) -> None:
         self._act("start_target_redis")
         self.starts.append(request)
+
+    def create_target_applications(self, request: controller.TargetApplicationStartRequest) -> None:
+        self._act("create_target_applications")
+
+    def start_target_orchestrator(self, request: controller.TargetApplicationStartRequest) -> None:
+        self._act("start_target_orchestrator")
+
+    def start_target_applications(self, request: controller.TargetApplicationStartRequest) -> None:
+        self._act("start_target_applications")
 
     def run(self, request: controller.CopyRequest) -> int:
         self._act("mover")

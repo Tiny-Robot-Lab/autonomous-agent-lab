@@ -116,6 +116,14 @@ class TargetProcessCollector(Protocol):
     def redis_process(self, container_id: str) -> str: ...
 
 
+class TargetApplicationCollector(Protocol):
+    @property
+    def secret_root(self) -> str: ...
+    def target_redis_health(self, container_id: str) -> str: ...
+    def orchestrator_ready(self) -> str: ...
+    def target_application_validation(self, redis_container_id: str) -> str: ...
+
+
 class IndependentVerifier(Protocol):
     """Read-only judge, separate from the mover. No success flag is shared."""
 
@@ -134,6 +142,7 @@ class EvidenceProviders:
     bundle: BundleCollector
     process: TargetProcessCollector
     quiescence: QuiescenceObserver
+    applications: TargetApplicationCollector | None = None
 
 
 class MigrationActions(Protocol):
@@ -154,6 +163,16 @@ class MigrationActions(Protocol):
     def start_target_redis(self, request: TargetStartRequest) -> None:
         """Revalidate, then start exactly the named container. Never creates anything."""
         ...
+
+    def create_target_applications(self, request: TargetApplicationStartRequest) -> None: ...
+    def start_target_orchestrator(self, request: TargetApplicationStartRequest) -> None: ...
+    def start_target_applications(self, request: TargetApplicationStartRequest) -> None: ...
+
+    @property
+    def secret_root(self) -> str: ...
+
+    @property
+    def expected_app_images(self) -> Mapping[str, tuple[str, str]]: ...
 
 
 @dataclass(frozen=True)
@@ -184,6 +203,13 @@ class TargetStartRequest(TargetCreateRequest):
     container_id: str
     volume_name: str
     volume_created_at: str
+
+
+@dataclass(frozen=True)
+class TargetApplicationStartRequest(TargetCreateRequest):
+    """Approved candidate identities plus the running target Redis container."""
+
+    redis_container_id: str
 
 
 @dataclass(frozen=True)
@@ -386,6 +412,39 @@ class MigrationController:
                 )
             )
             session.record_target_process(redis_process=self._evidence.process.redis_process(target["container_id"]))
+
+    def start_applications(self) -> None:
+        """Assume target app write, start orchestrator then agents, and validate locally."""
+        session = self._session
+        applications = self._evidence.applications
+        if session is None:
+            raise MigrationGuardError("no live migration session; human review is required")
+        if applications is None:
+            raise MigrationGuardError("no target application collector configured")
+        with self._interrupt_on_failure():
+            if self._actions.secret_root != applications.secret_root:
+                raise MigrationGuardError("collector and runtime secret roots differ")
+            expected_images = self._actions.expected_app_images
+            record = self._lock()
+            target = record["target"]
+            session.assume_application_write(
+                maintenance=self._evidence.deployment.maintenance(),
+                writers_stopped=self._evidence.deployment.writers_stopped(),
+                redis_health=applications.target_redis_health(target["container_id"]),
+                target_inventory=self._evidence.inventory.target_inventory(),
+            )
+            app_request = TargetApplicationStartRequest(**_candidate(record), redis_container_id=target["container_id"])
+            self._actions.create_target_applications(app_request)
+            self._actions.start_target_orchestrator(app_request)
+            session.record_orchestrator_ready(readiness=applications.orchestrator_ready())
+            self._actions.start_target_applications(app_request)
+            session.record_target_applications(
+                validation=applications.target_application_validation(target["container_id"]),
+                redis_health=applications.target_redis_health(target["container_id"]),
+                target_inventory=self._evidence.inventory.target_inventory(),
+                secret_root=applications.secret_root,
+                expected_images=expected_images,
+            )
 
     def _lock(self) -> dict:
         record = authority.read_migration_lock(self._store)
