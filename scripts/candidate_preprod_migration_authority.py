@@ -103,6 +103,7 @@ class MutationAction(Enum):
     M2B_MIGRATION = "m2b-migration"
     RESTART_SUPPRESSION = "restart-suppression"
     RESTART_RESTORATION = "restart-restoration"
+    TARGET_SHUTDOWN = "target-shutdown"
     TARGET_VOLUME_REMOVAL = "target-volume-removal"
     INGRESS_RESTORATION = "ingress-restoration"
     ROLLBACK = "rollback"
@@ -341,7 +342,15 @@ AUTHORIZATION_KEYS = frozenset(
 
 
 # Recovery authorizations are also bound to the lock revision the human reviewed.
-REVISION_BOUND_ACTIONS = frozenset({MutationAction.RECOVERY_SESSION.value, MutationAction.RESTART_RESTORATION.value})
+REVISION_BOUND_ACTIONS = frozenset(
+    {
+        MutationAction.RECOVERY_SESSION.value,
+        MutationAction.RESTART_RESTORATION.value,
+        MutationAction.TARGET_SHUTDOWN.value,
+        MutationAction.TARGET_VOLUME_REMOVAL.value,
+        MutationAction.ROLLBACK.value,
+    }
+)
 
 
 def validate_authorization_record(document: Any) -> Mapping[str, Any]:
@@ -962,6 +971,32 @@ class RestorationPlan:
     container_ids: Mapping[str, str]
 
 
+@dataclass(frozen=True)
+class TargetShutdownPlan:
+    """What one consumed TARGET_SHUTDOWN authorization allows."""
+
+    migration_id: str
+    container_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TargetRemovalPlan:
+    """What one consumed TARGET_VOLUME_REMOVAL authorization allows."""
+
+    migration_id: str
+    volume_name: str
+    container_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OldStackRestartPlan:
+    """What one consumed ROLLBACK authorization allows."""
+
+    migration_id: str
+    container_ids: Mapping[str, str]
+    original_restart_policies: Mapping[str, str]
+
+
 class RecoverySession:
     """An interrupted lock, reopened for human-governed recovery.
 
@@ -983,6 +1018,12 @@ class RecoverySession:
         self._finding: guards.RecoveryFinding | None = None
         self._before: Any = None
         self._restoration_used = False
+        self._target_shutdown_used = False
+        self._target_shutdown_pending = False
+        self._target_removal_used = False
+        self._target_removal_pending = False
+        self._rollback_used = False
+        self._rollback_pending = False
 
     def close(self) -> None:
         if self._guard_fd is not None:
@@ -1159,6 +1200,153 @@ class RecoverySession:
             self._record("restoration-verified", {"observation": observation}, [digest])
         except BaseException as failure:
             self.refuse("verify-restoration", failure)
+            raise
+
+    def authorize_target_shutdown(
+        self, *, authorization: AuthorizationReference, observation: str
+    ) -> TargetShutdownPlan:
+        """Consume TARGET_SHUTDOWN authorization for eligible Classes B-D."""
+        try:
+            _fail(self._finding is not None, "target shutdown requires reconciliation in this session")
+            _fail(not self._target_shutdown_used, "target shutdown was already authorized in this session")
+            self._target_shutdown_used = True
+            record = self._lock()
+            now = _read_clock(self._clock)
+            auth, auth_digest = _load_bound(store=self._store, reference=authorization, action=MutationAction.TARGET_SHUTDOWN, record=record, now=now)
+            payload, digest = self._observed(record, observation, "recovery-observation", now)
+            container_ids = guards.validate_target_shutdown_eligible(record, payload, self._finding)
+            _consume(self._store, auth, auth_digest, now)
+            plan = TargetShutdownPlan(record["migration_id"], tuple(container_ids))
+            self._record(
+                "target-shutdown-authorized",
+                {
+                    "shutdown_authorization_id": auth["authorization_id"],
+                    "container_ids": list(plan.container_ids),
+                    "observation": observation,
+                },
+                [digest],
+                authorization_ids=[*record["authorization_ids"], auth["authorization_id"]],
+            )
+            self._target_shutdown_pending = True
+        except BaseException as failure:
+            self.refuse("authorize-target-shutdown", failure)
+            raise
+        return plan
+
+    def record_target_shutdown(self, *, observation: str) -> None:
+        try:
+            _fail(self._target_shutdown_pending, "no target shutdown was authorized")
+            self._target_shutdown_pending = False
+            record = self._lock()
+            payload, digest = self._observed(record, observation, "recovery-observation", _read_clock(self._clock))
+            guards.validate_target_shutdown_verified(payload)
+            self._record("target-shutdown-verified", {"observation": observation}, [digest])
+        except BaseException as failure:
+            self.refuse("verify-target-shutdown", failure)
+            raise
+
+    def authorize_target_removal(
+        self, *, authorization: AuthorizationReference, observation: str, source_inventory: str
+    ) -> TargetRemovalPlan:
+        """Consume TARGET_VOLUME_REMOVAL authorization for eligible Classes C/D."""
+        try:
+            _fail(self._finding is not None, "target removal requires reconciliation in this session")
+            _fail(not self._target_removal_used, "target removal was already authorized in this session")
+            self._target_removal_used = True
+            record = self._lock()
+            now = _read_clock(self._clock)
+            auth, auth_digest = _load_bound(
+                self._store, authorization, MutationAction.TARGET_VOLUME_REMOVAL, record, now
+            )
+            payload, digest = self._observed(record, observation, "recovery-observation", now)
+            inv, inv_digest = self._observed(record, source_inventory, "source-inventory", now)
+            source_digest = guards.validate_topology(inv, parse_policy(record["policy"]).guard.topology).digest
+            volume_name, container_ids = guards.validate_target_removable(
+                record, payload, self._finding, source_digest
+            )
+            _consume(self._store, auth, auth_digest, now)
+            plan = TargetRemovalPlan(record["migration_id"], volume_name, tuple(container_ids))
+            self._record(
+                "target-removal-authorized",
+                {
+                    "removal_authorization_id": auth["authorization_id"],
+                    "volume_name": plan.volume_name,
+                    "container_ids": list(plan.container_ids),
+                    "observation": observation,
+                    "source_inventory": source_inventory,
+                },
+                [digest, inv_digest],
+                authorization_ids=[*record["authorization_ids"], auth["authorization_id"]],
+            )
+            self._target_removal_pending = True
+        except BaseException as failure:
+            self.refuse("authorize-target-removal", failure)
+            raise
+        return plan
+
+    def record_target_removal(self, *, observation: str) -> None:
+        try:
+            _fail(self._target_removal_pending, "no target removal was authorized")
+            self._target_removal_pending = False
+            record = self._lock()
+            payload, digest = self._observed(record, observation, "recovery-observation", _read_clock(self._clock))
+            guards.validate_target_removed(record, payload)
+            self._record("target-removal-verified", {"observation": observation}, [digest])
+        except BaseException as failure:
+            self.refuse("verify-target-removal", failure)
+            raise
+
+    def authorize_old_stack_restart(
+        self, *, authorization: AuthorizationReference, observation: str, source_inventory: str | None
+    ) -> OldStackRestartPlan:
+        """Consume ROLLBACK authorization to restart the 6 pinned old containers (Classes B-D)."""
+        try:
+            _fail(self._finding is not None, "old-stack restart requires reconciliation in this session")
+            _fail(not self._rollback_used, "old-stack restart was already authorized in this session")
+            self._rollback_used = True
+            record = self._lock()
+            now = _read_clock(self._clock)
+            auth, auth_digest = _load_bound(self._store, authorization, MutationAction.ROLLBACK, record, now)
+            payload, digest = self._observed(record, observation, "recovery-observation", now)
+            digests, source_digest = [digest], None
+            if source_inventory is not None:
+                inv, inv_digest = self._observed(record, source_inventory, "source-inventory", now)
+                source_digest = guards.validate_topology(inv, parse_policy(record["policy"]).guard.topology).digest
+                digests.append(inv_digest)
+            guards.validate_rollback_restartable(record, payload, self._finding, source_digest)
+            _consume(self._store, auth, auth_digest, now)
+            plan = OldStackRestartPlan(
+                record["migration_id"],
+                dict(record["original_container_ids"]),
+                dict(record["original_restart_policies"]),
+            )
+            self._record(
+                "old-stack-restart-authorized",
+                {
+                    "rollback_authorization_id": auth["authorization_id"],
+                    "container_ids": dict(plan.container_ids),
+                    "observation": observation,
+                    "source_inventory": source_inventory,
+                },
+                digests,
+                authorization_ids=[*record["authorization_ids"], auth["authorization_id"]],
+            )
+            self._rollback_pending = True
+        except BaseException as failure:
+            self.refuse("authorize-old-stack-restart", failure)
+            raise
+        return plan
+
+    def record_old_stack_restart(self, *, observation: str) -> None:
+        try:
+            _fail(self._rollback_pending, "no old-stack restart was authorized")
+            self._rollback_pending = False
+            record = self._lock()
+            payload, digest = self._observed(record, observation, "recovery-observation", _read_clock(self._clock))
+            guards.validate_old_stack_restarted(record, payload)
+            self._record("old-stack-restart-verified", {"observation": observation}, [digest])
+        except BaseException as failure:
+            self.refuse("verify-old-stack-restart", failure)
             raise
 
 

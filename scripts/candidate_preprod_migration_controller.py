@@ -489,14 +489,14 @@ class RestorationActions(Protocol):
     def restore_restart_policies(self, plan: authority.RestorationPlan) -> None: ...
 
 
-class RecoveryController:
-    """One recovery session: reopen, reconcile, then optionally restore.
+class RollbackActions(Protocol):
+    def stop_target_containers(self, plan: authority.TargetShutdownPlan) -> None: ...
+    def remove_target_resources(self, plan: authority.TargetRemovalPlan) -> None: ...
+    def start_old_stack(self, plan: authority.OldStackRestartPlan) -> None: ...
 
-    The caller invokes each step, so that a human can read the recorded
-    reconciliation and only then issue the restoration authorization. No step
-    starts, stops, copies, removes, or retries anything, and nothing here makes
-    a rollback happen.
-    """
+
+class RecoveryController:
+    """One recovery session: reopen, reconcile, and human-authorized recovery actions."""
 
     def __init__(
         self,
@@ -506,12 +506,14 @@ class RecoveryController:
         observer: RecoveryObserver,
         inventory: SourceInventoryCollector,
         actions: RestorationActions,
+        rollback_actions: RollbackActions | None = None,
     ) -> None:
         self._store = controller_store(authority_dir)
         self._clock = clock
         self._observer = observer
         self._inventory = inventory
         self._actions = actions
+        self._rollback_actions = rollback_actions
         self._session: authority.RecoverySession | None = None
         self._attempted = False
 
@@ -564,3 +566,42 @@ class RecoveryController:
             )
             self._actions.restore_restart_policies(plan)
             session.record_restoration(observation=self._observer.recovery_state())
+
+    def _require_rollback_actions(self) -> RollbackActions:
+        if self._rollback_actions is None:
+            raise MigrationGuardError("no rollback actions configured")
+        return self._rollback_actions
+
+    def stop_target(self, authorization: authority.AuthorizationReference) -> None:
+        with self._recorded("target-shutdown") as session:
+            actions = self._require_rollback_actions()
+            plan = session.authorize_target_shutdown(
+                authorization=authorization, observation=self._observer.recovery_state()
+            )
+            actions.stop_target_containers(plan)
+            session.record_target_shutdown(observation=self._observer.recovery_state())
+
+    def remove_target(self, authorization: authority.AuthorizationReference) -> None:
+        with self._recorded("target-removal") as session:
+            actions = self._require_rollback_actions()
+            plan = session.authorize_target_removal(
+                authorization=authorization,
+                observation=self._observer.recovery_state(),
+                source_inventory=self._inventory.source_inventory(),
+            )
+            actions.remove_target_resources(plan)
+            session.record_target_removal(observation=self._observer.recovery_state())
+
+    def restart_old_stack(self, authorization: authority.AuthorizationReference) -> None:
+        with self._recorded("old-stack-restart") as session:
+            actions = self._require_rollback_actions()
+            record = authority.read_migration_lock(self._store)
+            baseline = record is not None and record["source_digest"] is not None
+            inventory = self._inventory.source_inventory() if baseline else None
+            plan = session.authorize_old_stack_restart(
+                authorization=authorization,
+                observation=self._observer.recovery_state(),
+                source_inventory=inventory,
+            )
+            actions.start_old_stack(plan)
+            session.record_old_stack_restart(observation=self._observer.recovery_state())

@@ -1143,3 +1143,113 @@ def validate_target_applications(
             c["running"] is True and c["restarting"] is False and c["paused"] is False,
             f"target {name} is not running cleanly",
         )
+
+
+# --- Human-governed rollback execution guards (M2B-P2c) ----------------------
+
+
+def _require_eligible_finding(finding: RecoveryFinding, allowed_classes: tuple[str, ...], action: str) -> None:
+    _require(
+        finding.eligible_for_review is True and finding.rollback_class in allowed_classes and not finding.refusals,
+        f"{action} is not eligible for this rollback class",
+    )
+
+
+def validate_target_shutdown_eligible(
+    lock: Mapping[str, Any], evidence: Any, finding: RecoveryFinding
+) -> list[str]:
+    """Eligible B-D target shutdown: return container IDs in safe stop order."""
+    _require_eligible_finding(finding, ("B", "C", "D"), "target shutdown")
+    seen = _recovery_observation(evidence)
+    _require(not _rebooted_since(seen, lock["created_at"]), "the host rebooted; human review is required")
+    _require(bool(seen["target_containers"]), "no target containers exist to stop")
+    order = ("analysis-agent", "research-agent-2", "research-agent", "worker", "orchestrator", "redis")
+    rank = {name: idx for idx, name in enumerate(order)}
+    ordered = sorted(seen["target_containers"], key=lambda c: (rank.get(c["service"], len(rank)), c["id"]))
+    return [c["id"] for c in ordered]
+
+
+def validate_target_shutdown_verified(evidence: Any) -> None:
+    seen = _recovery_observation(evidence)
+    _require(
+        all(_is_down(c) for c in seen["target_containers"]) and seen["target_attachers"] == [],
+        "target containers or attachers remain active",
+    )
+
+
+def validate_target_removable(
+    lock: Mapping[str, Any], evidence: Any, finding: RecoveryFinding, source_digest: str | None
+) -> tuple[str, list[str]]:
+    """Class C/D only: verify target volume identity, inactivity, and source continuity."""
+    _require_eligible_finding(finding, ("C", "D"), "target volume removal")
+    recorded = lock["target"]
+    _require(recorded is not None, "no recorded target volume")
+    volume_name = recorded["volume_name"]
+    _require(
+        volume_name == EXPECTED_RESOLVED_REDIS_VOLUME and volume_name != lock["source"]["volume_name"],
+        "target volume identity is invalid for removal",
+    )
+    seen = _recovery_observation(evidence)
+    _require(not _rebooted_since(seen, lock["created_at"]), "the host rebooted; human review is required")
+    _require(
+        lock["source_digest"] is not None and source_digest == lock["source_digest"],
+        "the source is not proven unchanged",
+    )
+    validate_target_shutdown_verified(seen)
+    volume = seen["target_volume"]
+    _require(
+        isinstance(volume, Mapping)
+        and volume.get("name") == volume_name
+        and volume.get("created_at") == recorded["volume_created_at"],
+        "the recorded target volume is missing or replaced",
+    )
+    return volume_name, [c["id"] for c in seen["target_containers"]]
+
+
+def validate_target_removed(lock: Mapping[str, Any], evidence: Any) -> None:
+    seen = _recovery_observation(evidence)
+    _require(seen["target_volume"] is None, "target volume still exists")
+    _require(seen["target_containers"] == [], "target containers still exist")
+    _require(seen["target_attachers"] == [], "target volume attachers still exist")
+    validate_source_identity(seen["source_volume"], SourceIdentity(**lock["source"]))
+
+
+def validate_rollback_restartable(
+    lock: Mapping[str, Any], evidence: Any, finding: RecoveryFinding, source_digest: str | None
+) -> None:
+    """Classes B-D: verify source authority, mutual exclusion, and old-stack posture."""
+    _require_eligible_finding(finding, ("B", "C", "D"), "old-stack restart")
+    policies, ids = lock["original_restart_policies"], lock["original_container_ids"]
+    _require(policies is not None and ids is not None, "no original container identities are recorded")
+    seen = _recovery_observation(evidence)
+    _require(not _rebooted_since(seen, lock["created_at"]), "the host rebooted; human review is required")
+    validate_source_identity(seen["source_volume"], SourceIdentity(**lock["source"]))
+    if finding.rollback_class == "B":
+        _require(
+            seen["target_volume"] is None and seen["target_containers"] == [],
+            "unexpected target resources exist in class B",
+        )
+    if finding.rollback_class in ("C", "D"):
+        _require(
+            lock["source_digest"] is not None and source_digest == lock["source_digest"],
+            "the source is not proven unchanged",
+        )
+    validate_target_shutdown_verified(seen)
+    for name, service in seen["old_services"].items():
+        _require(service["container_id"] == ids[name], f"{name} is not the recorded container")
+        _require(service["restarting"] is False and service["paused"] is False, f"{name} is restarting or paused")
+        _require(service["restart_policy"] in ("no", policies[name]), f"{name} has an unexplained restart policy")
+
+
+def validate_old_stack_restarted(lock: Mapping[str, Any], evidence: Any) -> None:
+    seen = _recovery_observation(evidence)
+    validate_target_shutdown_verified(seen)
+    policies, ids = lock["original_restart_policies"], lock["original_container_ids"]
+    _require(policies is not None and ids is not None, "no original container identities are recorded")
+    for name, service in seen["old_services"].items():
+        _require(service["container_id"] == ids[name], f"{name} is not the recorded container")
+        _require(
+            service["running"] is True and service["restarting"] is False and service["paused"] is False,
+            f"{name} is not running cleanly",
+        )
+        _require(service["restart_policy"] in ("no", policies[name]), f"{name} has an unexplained restart policy")
