@@ -288,3 +288,68 @@ def test_the_lock_holds_the_digest_and_no_env_value(harness: Harness, world: Sim
     records = "".join(p.read_text(errors="replace") for p in harness.path.rglob("*") if p.is_file())
     assert CANARY not in records
     assert harness.on_disk()["policy"]["target"]["env_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# --- M2A read-only preflight ----------------------------------------------------
+
+
+def test_preflight_reports_digest_and_defaulted_variable_names_read_only(root: Path) -> None:
+    compose = (
+        b"secret: ${TINY_AGENT_LAB_REDIS_SECRET_ROOT:?required}/a\n"
+        b"outer: ${OUTER:-${INNER:-x}}\n"
+        b"explicit: ${EXPLICIT:-${UNUSED_NESTED:-y}}\n"
+    )
+    path = _write(root, f"{BASE}EXPLICIT={CANARY}\n")
+    before_bytes = path.read_bytes()
+
+    result = env.preflight_env_file(
+        str(path),
+        uid=os.getuid(),
+        gid=os.getgid(),
+        compose=compose,
+        secret_root=SECRET_ROOT,
+    )
+
+    assert result.env_sha256 == hashlib.sha256(before_bytes).hexdigest()
+    assert result.defaulted_variables == ("INNER", "OUTER")
+    assert path.read_bytes() == before_bytes
+    assert list(root.iterdir()) == [path]
+
+    env.verify_env_file(
+        str(path),
+        uid=os.getuid(),
+        gid=os.getgid(),
+        approved_sha256=result.env_sha256,
+        compose=compose,
+        secret_root=SECRET_ROOT,
+        accepted_defaults=frozenset(result.defaulted_variables),
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "mode", "message"),
+    [
+        (f"{BASE}MODE=live\n", 0o644, "not trusted"),
+        (f"{BASE}COMPOSE_PROJECT_NAME={CANARY}\n", 0o600, "must not set COMPOSE_PROJECT_NAME"),
+        (f"{BASE}DOCKER_HOST={CANARY}\n", 0o600, "must not set DOCKER_HOST"),
+        ("MODE=live\n", 0o600, "secret root"),
+        (BASE, 0o600, None),
+    ],
+    ids=["mode", "compose-var", "docker-var", "missing-root", "missing-required"],
+)
+def test_preflight_refuses_untrusted_or_invalid_env_without_secret_echo(
+    root: Path, text: str, mode: int, message: str | None
+) -> None:
+    compose = COMPOSE if message is not None else b"a: ${REQ:?required}\n"
+    expected = message or "must set REQ"
+    path = _write(root, text, mode=mode)
+
+    with pytest.raises(guards.MigrationGuardError, match=expected) as caught:
+        env.preflight_env_file(
+            str(path),
+            uid=os.getuid(),
+            gid=os.getgid(),
+            compose=compose,
+            secret_root=SECRET_ROOT,
+        )
+    assert CANARY not in str(caught.value)
