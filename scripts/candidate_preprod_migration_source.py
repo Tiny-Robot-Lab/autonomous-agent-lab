@@ -21,7 +21,7 @@ import json
 from typing import Any
 
 from scripts import candidate_preprod_migration_guards as guards
-from scripts.candidate_preprod_migration_authority import RestorationPlan
+from scripts.candidate_preprod_migration_authority import OldStackRestartPlan, RestorationPlan
 from scripts.candidate_preprod_migration_collectors import (
     EvidenceSink,
     MigrationScope,
@@ -67,6 +67,7 @@ class OldStackRuntime:
         self._orchestrator_stopped = False
         self._agents_attempted = False
         self._restoration_attempted = False
+        self._old_start_attempted = False
 
     def _observe(self) -> dict[str, dict[str, Any]]:
         services = old_services(self._docker, self._scope)
@@ -187,6 +188,37 @@ class OldStackRuntime:
                 failure.add_note("the restoration record could not be written")
             raise
         self._sink.preserve("restart-restoration", {**record, "outcome": "restored"})
+
+    def start_old_stack(self, plan: OldStackRestartPlan) -> None:
+        """Start only the 6 pinned old containers (redis first), under strict mutual exclusion."""
+        if self._old_start_attempted:
+            raise MigrationGuardError("old-stack restart was already attempted")
+        self._old_start_attempted = True
+        if plan.migration_id != self._scope.migration_id:
+            raise MigrationGuardError("old-stack restart belongs to another migration")
+        if set(plan.container_ids) != set(guards.OLD_SERVICES):
+            raise MigrationGuardError("the restart plan does not name the six old containers")
+        services = self._observe()
+        if {name: c["id"] for name, c in services.items()} != dict(plan.container_ids):
+            raise MigrationGuardError("an old container is not the one that was authorized")
+        self._ids = dict(plan.container_ids)
+        for name in guards.OLD_SERVICES:
+            if target_containers_active(self._docker, self._scope.target_volume):
+                raise MigrationGuardError("target containers are active; refusing old-stack start")
+            cid = self._ids[name]
+            if not _up(services[name]):
+                self._docker.text("start", cid)
+                services = self._observe()
+                if not _up(services[name]):
+                    self._sink.preserve(
+                        "old-stack-restart",
+                        {"service": name, "container_id": cid, "outcome": "failed"},
+                    )
+                    raise MigrationGuardError(f"old {name} did not start cleanly")
+            self._sink.preserve(
+                "old-stack-restart",
+                {"service": name, "container_id": cid, "outcome": "started"},
+            )
 
     def _stop(self, name: str) -> None:
         """One signal, one bounded stop, and a durable record of how it ended."""

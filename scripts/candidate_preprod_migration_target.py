@@ -27,12 +27,15 @@ from pathlib import Path, PurePosixPath
 from scripts import candidate_preprod_migration_env as env
 from scripts import candidate_preprod_migration_guards as guards
 from scripts.candidate_manifest import RELEASE_COMPOSE_FILE_NAME
+from scripts.candidate_preprod_migration_authority import TargetRemovalPlan, TargetShutdownPlan
 from scripts.candidate_preprod_migration_collectors import (
+    active_attachers,
     bundle_app_images,
     bundle_identities,
     canonical_directory,
     require_process_access,
     target_containers,
+    target_containers_active,
     target_observation,
     target_project_containers,
     verified_manifest,
@@ -240,3 +243,37 @@ class ComposeTargetRuntime:
             if services[service]["status"] != "created":
                 raise MigrationGuardError(f"target {service} was already started")
             self._docker.text("start", self._app_ids[service])
+
+    def stop_target_containers(self, plan: TargetShutdownPlan) -> None:
+        """Stop only the planned target containers in order; never touches old stack."""
+        known = {
+            c["id"]: c
+            for c in self._docker.containers(f"label=com.docker.compose.project={EXPECTED_COMPOSE_PROJECT}")
+        }
+        for cid in plan.container_ids:
+            container = known.get(cid)
+            if container is None:
+                raise MigrationGuardError("planned target container is missing")
+            if container["running"] or container["restarting"] or container["paused"]:
+                self._docker.text("stop", "-t", "30", cid, timeout=60)
+        if target_containers_active(self._docker, EXPECTED_RESOLVED_REDIS_VOLUME):
+            raise MigrationGuardError("target containers remain active after shutdown")
+
+    def remove_target_resources(self, plan: TargetRemovalPlan) -> None:
+        """Remove only stopped target containers and the target Redis volume."""
+        if plan.volume_name != EXPECTED_RESOLVED_REDIS_VOLUME:
+            raise MigrationGuardError("refusing to remove non-target volume")
+        if target_containers_active(self._docker, plan.volume_name) or active_attachers(
+            self._docker, plan.volume_name
+        ):
+            raise MigrationGuardError("target containers or attachers are still active")
+        known = {
+            c["id"]
+            for c in self._docker.containers(f"label=com.docker.compose.project={EXPECTED_COMPOSE_PROJECT}")
+        }
+        for cid in plan.container_ids:
+            if cid not in known:
+                raise MigrationGuardError("planned target container is missing")
+            self._docker.text("rm", cid)
+        if plan.volume_name in self._docker.volume_names():
+            self._docker.text("volume", "rm", plan.volume_name)
