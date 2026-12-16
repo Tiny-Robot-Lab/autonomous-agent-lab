@@ -20,9 +20,13 @@ import hmac
 import os
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 
-from scripts import candidate_preprod_recovery as recovery
 from scripts import tiny_agent_lab_preprod_recovery_helper as helper
+from scripts.candidate_preprod_env_allowlist import (
+    _ENV_ALLOWLIST_DEFAULTS,
+    _ENV_ALLOWLIST_INHERITED,
+)
 from scripts.candidate_preprod_migration_guards import MigrationGuardError
 
 SECRET_ROOT_KEY = "TINY_AGENT_LAB_REDIS_SECRET_ROOT"
@@ -116,18 +120,70 @@ def _require_values(references: list, values: dict[str, str], accepted_defaults:
         _require_values(inner, values, accepted_defaults)
 
 
-def _require_explicit(compose: str, values: dict[str, str], accepted_defaults: frozenset[str]) -> None:
+def _parse_compose_references(compose: bytes) -> list[tuple[str, str, list]]:
+    try:
+        text = compose.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MigrationGuardError("Compose file is not UTF-8") from exc
+    references, _ = _references(text.replace("$$", ""))
+    process_names = {*_ENV_ALLOWLIST_DEFAULTS, *_ENV_ALLOWLIST_INHERITED}
+    for name, _operator in _names(references):
+        _require(name not in process_names, f"Compose would take {name} from the process environment")
+    return references
+
+
+def _require_explicit(references: list, values: dict[str, str], accepted_defaults: frozenset[str]) -> None:
     """Every Compose substitution comes from the file or from an accepted default.
 
     A nested default is looked at only when the variable around it is unset.
     """
-    references, _ = _references(compose.replace("$$", ""))
-    process_names = {*recovery._ENV_ALLOWLIST_DEFAULTS, *recovery._ENV_ALLOWLIST_INHERITED}
-    for name, _operator in _names(references):
-        _require(name not in process_names, f"Compose would take {name} from the process environment")
     defaultable = {name for name, operator in _names(references) if operator not in (":?", "?")}
     _require(accepted_defaults <= defaultable, "an accepted default is not one the Compose file has")
     _require_values(references, values, accepted_defaults)
+
+
+def _collect_defaulted(references: list, values: dict[str, str], found: set[str]) -> None:
+    for name, operator, inner in references:
+        if operator in (":?", "?"):
+            _require(name in values and (operator == "?" or bool(values[name])), f"env file must set {name}")
+            continue
+        if values.get(name) if operator == ":-" else name in values:
+            continue
+        found.add(name)
+        _collect_defaulted(inner, values, found)
+
+
+@dataclass(frozen=True)
+class EnvPreflightResult:
+    """Read-only M2A preflight result for an operator env file.
+
+    ``env_sha256`` is computed from a secret-bearing file; keep it out of
+    public outputs. ``defaulted_variables`` lists variable names only.
+    """
+
+    env_sha256: str
+    defaulted_variables: tuple[str, ...]
+
+
+def preflight_env_file(
+    path: str,
+    *,
+    uid: int,
+    gid: int,
+    compose: bytes,
+    secret_root: str,
+) -> EnvPreflightResult:
+    """Validate an env file read-only for M2A preflight without approving defaults."""
+    raw = _read(path, uid=uid, gid=gid)
+    values = _parse(raw)
+    _require(values.get(SECRET_ROOT_KEY) == secret_root, "env file does not name the approved secret root")
+    references = _parse_compose_references(compose)
+    defaulted: set[str] = set()
+    _collect_defaulted(references, values, defaulted)
+    return EnvPreflightResult(
+        env_sha256=hashlib.sha256(raw).hexdigest(),
+        defaulted_variables=tuple(sorted(defaulted)),
+    )
 
 
 def verify_env_file(
@@ -148,8 +204,4 @@ def verify_env_file(
     )
     values = _parse(raw)
     _require(values.get(SECRET_ROOT_KEY) == secret_root, "env file does not name the approved secret root")
-    try:
-        text = compose.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise MigrationGuardError("Compose file is not UTF-8") from exc
-    _require_explicit(text, values, accepted_defaults)
+    _require_explicit(_parse_compose_references(compose), values, accepted_defaults)

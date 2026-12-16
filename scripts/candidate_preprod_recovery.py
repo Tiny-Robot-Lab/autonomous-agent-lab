@@ -108,6 +108,11 @@ from scripts.candidate_manifest import (
 from scripts.candidate_manifest import (
     validate_hex64 as validate_authoritative_hex64,
 )
+from scripts.candidate_preprod_env_allowlist import (
+    _ENV_ALLOWLIST_DEFAULTS,
+    _ENV_ALLOWLIST_INHERITED,
+    _ENV_ALLOWLIST_KEYS,
+)
 from scripts.candidate_production_guards import (
     EXPECTED_COMPOSE_PROJECT,
     EXPECTED_RESOLVED_NETWORK,
@@ -1893,13 +1898,6 @@ HELPER_SOURCE_SHA256 = hashlib.sha256(HELPER_SOURCE_BYTES).hexdigest()
 
 # --- Controlled subprocess environment (F13) --------------------------------
 
-_ENV_ALLOWLIST_DEFAULTS = {
-    "LANG": "C.UTF-8",
-    "LC_ALL": "C.UTF-8",
-    "TZ": "UTC0",
-}
-_ENV_ALLOWLIST_INHERITED = ("PATH", "HOME")
-_ENV_ALLOWLIST_KEYS = frozenset([*_ENV_ALLOWLIST_DEFAULTS, *_ENV_ALLOWLIST_INHERITED])
 _ENV_FALLBACK_PATH = "/usr/bin:/bin"
 
 
