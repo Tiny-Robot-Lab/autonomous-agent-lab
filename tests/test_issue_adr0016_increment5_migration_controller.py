@@ -18,6 +18,7 @@ import pytest
 from scripts import candidate_preprod_migration_authority as auth
 from scripts import candidate_preprod_migration_controller as controller
 from scripts import candidate_preprod_migration_guards as guards
+from scripts import candidate_preprod_migration_mover as mover
 from tests.test_issue_adr0016_increment5_migration_authority import (
     BUNDLE,
     CONTAINER_ID,
@@ -44,6 +45,8 @@ Action = auth.MutationAction
 
 class Fakes:
     """One object standing in for every injected interface, with an ordered call log."""
+
+    verifier_image = "docker.io/library/python@sha256:" + "ef" * 32
 
     def __init__(self, harness: Harness) -> None:
         self.h = harness
@@ -222,7 +225,11 @@ def test_representative_workflow_orders_every_durable_boundary(harness: Harness)
     assert order("mover") < order("verdict")
     assert fakes.requests == [
         controller.CopyRequest(
-            "mig-synthetic-1", SOURCE["volume_name"], "autonomous-agent-lab_redis_data", fakes.created
+            "mig-synthetic-1",
+            SOURCE["volume_name"],
+            "autonomous-agent-lab_redis_data",
+            fakes.created,
+            mover_image=mover.MOVER_IMAGE,
         )
     ]
     assert [start.container_id for start in fakes.starts] == [CONTAINER_ID]

@@ -198,19 +198,26 @@ WP0_PROVISIONAL_CAPACITY = CapacityPolicy(
 
 @dataclass(frozen=True)
 class TargetPolicy:
-    """The approved candidate Redis image, Compose file, and env file binding.
+    """The approved candidate Redis image, Compose file, and env/tool bindings.
 
-    ``env_sha256`` and ``accepted_defaults`` come together. Both are absent only
-    in policies written before they existed, which cannot begin a migration.
+    ``env_sha256`` and ``accepted_defaults`` come together; ``mover_image`` and
+    ``verifier_image`` come together. Absent pairs exist only in legacy policies
+    written before they existed, which cannot begin a migration.
     """
 
     redis_image: str
     compose_sha256: str
     env_sha256: str | None = None
     accepted_defaults: tuple[str, ...] | None = None
+    mover_image: str | None = None
+    verifier_image: str | None = None
 
     def __post_init__(self) -> None:
         _require((self.env_sha256 is None) == (self.accepted_defaults is None), "env file binding is incomplete")
+        _require(
+            (self.mover_image is None) == (self.verifier_image is None),
+            "mover/verifier image binding is incomplete",
+        )
         if self.env_sha256 is not None:
             _candidate_field(validate_hex64, self.env_sha256, field="env file sha256")
             names = self.accepted_defaults
@@ -221,6 +228,15 @@ class TargetPolicy:
                 "accepted defaults must be distinct variable names",
             )
             object.__setattr__(self, "accepted_defaults", tuple(names))
+        if self.mover_image is not None:
+            _require(
+                isinstance(self.mover_image, str) and bool(_PINNED_IMAGE_RE.fullmatch(self.mover_image)),
+                "mover image must be pinned by sha256 digest",
+            )
+            _require(
+                isinstance(self.verifier_image, str) and bool(_PINNED_IMAGE_RE.fullmatch(self.verifier_image)),
+                "verifier image must be pinned by sha256 digest",
+            )
         _require(
             isinstance(self.redis_image, str) and bool(_PINNED_IMAGE_RE.fullmatch(self.redis_image)),
             "target redis image must be pinned by sha256 digest",
