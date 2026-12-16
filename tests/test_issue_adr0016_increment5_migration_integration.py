@@ -419,6 +419,15 @@ class Actions:
         self.verify_environment = runtime.verify_environment
         self.create_target_volume = runtime.create_target_volume
         self.start_target_redis = runtime.start_target_redis
+        self.create_target_applications = runtime.create_target_applications
+        self.start_target_orchestrator = runtime.start_target_orchestrator
+        self.start_target_applications = runtime.start_target_applications
+        self.secret_root = runtime.secret_root
+        self._runtime = runtime
+
+    @property
+    def expected_app_images(self) -> dict[str, tuple[str, str]]:
+        return self._runtime.expected_app_images
 
 
 @pytest.fixture

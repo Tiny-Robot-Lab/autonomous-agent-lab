@@ -889,6 +889,7 @@ def judge_recovery(lock: Mapping[str, Any], evidence: Any, source_digest: str | 
         "REDIS_COPY_STARTED": "C",
         "REDIS_COPY_COMPLETE": "D",
         "TARGET_REDIS_WRITE_ASSUMED": "E",
+        "TARGET_APPLICATION_WRITE_ASSUMED": "F",
     }.get(reached)
     # By application service name: a tool container left on the target is not the application.
     if any(
@@ -986,3 +987,159 @@ def validate_restored(lock: Mapping[str, Any], before: Any, after: Any) -> None:
     for name, service in later.items():
         _require(service["restart_policy"] == lock["original_restart_policies"][name], f"{name} was not restored")
         _require(not service["running"] or earlier[name]["running"], f"{name} was started during restoration")
+
+
+# --- Target Redis health, ordered app startup, and local validation --------
+
+
+def validate_target_redis_health(observed: Any, *, container_id: str) -> None:
+    """Target Redis is healthy, un-restarted, un-paused, and AOF-enabled."""
+    doc = _closed(
+        observed,
+        {
+            "container_id",
+            "running",
+            "restarting",
+            "paused",
+            "health_status",
+            "restart_count",
+            "aof_enabled",
+        },
+        "target redis health evidence",
+    )
+    _require(doc["container_id"] == container_id, "target redis health is for another container")
+    _require(
+        doc["running"] is True and doc["restarting"] is False and doc["paused"] is False,
+        "target redis is not running cleanly",
+    )
+    _require(doc["health_status"] == "healthy", "target redis is not healthy")
+    _require(type(doc["restart_count"]) is int and doc["restart_count"] == 0, "target redis restarted")
+    _require(doc["aof_enabled"] is True, "target redis AOF persistence is not enabled")
+
+
+def validate_orchestrator_ready(observed: Any) -> None:
+    """Collector-bound orchestrator readiness: Docker healthy + local /health ok."""
+    doc = _closed(
+        observed,
+        {
+            "container_id",
+            "running",
+            "restarting",
+            "paused",
+            "health_status",
+            "restart_count",
+            "http_status",
+            "health_payload_status",
+        },
+        "target orchestrator readiness evidence",
+    )
+    _require(
+        isinstance(doc["container_id"], str) and bool(_CONTAINER_ID_RE.fullmatch(doc["container_id"])),
+        "orchestrator container id is invalid",
+    )
+    _require(
+        doc["running"] is True and doc["restarting"] is False and doc["paused"] is False,
+        "target orchestrator is not running cleanly",
+    )
+    _require(doc["health_status"] == "healthy", "target orchestrator is not healthy")
+    _require(type(doc["restart_count"]) is int and doc["restart_count"] == 0, "target orchestrator restarted")
+    _require(type(doc["http_status"]) is int and doc["http_status"] == 200, "orchestrator /health did not return 200")
+    _require(doc["health_payload_status"] == "ok", "orchestrator /health did not report ok")
+
+
+def _generation_secret_source(secret_root: str) -> str:
+    return f"{secret_root}/{TARGET_SECRET_MOUNTS['/run/secrets/redis_generation']}"
+
+
+def validate_target_app_containers(
+    containers: Any,
+    *,
+    secret_root: str,
+    expected_images: Mapping[str, tuple[str, str]],
+    expected_status: str | None = "created",
+) -> dict[str, dict[str, Any]]:
+    """Validate the five target application containers against candidate digests."""
+    _require(isinstance(containers, list), "target application containers are unknown")
+    _require(set(expected_images) == set(WRITER_SERVICES), "expected application images are incomplete")
+    by_service: dict[str, dict[str, Any]] = {}
+    gen_source = _generation_secret_source(secret_root)
+    for raw in containers:
+        doc = _closed(
+            raw,
+            {
+                "id",
+                "project",
+                "service",
+                "status",
+                "image",
+                "image_manifest",
+                "networks",
+                "mounts",
+                "restart_policy",
+                "running",
+                "restarting",
+                "paused",
+            },
+            "target application container",
+        )
+        service = doc["service"]
+        _require(service in WRITER_SERVICES and service not in by_service, "unexpected target application container")
+        _require(isinstance(doc["id"], str) and bool(_CONTAINER_ID_RE.fullmatch(doc["id"])), "container id is invalid")
+        _require(doc["project"] == EXPECTED_COMPOSE_PROJECT, "container belongs to another project")
+        if expected_status is not None:
+            _require(doc["status"] == expected_status, f"target {service} has unexpected status")
+        expected_ref, expected_arm64 = expected_images[service]
+        _require(doc["image"] == expected_ref, f"target {service} image does not match the approved candidate")
+        platform = _closed(doc["image_manifest"], {"digest", "os", "architecture"}, f"target {service} platform")
+        _require(
+            platform["digest"] == expected_arm64,
+            f"target {service} arm64 digest does not match the approved candidate",
+        )
+        _require((platform["os"], platform["architecture"]) == TARGET_PLATFORM, f"target {service} is not linux/arm64")
+        _require(doc["networks"] == [TARGET_NETWORK], f"target {service} is not on {TARGET_NETWORK}")
+        _require(doc["restart_policy"] == TARGET_RESTART_POLICY, f"target {service} restart policy differs")
+        _require(
+            all(type(doc[flag]) is bool for flag in _FLAGS),
+            f"target {service} runtime flags are unknown",
+        )
+        mounts = _mounts(doc)
+        has_gen = any(
+            m["destination"] == "/run/secrets/redis_generation"
+            and m["type"] == "bind"
+            and m["source"] == gen_source
+            and m["read_write"] is False
+            for m in mounts
+        )
+        _require(has_gen, f"target {service} does not mount generation.json read-only")
+        by_service[service] = dict(doc)
+    _require(set(by_service) == set(WRITER_SERVICES), "not all five target application services exist")
+    return by_service
+
+
+def validate_target_applications(
+    observed: Any,
+    *,
+    redis_container_id: str,
+    secret_root: str,
+    expected_images: Mapping[str, tuple[str, str]],
+) -> None:
+    """Local validation before ingress restoration: topology, images, single-writer."""
+    doc = _closed(
+        observed,
+        {"redis_container_id", "containers", "old_writers"},
+        "target application validation evidence",
+    )
+    _require(doc["redis_container_id"] == redis_container_id, "validated redis container differs")
+    validate_all_writers_stopped(doc["old_writers"])
+    services = validate_target_app_containers(
+        doc["containers"],
+        secret_root=secret_root,
+        expected_images=expected_images,
+        expected_status=None,
+    )
+    for name in WRITER_SERVICES:
+        c = services[name]
+        _require(
+            c["running"] is True and c["restarting"] is False and c["paused"] is False,
+            f"target {name} is not running cleanly",
+        )

@@ -66,7 +66,7 @@ MAX_EVIDENCE_BYTES = 4 * guards.MAX_CAPTURED_LOG_CHARS
 # D12: external maintenance-denial observations are at most five minutes old.
 MAX_MAINTENANCE_AGE = timedelta(seconds=300)
 
-EVIDENCE_KINDS = frozenset(
+CORE_EVIDENCE_KINDS = frozenset(
     {
         "candidate-bundle",
         "maintenance",
@@ -89,6 +89,10 @@ EVIDENCE_KINDS = frozenset(
         "redis-process",
     }
 )
+APPLICATION_EVIDENCE_KINDS = frozenset(
+    {"target-redis-health", "target-orchestrator-ready", "target-application-validation"}
+)
+EVIDENCE_KINDS = CORE_EVIDENCE_KINDS | APPLICATION_EVIDENCE_KINDS
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,63}\Z")
 
@@ -112,6 +116,7 @@ class MigrationState(Enum):
     REDIS_COPY_STARTED = "REDIS_COPY_STARTED"
     REDIS_COPY_COMPLETE = "REDIS_COPY_COMPLETE"
     TARGET_REDIS_WRITE_ASSUMED = "TARGET_REDIS_WRITE_ASSUMED"
+    TARGET_APPLICATION_WRITE_ASSUMED = "TARGET_APPLICATION_WRITE_ASSUMED"
     INTERRUPTED_HUMAN_REVIEW_REQUIRED = "INTERRUPTED_HUMAN_REVIEW_REQUIRED"
 
 
@@ -289,7 +294,13 @@ def parse_policy(document: Any) -> ApprovedPolicy:
     evidence = guards._closed(doc["evidence"], {"max_age_seconds", "collectors"}, "evidence policy")
     age = evidence["max_age_seconds"]
     _fail(type(age) is int and 0 < age <= 86_400, "evidence max age must be 1..86400 seconds")
-    collectors = guards._closed(evidence["collectors"], EVIDENCE_KINDS, "evidence collectors")
+    raw_collectors = evidence["collectors"]
+    _fail(
+        isinstance(raw_collectors, Mapping)
+        and CORE_EVIDENCE_KINDS <= set(raw_collectors) <= EVIDENCE_KINDS,
+        "evidence collectors do not match the approved set",
+    )
+    collectors = dict(raw_collectors)
     for digest in collectors.values():
         guards._candidate_field(validate_hex64, digest, field="collector sha256")
     return ApprovedPolicy(
@@ -417,7 +428,10 @@ def _load_evidence(
     _fail(doc["schema_version"] == SCHEMA_VERSION, f"{kind} evidence schema version is unsupported")
     _fail(doc["kind"] == kind, f"{kind} evidence has another kind")
     _fail(doc["migration_id"] == migration_id, f"{kind} evidence belongs to another migration")
-    _fail(doc["collector_sha256"] == policy.collectors[kind], f"{kind} evidence collector is not approved")
+    _fail(
+        kind in policy.collectors and doc["collector_sha256"] == policy.collectors[kind],
+        f"{kind} evidence collector is not approved",
+    )
     observed = guards._time(doc["observed_at"], f"{kind} observed_at")
     _fail(observed >= not_before, f"{kind} evidence predates the step that needs it")
     _fail(observed <= now, f"{kind} evidence is from the future")
@@ -581,6 +595,10 @@ class DurableMigrationSession:
             _fail(
                 policy.guard.target.mover_image is not None and policy.guard.target.verifier_image is not None,
                 "authorization does not bind mover and verifier images",
+            )
+            _fail(
+                APPLICATION_EVIDENCE_KINDS <= policy.collectors.keys(),
+                "authorization does not bind target application collectors",
             )
             verify_environment(policy.guard.target)
 
@@ -869,6 +887,61 @@ class DurableMigrationSession:
         except BaseException as failure:
             self._abandon(failure)
             raise
+
+    def assume_application_write(
+        self, *, maintenance: str, writers_stopped: str, redis_health: str, target_inventory: str
+    ) -> None:
+        """Record ``TARGET_APPLICATION_WRITE_ASSUMED`` before any target app writer starts."""
+
+        def action(record: dict, policy: ApprovedPolicy, take: Callable, now: datetime) -> dict[str, Any]:
+            _fail(record["target_process_digest"] is not None, "the target redis process is not recorded")
+            guards.validate_maintenance(take(maintenance, "maintenance"))
+            guards.validate_all_writers_stopped(take(writers_stopped, "writers-stopped"))
+            guards.validate_target_redis_health(
+                take(redis_health, "target-redis-health"),
+                container_id=record["target"]["container_id"],
+            )
+            fresh = guards.validate_topology(take(target_inventory, "target-inventory"), policy.guard.topology)
+            _fail(fresh.digest == record["source_digest"], "target persistence does not match source baseline")
+            return {"state": MigrationState.TARGET_APPLICATION_WRITE_ASSUMED.value}
+
+        self._step(MigrationState.TARGET_REDIS_WRITE_ASSUMED, action)
+
+    def record_orchestrator_ready(self, *, readiness: str) -> None:
+        """Record collector-bound orchestrator readiness before starting remaining agents."""
+
+        def action(record: dict, policy: ApprovedPolicy, take: Callable, now: datetime) -> dict[str, Any]:
+            guards.validate_orchestrator_ready(take(readiness, "target-orchestrator-ready"))
+            return {}
+
+        self._step(MigrationState.TARGET_APPLICATION_WRITE_ASSUMED, action)
+
+    def record_target_applications(
+        self,
+        *,
+        validation: str,
+        redis_health: str,
+        target_inventory: str,
+        secret_root: str,
+        expected_images: Mapping[str, tuple[str, str]],
+    ) -> None:
+        """Record local validation of the ordered target stack and Redis continuity."""
+
+        def action(record: dict, policy: ApprovedPolicy, take: Callable, now: datetime) -> dict[str, Any]:
+            guards.validate_target_redis_health(
+                take(redis_health, "target-redis-health"),
+                container_id=record["target"]["container_id"],
+            )
+            guards.validate_topology(take(target_inventory, "target-inventory"), policy.guard.topology)
+            guards.validate_target_applications(
+                take(validation, "target-application-validation"),
+                redis_container_id=record["target"]["container_id"],
+                secret_root=secret_root,
+                expected_images=expected_images,
+            )
+            return {}
+
+        self._step(MigrationState.TARGET_APPLICATION_WRITE_ASSUMED, action)
 
 
 def _target(record: Mapping[str, Any]) -> guards.TargetIdentity:
