@@ -83,12 +83,16 @@ class CleanStopCollector(Protocol):
 
 
 class VolumeIdentityCollector(Protocol):
+    @property
+    def verifier_image(self) -> str: ...
     def source_volume(self) -> str: ...
     def empty_target(self) -> str: ...
     def target_volume(self) -> str: ...
 
 
 class TopologyCapacityCollector(Protocol):
+    @property
+    def verifier_image(self) -> str: ...
     def source_inventory(self) -> str: ...
     def target_inventory(self) -> str: ...
     def capacity(self) -> str: ...
@@ -115,6 +119,8 @@ class TargetProcessCollector(Protocol):
 class IndependentVerifier(Protocol):
     """Read-only judge, separate from the mover. No success flag is shared."""
 
+    @property
+    def verifier_image(self) -> str: ...
     def verdict(self) -> str: ...
 
 
@@ -188,6 +194,7 @@ class CopyRequest:
     source_volume: str
     target_volume: str
     target_volume_created_at: str
+    mover_image: str
 
 
 class MoverRunner(Protocol):
@@ -292,11 +299,13 @@ class MigrationController:
                 original_restart_policies=observe.original_restart_policies(),
             )
             record = self._lock()
+            self._verify_verifier_images(record["policy"]["target"]["verifier_image"])
             self._actions.suppress_restarts(
                 SuppressionRequest(
                     record["migration_id"], record["original_restart_policies"], record["original_container_ids"]
                 )
             )
+            session.revalidate_maintenance(maintenance=observe.maintenance())
             self._actions.stop_orchestrator()
             # Refuses, leaving the agents running, unless no task is executing.
             self._require_quiescence(session, record["policy"]["target"]["redis_image"])
@@ -358,6 +367,7 @@ class MigrationController:
             raise MigrationGuardError("no live migration session; human review is required")
         with self._interrupt_on_failure():
             session.assume_target_write(
+                maintenance=self._evidence.deployment.maintenance(),
                 writers_stopped=self._evidence.deployment.writers_stopped(),
                 detached=self._evidence.deployment.detached(),
                 capacity=self._evidence.inventory.capacity(),
@@ -383,6 +393,15 @@ class MigrationController:
             raise MigrationGuardError("migration lock disappeared")
         return record
 
+    def _verify_verifier_images(self, approved_verifier_image: str) -> None:
+        for provider in (self._evidence.verifier, self._evidence.inventory, self._evidence.volumes):
+            try:
+                image = provider.verifier_image
+            except AttributeError as exc:
+                raise MigrationGuardError("verifier image is missing") from exc
+            if image != approved_verifier_image:
+                raise MigrationGuardError("verifier image does not match the approved policy")
+
     def _copy_request(self) -> CopyRequest:
         record = self._lock()
         if record["target"] is None:
@@ -392,6 +411,7 @@ class MigrationController:
             source_volume=record["source"]["volume_name"],
             target_volume=record["target"]["volume_name"],
             target_volume_created_at=record["target"]["volume_created_at"],
+            mover_image=record["policy"]["target"]["mover_image"],
         )
 
 

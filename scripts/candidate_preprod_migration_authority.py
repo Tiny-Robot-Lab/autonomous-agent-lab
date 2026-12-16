@@ -63,6 +63,8 @@ FORBIDDEN_STATE_ROOTS = ("/opt/tiny-agent-lab", "/var/lib/tiny-agent-lab-preprod
 MAX_RECORD_BYTES = helper.MAX_STATE_FILE_BYTES
 # A captured log of the guard's maximum size, plus JSON escaping and envelope.
 MAX_EVIDENCE_BYTES = 4 * guards.MAX_CAPTURED_LOG_CHARS
+# D12: external maintenance-denial observations are at most five minutes old.
+MAX_MAINTENANCE_AGE = timedelta(seconds=300)
 
 EVIDENCE_KINDS = frozenset(
     {
@@ -279,6 +281,9 @@ def parse_policy(document: Any) -> ApprovedPolicy:
     binding = {"env_sha256", "accepted_defaults"}
     if isinstance(doc["target"], Mapping) and binding & doc["target"].keys():
         keys |= binding
+    image_binding = {"mover_image", "verifier_image"}
+    if isinstance(doc["target"], Mapping) and image_binding & doc["target"].keys():
+        keys |= image_binding
     target = guards._closed(doc["target"], keys, "target policy")
     _fail(all(value is not None for value in target.values()), "target policy has an empty value")
     evidence = guards._closed(doc["evidence"], {"max_age_seconds", "collectors"}, "evidence policy")
@@ -416,7 +421,8 @@ def _load_evidence(
     observed = guards._time(doc["observed_at"], f"{kind} observed_at")
     _fail(observed >= not_before, f"{kind} evidence predates the step that needs it")
     _fail(observed <= now, f"{kind} evidence is from the future")
-    _fail(now - observed <= policy.max_evidence_age, f"{kind} evidence is stale")
+    max_age = min(policy.max_evidence_age, MAX_MAINTENANCE_AGE) if kind == "maintenance" else policy.max_evidence_age
+    _fail(now - observed <= max_age, f"{kind} evidence is stale")
     return doc["payload"], digest
 
 
@@ -572,6 +578,10 @@ class DurableMigrationSession:
                 capacity_payload, policy.guard.capacity, node_count=policy.guard.topology.expected_node_count
             )
             _fail(policy.guard.target.env_sha256 is not None, "authorization does not bind an env file")
+            _fail(
+                policy.guard.target.mover_image is not None and policy.guard.target.verifier_image is not None,
+                "authorization does not bind mover and verifier images",
+            )
             verify_environment(policy.guard.target)
 
             record = {
@@ -693,6 +703,15 @@ class DurableMigrationSession:
 
         self._step(MigrationState.MUTATION_STARTED, action)
 
+    def revalidate_maintenance(self, *, maintenance: str) -> None:
+        """Re-verify fresh maintenance evidence before a consequential transition."""
+
+        def action(record: dict, policy: ApprovedPolicy, take: Callable, now: datetime) -> dict[str, Any]:
+            guards.validate_maintenance(take(maintenance, "maintenance"))
+            return {}
+
+        self._step(MigrationState.MUTATION_STARTED, action)
+
     def accept_quiescence(self, *, quiescence: str) -> None:
         """Must have returned before the caller asks any agent to stop."""
 
@@ -794,11 +813,19 @@ class DurableMigrationSession:
         self._step(MigrationState.REDIS_COPY_STARTED, action)
 
     def assume_target_write(
-        self, *, writers_stopped: str, detached: str, target_volume: str, target_inventory: str, capacity: str
+        self,
+        *,
+        maintenance: str,
+        writers_stopped: str,
+        detached: str,
+        target_volume: str,
+        target_inventory: str,
+        capacity: str,
     ) -> None:
         """Empty-volume start guard. The state is durable before Redis may be started."""
 
         def action(record: dict, policy: ApprovedPolicy, take: Callable, now: datetime) -> dict[str, Any]:
+            guards.validate_maintenance(take(maintenance, "maintenance"))
             guards.validate_all_writers_stopped(take(writers_stopped, "writers-stopped"))
             guards.validate_source_detached(take(detached, "detached"))
             volume, _ = guards.validate_target_container(

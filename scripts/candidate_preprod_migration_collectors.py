@@ -357,6 +357,10 @@ class _Collector:
         self._scope = scope
         self._sink = sink
 
+    @property
+    def verifier_image(self) -> str:
+        return self._scope.verifier_image
+
 
 class BundleCollector(_Collector):
     """Observed before any mutation, so that an unusable candidate stops nothing.

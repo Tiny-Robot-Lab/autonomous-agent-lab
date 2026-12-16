@@ -51,6 +51,8 @@ class StrategyAMover:
             scope.target_volume,
         ):
             raise MigrationGuardError("copy request is outside the configured migration scope")
+        if request.mover_image != MOVER_IMAGE:
+            raise MigrationGuardError("mover image does not match the approved policy")
         identity = TargetIdentity(request.target_volume, request.target_volume_created_at)
         self._require_target(identity)
         volume_identity(self._docker, scope.source_volume)

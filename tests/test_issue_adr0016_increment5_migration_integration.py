@@ -500,6 +500,8 @@ def _migrate(harness: Harness, world: SimulatedDocker) -> controller.MigrationCo
             "compose_sha256": hashlib.sha256(COMPOSE_FILE).hexdigest(),
             "env_sha256": _env_digest(world),
             "accepted_defaults": [],
+            "mover_image": mover.MOVER_IMAGE,
+            "verifier_image": VERIFIER_IMAGE,
         },
         "evidence": {
             "max_age_seconds": 120,
@@ -862,7 +864,7 @@ def test_remote_contexts_unpinned_images_and_foreign_names_are_refused(world: Si
     with pytest.raises(guards.MigrationGuardError, match="differ"):
         collectors.MigrationScope(MIGRATION_ID, "old", "net", TARGET_VOLUME, "dump.rdb", VERIFIER_IMAGE)
 
-    request = controller.CopyRequest(MIGRATION_ID, "another-volume", TARGET_VOLUME, CREATED)
+    request = controller.CopyRequest(MIGRATION_ID, "another-volume", TARGET_VOLUME, CREATED, mover.MOVER_IMAGE)
     with pytest.raises(guards.MigrationGuardError, match="outside the configured"):
         mover.StrategyAMover(world.docker(), _scope()).run(request)
 

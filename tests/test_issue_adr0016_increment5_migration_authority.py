@@ -26,6 +26,7 @@ import pytest
 from scripts import candidate_preprod_migration_admin as admin
 from scripts import candidate_preprod_migration_authority as auth
 from scripts import candidate_preprod_migration_guards as guards
+from scripts import candidate_preprod_migration_mover as mover
 
 MIGRATION_ID = "mig-synthetic-1"
 CANDIDATE_ID = "cand-001"
@@ -80,6 +81,8 @@ POLICY = {
         "compose_sha256": "56" * 32,
         "env_sha256": "9a" * 32,
         "accepted_defaults": [],
+        "mover_image": mover.MOVER_IMAGE,
+        "verifier_image": "docker.io/library/python@sha256:" + "ef" * 32,
     },
     "evidence": {"max_age_seconds": 120, "collectors": dict.fromkeys(auth.EVIDENCE_KINDS, COLLECTOR)},
 }
@@ -299,6 +302,7 @@ class Harness:
             detached=self.detached(),
         )
         session.assume_target_write(
+            maintenance=self.evidence("maintenance", MAINTENANCE),
             writers_stopped=self.evidence("writers-stopped", dict.fromkeys(guards.WRITER_SERVICES, STOPPED)),
             detached=self.detached(),
             target_volume=self.evidence("target-volume", _target_volume(created)),
@@ -389,6 +393,7 @@ def test_representative_workflow_is_durable_at_each_boundary(harness: Harness) -
         detached=harness.detached(),
     )
     session.assume_target_write(
+        maintenance=harness.evidence("maintenance", MAINTENANCE),
         writers_stopped=harness.evidence("writers-stopped", dict.fromkeys(guards.WRITER_SERVICES, STOPPED)),
         detached=harness.detached(),
         target_volume=harness.evidence("target-volume", _target_volume(created)),
@@ -598,6 +603,7 @@ def test_one_evidence_file_cannot_satisfy_two_steps(harness: Harness) -> None:
     session.record_copy_verified(verdict=verdict, source_inventory=after, detached=detached)
     with pytest.raises(guards.MigrationGuardError, match="already used"):
         session.assume_target_write(
+            maintenance=harness.evidence("maintenance", MAINTENANCE),
             writers_stopped=harness.evidence("writers-stopped", dict.fromkeys(guards.WRITER_SERVICES, STOPPED)),
             detached=detached,
             target_volume=harness.evidence("target-volume", _target_volume(created)),
