@@ -942,15 +942,23 @@ def judge_recovery(lock: Mapping[str, Any], evidence: Any, source_digest: str | 
         )
         recorded = lock["target"]
         if recorded is not None:
-            volume = seen["target_volume"]
-            check(
-                volume is not None and volume.get("created_at") == recorded["volume_created_at"],
-                "the recorded target volume is missing or replaced",
-            )
-            check(
-                any(c["id"] == recorded["container_id"] for c in seen["target_containers"]),
-                "the recorded target container is missing or replaced",
-            )
+            if lock.get("target_removed_at") is not None:
+                check(
+                    seen["target_volume"] is None
+                    and seen["target_containers"] == []
+                    and seen["target_attachers"] == [],
+                    "target resources exist after authorized target removal",
+                )
+            else:
+                volume = seen["target_volume"]
+                check(
+                    volume is not None and volume.get("created_at") == recorded["volume_created_at"],
+                    "the recorded target volume is missing or replaced",
+                )
+                check(
+                    any(c["id"] == recorded["container_id"] for c in seen["target_containers"]),
+                    "the recorded target container is missing or replaced",
+                )
     if rollback_class == "D":
         check(
             lock["target"] is not None and all(c["status"] == "created" for c in seen["target_containers"]),
@@ -1182,6 +1190,7 @@ def validate_target_removable(
 ) -> tuple[str, list[str]]:
     """Class C/D only: verify target volume identity, inactivity, and source continuity."""
     _require_eligible_finding(finding, ("C", "D"), "target volume removal")
+    _require(lock.get("target_removed_at") is None, "target resources were already removed")
     recorded = lock["target"]
     _require(recorded is not None, "no recorded target volume")
     volume_name = recorded["volume_name"]

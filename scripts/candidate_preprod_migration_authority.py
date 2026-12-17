@@ -477,8 +477,10 @@ _LOCK_KEYS = frozenset(
         "source_digest",
         "target",
         "target_process_digest",
+        "target_removed_at",
     }
 )
+_OPTIONAL_LOCK_KEYS = frozenset({"target_removed_at"})
 
 
 def read_migration_lock(store: MigrationStore) -> dict[str, Any] | None:
@@ -486,11 +488,14 @@ def read_migration_lock(store: MigrationStore) -> dict[str, Any] | None:
     if not store.exists(None, LOCK_NAME):
         return None
     record, _ = store.read(None, LOCK_NAME, max_bytes=MAX_RECORD_BYTES)
-    guards._closed(record, _LOCK_KEYS, "migration lock")
+    if not isinstance(record, Mapping) or not (_LOCK_KEYS - _OPTIONAL_LOCK_KEYS) <= set(record) <= _LOCK_KEYS:
+        raise MigrationGuardError("migration lock must contain expected keys")
     _fail(record["schema_version"] == SCHEMA_VERSION, "migration lock schema version is unsupported")
     _fail(type(record["revision"]) is int and record["revision"] >= 1, "migration lock revision is invalid")
     _fail(record["state"] in {state.value for state in MigrationState}, "migration lock state is unknown")
     _fail(parse_policy(record["policy"]).sha256 == record["policy_sha256"], "migration lock policy was altered")
+    if record.get("target_removed_at") is not None:
+        guards._time(record["target_removed_at"], "migration lock target_removed_at")
     return record
 
 
@@ -636,6 +641,7 @@ class DurableMigrationSession:
                 "source_digest": None,
                 "target": None,
                 "target_process_digest": None,
+                "target_removed_at": None,
             }
             store.write(None, LOCK_NAME, record)
             created = True
@@ -1289,9 +1295,15 @@ class RecoverySession:
             _fail(self._target_removal_pending, "no target removal was authorized")
             self._target_removal_pending = False
             record = self._lock()
-            payload, digest = self._observed(record, observation, "recovery-observation", _read_clock(self._clock))
+            now = _read_clock(self._clock)
+            payload, digest = self._observed(record, observation, "recovery-observation", now)
             guards.validate_target_removed(record, payload)
-            self._record("target-removal-verified", {"observation": observation}, [digest])
+            self._record(
+                "target-removal-verified",
+                {"observation": observation},
+                [digest],
+                target_removed_at=format_timestamp(now),
+            )
         except BaseException as failure:
             self.refuse("verify-target-removal", failure)
             raise
