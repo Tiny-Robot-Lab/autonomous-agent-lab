@@ -429,9 +429,27 @@ def test_compose_target_runtime_ordered_app_create_and_start(p2_harness: Harness
     expected_from_manifest = collectors.bundle_app_images(manifest)
 
     class StubDocker:
-        def __init__(self) -> None:
+        def __init__(self, *, with_redis: bool = True, redis_id: str = CONTAINER_ID) -> None:
             self.cmds: list[tuple[str, ...]] = []
             self.containers_state: dict[str, dict[str, Any]] = {}
+            if with_redis:
+                self.containers_state[redis_id] = {
+                    "id": redis_id,
+                    "name": "/autonomous-agent-lab-redis-1",
+                    "image": REDIS_IMAGE,
+                    "labels": {
+                        "com.docker.compose.project": "autonomous-agent-lab",
+                        "com.docker.compose.service": "redis",
+                    },
+                    "status": "running",
+                    "network_mode": guards.TARGET_NETWORK,
+                    "networks": {guards.TARGET_NETWORK: {}},
+                    "mounts": [],
+                    "restart_policy": "unless-stopped",
+                    "running": True,
+                    "restarting": False,
+                    "paused": False,
+                }
 
         def containers(self, flt: str) -> list[dict[str, Any]]:
             if flt == f"label=com.docker.compose.project={target.EXPECTED_COMPOSE_PROJECT}":
@@ -478,15 +496,19 @@ def test_compose_target_runtime_ordered_app_create_and_start(p2_harness: Harness
                 self.containers_state[cid]["running"] = True
             return ""
 
+    def _runtime(stub: StubDocker) -> target.ComposeTargetRuntime:
+        return target.ComposeTargetRuntime(
+            stub,  # type: ignore[arg-type]
+            bundle_dir=str(bundle),
+            env_file=str(env_file),
+            env_uid=os.getuid(),
+            env_gid=os.getgid(),
+            secret_root=str(secret_root),
+        )
+
+    # 1. Redis-present success: --no-deps omitted, --no-recreate present, Redis preserved.
     docker = StubDocker()
-    runtime = target.ComposeTargetRuntime(
-        docker,  # type: ignore[arg-type]
-        bundle_dir=str(bundle),
-        env_file=str(env_file),
-        env_uid=os.getuid(),
-        env_gid=os.getgid(),
-        secret_root=str(secret_root),
-    )
+    runtime = _runtime(docker)
     req = controller.TargetApplicationStartRequest(
         candidate_id=manifest["candidate_id"],
         manifest_sha256=compute_manifest_sha256(manifest),
@@ -503,6 +525,62 @@ def test_compose_target_runtime_ordered_app_create_and_start(p2_harness: Harness
     starts = [cmd[1] for cmd in docker.cmds if cmd[0] == "start"]
     expected_ids = [hashlib.sha256(f"target-{s}".encode()).hexdigest() for s in guards.WRITER_SERVICES]
     assert starts == expected_ids
+
+    create_cmds = [cmd for cmd in docker.cmds if cmd[0] == "compose" and "create" in cmd]
+    assert len(create_cmds) == 1
+    assert "--no-deps" not in create_cmds[0]
+    assert "--no-recreate" in create_cmds[0]
+    assert create_cmds[0][-len(guards.WRITER_SERVICES) :] == guards.WRITER_SERVICES
+
+    # 2. Redis absent before compose create -> fails closed.
+    with pytest.raises(guards.MigrationGuardError, match="target redis container identity does not match"):
+        _runtime(StubDocker(with_redis=False)).create_target_applications(req)
+
+    # 3. Redis identity mismatch before compose create -> fails closed.
+    with pytest.raises(guards.MigrationGuardError, match="target redis container identity does not match"):
+        _runtime(StubDocker(redis_id="f" * 64)).create_target_applications(req)
+
+    # 4. Unexpected dependency/non-writer container created by compose create -> fails closed.
+    docker_extra = StubDocker()
+    orig_extra_text = docker_extra.text
+
+    def add_extra_container(*args: str, timeout: int = 30) -> str:
+        res = orig_extra_text(*args, timeout=timeout)
+        docker_extra.containers_state["extra-sidecar"] = {
+            "id": "e" * 64,
+            "name": "/autonomous-agent-lab-sidecar-1",
+            "image": REDIS_IMAGE,
+            "labels": {
+                "com.docker.compose.project": "autonomous-agent-lab",
+                "com.docker.compose.service": "sidecar",
+            },
+            "status": "created",
+            "network_mode": guards.TARGET_NETWORK,
+            "networks": {guards.TARGET_NETWORK: {}},
+            "mounts": [],
+            "restart_policy": "unless-stopped",
+            "running": False,
+            "restarting": False,
+            "paused": False,
+        }
+        return res
+
+    docker_extra.text = add_extra_container  # type: ignore[method-assign]
+    with pytest.raises(guards.MigrationGuardError, match="unexpected non-writer container"):
+        _runtime(docker_extra).create_target_applications(req)
+
+    # 5. Redis ID mutated during compose create -> fails closed.
+    docker_mut = StubDocker()
+    orig_mut_text = docker_mut.text
+
+    def mutate_redis(*args: str, timeout: int = 30) -> str:
+        res = orig_mut_text(*args, timeout=timeout)
+        docker_mut.containers_state[CONTAINER_ID]["id"] = "0" * 64
+        return res
+
+    docker_mut.text = mutate_redis  # type: ignore[method-assign]
+    with pytest.raises(guards.MigrationGuardError, match="target redis container changed"):
+        _runtime(docker_mut).create_target_applications(req)
 
 
 def test_target_application_collector_orchestrator_ready_and_timeout(p2_harness: Harness) -> None:
