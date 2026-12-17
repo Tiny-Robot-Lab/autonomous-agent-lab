@@ -890,6 +890,7 @@ def judge_recovery(lock: Mapping[str, Any], evidence: Any, source_digest: str | 
         "REDIS_COPY_COMPLETE": "D",
         "TARGET_REDIS_WRITE_ASSUMED": "E",
         "TARGET_APPLICATION_WRITE_ASSUMED": "F",
+        "EXTERNAL_RESTORATION_VERIFIED": "F",
     }.get(reached)
     # By application service name: a tool container left on the target is not the application.
     if any(
@@ -965,6 +966,19 @@ def judge_recovery(lock: Mapping[str, Any], evidence: Any, source_digest: str | 
             "the target is not proven never started",
         )
     return RecoveryFinding(rollback_class, rollback_class in ("B", "C", "D") and not refusals, tuple(refusals))
+
+
+def validate_external_restoration(observed: Any) -> Mapping[str, Any]:
+    """Validate independently collected external restoration evidence (M2C)."""
+    doc = _closed(
+        observed,
+        {"maintenance_state", "external_health_ok", "task_submission_ok", "routing_verified"},
+        "external restoration evidence",
+    )
+    _require(doc["maintenance_state"] == "normal", "maintenance mode is not disabled")
+    for field in ("external_health_ok", "task_submission_ok", "routing_verified"):
+        _require(doc[field] is True, f"external restoration check {field} did not pass")
+    return doc
 
 
 def validate_restorable(lock: Mapping[str, Any], evidence: Any) -> None:
