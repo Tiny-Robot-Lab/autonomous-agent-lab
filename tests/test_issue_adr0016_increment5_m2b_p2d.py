@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -616,3 +618,384 @@ def test_recover_action_refuses_remove_target_on_class_b_with_zero_mutation(
     )
     assert "not eligible" in capsys.readouterr().err
     assert executed == []
+
+
+def _maint_policy() -> dict[str, Any]:
+    policy = json.loads(json.dumps(POLICY))
+    policy["evidence"]["collectors"]["maintenance"] = maintenance.maintenance_collector_sha256()
+    return policy
+
+
+def _gate_fakes(
+    harness: Harness,
+    maint_names: list[str] | tuple[str, ...],
+) -> tuple[Fakes, FakeAppCollector]:
+    class GateFakes(Fakes):
+        def maintenance(self) -> str:
+            return reader()
+
+    reader = cli._maintenance_reader(harness.store, MIGRATION_ID, maint_names)
+    fakes = GateFakes(harness)
+    return fakes, FakeAppCollector(fakes, harness)
+
+
+def test_migrate_prerecorded_maintenance_predating_transition_fails_closed(
+    cli_harness: Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def advancing_clock() -> datetime:
+        cli_harness.now += timedelta(seconds=1)
+        return cli_harness.now
+
+    cli_harness.clock = advancing_clock  # type: ignore[assignment]
+    policy = _maint_policy()
+    cfg_path = _config_file(cli_harness.path.parent)
+    mig_ref = _auth_ref_file(
+        cli_harness.path.parent / "mig-pre.json",
+        cli_harness.grant(auth.MutationAction.M2B_MIGRATION, policy=policy),
+    )
+    rst_ref = _auth_ref_file(
+        cli_harness.path.parent / "rst-pre.json",
+        cli_harness.grant(auth.MutationAction.RESTART_SUPPRESSION, policy=policy),
+    )
+    pre_recorded = [
+        maintenance.record_maintenance_evidence(
+            cli_harness.store,
+            migration_id=MIGRATION_ID,
+            observed_at=auth.format_timestamp(cli_harness.now),
+            maintenance_state=guards.MAINTENANCE_VERIFIED,
+            external_denial_verified=True,
+            clock=advancing_clock,
+        )
+        for _ in range(4)
+    ]
+
+    def build_mig(
+        authority_dir: str, cfg: Any, maint_names: Any, clock: Any
+    ) -> controller.MigrationController:
+        fakes, apps = _gate_fakes(cli_harness, maint_names)
+        providers = controller.EvidenceProviders(
+            fakes, fakes, fakes, fakes, fakes, fakes, fakes, fakes, applications=apps
+        )
+        return controller.MigrationController(
+            authority_dir=authority_dir, clock=clock, evidence=providers, actions=fakes, mover=fakes
+        )
+
+    assert (
+        cli.main(
+            [
+                "migrate",
+                "--authority-dir",
+                str(cli_harness.path),
+                "--config-file",
+                cfg_path,
+                "--migration-auth-file",
+                mig_ref,
+                "--restart-auth-file",
+                rst_ref,
+                "--maintenance-names",
+                *pre_recorded,
+                "--stop-after",
+                "target-apps",
+            ],
+            clock=advancing_clock,
+            build_migration=build_mig,
+        )
+        == 1
+    )
+    assert "maintenance evidence predates the step that needs it" in capsys.readouterr().err
+    lock = cli_harness.on_disk()
+    assert lock["state"] == "INTERRUPTED_HUMAN_REVIEW_REQUIRED"
+    assert lock["interrupted_from"] == "MUTATION_STARTED"
+
+
+def test_migrate_on_demand_maintenance_gates_succeed_and_eof_fails_closed(
+    cli_harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    policy = _maint_policy()
+    cfg_path = _config_file(cli_harness.path.parent)
+    mig_ref = _auth_ref_file(
+        cli_harness.path.parent / "mig-eof.json",
+        cli_harness.grant(auth.MutationAction.M2B_MIGRATION, policy=policy),
+    )
+    rst_ref = _auth_ref_file(
+        cli_harness.path.parent / "rst-eof.json",
+        cli_harness.grant(auth.MutationAction.RESTART_SUPPRESSION, policy=policy),
+    )
+    m1 = maintenance.record_maintenance_evidence(
+        cli_harness.store,
+        migration_id=MIGRATION_ID,
+        observed_at=auth.format_timestamp(cli_harness.clock()),
+        maintenance_state=guards.MAINTENANCE_VERIFIED,
+        external_denial_verified=True,
+        clock=cli_harness.clock,
+    )
+
+    def build_mig(
+        authority_dir: str, cfg: Any, maint_names: Any, clock: Any
+    ) -> controller.MigrationController:
+        fakes, apps = _gate_fakes(cli_harness, maint_names)
+        providers = controller.EvidenceProviders(
+            fakes, fakes, fakes, fakes, fakes, fakes, fakes, fakes, applications=apps
+        )
+        return controller.MigrationController(
+            authority_dir=authority_dir, clock=clock, evidence=providers, actions=fakes, mover=fakes
+        )
+
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(""))
+    assert (
+        cli.main(
+            [
+                "migrate",
+                "--authority-dir",
+                str(cli_harness.path),
+                "--config-file",
+                cfg_path,
+                "--migration-auth-file",
+                mig_ref,
+                "--restart-auth-file",
+                rst_ref,
+                "--maintenance-names",
+                m1,
+                "--stop-after",
+                "target-apps",
+            ],
+            clock=cli_harness.clock,
+            build_migration=build_mig,
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert '"awaiting": "maintenance"' in err
+    assert "no maintenance evidence provided for this step" in err
+    assert cli_harness.on_disk()["state"] == "INTERRUPTED_HUMAN_REVIEW_REQUIRED"
+
+    # Fresh harness: on-demand gate input succeeds across all transitions to target-apps.
+    ok_root = cli_harness.path.parent / "ok"
+    ok_root.mkdir()
+    ok_harness = Harness(ok_root)
+
+    def ok_clock() -> datetime:
+        ok_harness.now += timedelta(seconds=1)
+        return ok_harness.now
+
+    ok_harness.clock = ok_clock  # type: ignore[assignment]
+    ok_cfg = _config_file(ok_root)
+    ok_mig = _auth_ref_file(
+        ok_root / "mig-ok.json", ok_harness.grant(auth.MutationAction.M2B_MIGRATION, policy=policy)
+    )
+    ok_rst = _auth_ref_file(
+        ok_root / "rst-ok.json", ok_harness.grant(auth.MutationAction.RESTART_SUPPRESSION, policy=policy)
+    )
+    gate1 = maintenance.record_maintenance_evidence(
+        ok_harness.store,
+        migration_id=MIGRATION_ID,
+        observed_at=auth.format_timestamp(ok_clock()),
+        maintenance_state=guards.MAINTENANCE_VERIFIED,
+        external_denial_verified=True,
+        clock=ok_clock,
+    )
+
+    class OnDemandStdin:
+        def readline(self) -> str:
+            observed = auth.format_timestamp(ok_clock())
+            name = maintenance.record_maintenance_evidence(
+                ok_harness.store,
+                migration_id=MIGRATION_ID,
+                observed_at=observed,
+                maintenance_state=guards.MAINTENANCE_VERIFIED,
+                external_denial_verified=True,
+                clock=ok_clock,
+            )
+            return f"{name}\n"
+
+    def build_ok(
+        authority_dir: str, cfg: Any, maint_names: Any, clock: Any
+    ) -> controller.MigrationController:
+        fakes, apps = _gate_fakes(ok_harness, maint_names)
+        providers = controller.EvidenceProviders(
+            fakes, fakes, fakes, fakes, fakes, fakes, fakes, fakes, applications=apps
+        )
+        return controller.MigrationController(
+            authority_dir=authority_dir, clock=clock, evidence=providers, actions=fakes, mover=fakes
+        )
+
+    monkeypatch.setattr(cli.sys, "stdin", OnDemandStdin())
+    assert (
+        cli.main(
+            [
+                "migrate",
+                "--authority-dir",
+                str(ok_harness.path),
+                "--config-file",
+                ok_cfg,
+                "--migration-auth-file",
+                ok_mig,
+                "--restart-auth-file",
+                ok_rst,
+                "--maintenance-names",
+                gate1,
+                "--stop-after",
+                "target-apps",
+            ],
+            clock=ok_clock,
+            build_migration=build_ok,
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    res = json.loads(captured.out)
+    assert res["stopped_after"] == "target-apps"
+    assert res["state"] == "TARGET_APPLICATION_WRITE_ASSUMED"
+    prompts = [json.loads(line) for line in captured.err.strip().splitlines()]
+    assert len(prompts) == 3
+    assert all(p["awaiting"] == "maintenance" and "not_before" in p for p in prompts)
+
+
+def test_migrate_malformed_stdin_maintenance_name_fails_closed(
+    cli_harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    policy = _maint_policy()
+    cfg_path = _config_file(cli_harness.path.parent)
+    mig_ref = _auth_ref_file(
+        cli_harness.path.parent / "mig-bad.json",
+        cli_harness.grant(auth.MutationAction.M2B_MIGRATION, policy=policy),
+    )
+    rst_ref = _auth_ref_file(
+        cli_harness.path.parent / "rst-bad.json",
+        cli_harness.grant(auth.MutationAction.RESTART_SUPPRESSION, policy=policy),
+    )
+    m1 = maintenance.record_maintenance_evidence(
+        cli_harness.store,
+        migration_id=MIGRATION_ID,
+        observed_at=auth.format_timestamp(cli_harness.clock()),
+        maintenance_state=guards.MAINTENANCE_VERIFIED,
+        external_denial_verified=True,
+        clock=cli_harness.clock,
+    )
+
+    def build_mig(
+        authority_dir: str, cfg: Any, maint_names: Any, clock: Any
+    ) -> controller.MigrationController:
+        fakes, apps = _gate_fakes(cli_harness, maint_names)
+        providers = controller.EvidenceProviders(
+            fakes, fakes, fakes, fakes, fakes, fakes, fakes, fakes, applications=apps
+        )
+        return controller.MigrationController(
+            authority_dir=authority_dir, clock=clock, evidence=providers, actions=fakes, mover=fakes
+        )
+
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO("../escape\n"))
+    assert (
+        cli.main(
+            [
+                "migrate",
+                "--authority-dir",
+                str(cli_harness.path),
+                "--config-file",
+                cfg_path,
+                "--migration-auth-file",
+                mig_ref,
+                "--restart-auth-file",
+                rst_ref,
+                "--maintenance-names",
+                m1,
+                "--stop-after",
+                "target-apps",
+            ],
+            clock=cli_harness.clock,
+            build_migration=build_mig,
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert '"awaiting": "maintenance"' in err
+    assert "maintenance evidence name" in err
+    lock = cli_harness.on_disk()
+    assert lock["state"] == "INTERRUPTED_HUMAN_REVIEW_REQUIRED"
+    assert lock["interrupted_from"] == "MUTATION_STARTED"
+
+
+def test_migrate_without_maintenance_names_uses_on_demand_default(
+    root: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(controller, "TRUSTED_UID", os.getuid())
+    monkeypatch.setattr(controller, "TRUSTED_GID", os.getgid())
+    ok_root = root / "zero-names"
+    ok_root.mkdir()
+    ok_harness = Harness(ok_root)
+    monkeypatch.setattr(controller, "ACCEPTED_ANCESTOR_UIDS", ok_harness.store.accepted_ancestor_uids)
+    policy = _maint_policy()
+
+    def ok_clock() -> datetime:
+        ok_harness.now += timedelta(seconds=1)
+        return ok_harness.now
+
+    ok_harness.clock = ok_clock  # type: ignore[assignment]
+    ok_cfg = _config_file(ok_root)
+    ok_mig = _auth_ref_file(
+        ok_root / "mig-zero.json", ok_harness.grant(auth.MutationAction.M2B_MIGRATION, policy=policy)
+    )
+    ok_rst = _auth_ref_file(
+        ok_root / "rst-zero.json", ok_harness.grant(auth.MutationAction.RESTART_SUPPRESSION, policy=policy)
+    )
+
+    class OnDemandStdin:
+        def readline(self) -> str:
+            observed = auth.format_timestamp(ok_clock())
+            name = maintenance.record_maintenance_evidence(
+                ok_harness.store,
+                migration_id=MIGRATION_ID,
+                observed_at=observed,
+                maintenance_state=guards.MAINTENANCE_VERIFIED,
+                external_denial_verified=True,
+                clock=ok_clock,
+            )
+            return f"{name}\n"
+
+    def build_ok(
+        authority_dir: str, cfg: Any, maint_names: Any, clock: Any
+    ) -> controller.MigrationController:
+        assert tuple(maint_names) == ()
+        fakes, apps = _gate_fakes(ok_harness, maint_names)
+        providers = controller.EvidenceProviders(
+            fakes, fakes, fakes, fakes, fakes, fakes, fakes, fakes, applications=apps
+        )
+        return controller.MigrationController(
+            authority_dir=authority_dir, clock=clock, evidence=providers, actions=fakes, mover=fakes
+        )
+
+    monkeypatch.setattr(cli.sys, "stdin", OnDemandStdin())
+    assert (
+        cli.main(
+            [
+                "migrate",
+                "--authority-dir",
+                str(ok_harness.path),
+                "--config-file",
+                ok_cfg,
+                "--migration-auth-file",
+                ok_mig,
+                "--restart-auth-file",
+                ok_rst,
+                "--stop-after",
+                "target-apps",
+            ],
+            clock=ok_clock,
+            build_migration=build_ok,
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    res = json.loads(captured.out)
+    assert res["stopped_after"] == "target-apps"
+    assert res["state"] == "TARGET_APPLICATION_WRITE_ASSUMED"
+    prompts = [json.loads(line) for line in captured.err.strip().splitlines()]
+    assert len(prompts) == 4
+    assert prompts[0]["awaiting"] == "maintenance" and "not_before" not in prompts[0]
+    assert all(p["awaiting"] == "maintenance" and "not_before" in p for p in prompts[1:])

@@ -217,6 +217,32 @@ class _CompositeRollbackActions:
         self.start_old_stack = old.start_old_stack
 
 
+def _maintenance_reader(
+    store: authority.MigrationStore,
+    migration_id: str,
+    initial_names: Sequence[str],
+) -> Callable[[], str]:
+    pending = list(initial_names)
+
+    def next_maintenance() -> str:
+        if pending:
+            return authority._name(pending.pop(0), "maintenance evidence name")
+        lock = authority.read_migration_lock(store)
+        prompt: dict[str, Any] = {
+            "awaiting": "maintenance",
+            "migration_id": migration_id,
+        }
+        if lock is not None:
+            prompt["not_before"] = lock["updated_at"]
+        print(json.dumps(prompt, sort_keys=True), file=sys.stderr, flush=True)
+        name = sys.stdin.readline().strip()
+        if not name:
+            raise MigrationGuardError("no maintenance evidence provided for this step")
+        return authority._name(name, "maintenance evidence name")
+
+    return next_maintenance
+
+
 def _build_migration_controller(
     authority_dir: str,
     cfg: Mapping[str, Any],
@@ -226,12 +252,7 @@ def _build_migration_controller(
     store = controller.controller_store(authority_dir)
     docker, scope = _build_docker_and_scope(cfg)
     sink = collectors.EvidenceSink(store, scope.migration_id, clock)
-    pending = list(maintenance_names)
-
-    def next_maintenance() -> str:
-        if not pending:
-            raise MigrationGuardError("no pre-recorded maintenance evidence remaining for this step")
-        return pending.pop(0)
+    next_maintenance = _maintenance_reader(store, scope.migration_id, maintenance_names)
 
     capture = collectors.CleanStopCapture(docker, scope, sink)
     runtime = target.ComposeTargetRuntime(
@@ -498,7 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_migrate.add_argument("--config-file", required=True)
     p_migrate.add_argument("--migration-auth-file", required=True)
     p_migrate.add_argument("--restart-auth-file", required=True)
-    p_migrate.add_argument("--maintenance-names", nargs="+", required=True)
+    p_migrate.add_argument("--maintenance-names", nargs="*", default=())
     p_migrate.add_argument("--stop-after", required=True, choices=_STOP_AFTER_CHOICES)
 
     p_reconcile = sub.add_parser("recover-reconcile")

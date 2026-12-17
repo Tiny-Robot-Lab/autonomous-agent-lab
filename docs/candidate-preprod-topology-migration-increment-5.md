@@ -134,6 +134,11 @@ Later reviewed M1 tooling must implement a dedicated pre-production migration lo
 - **External denial proof**: Following Increment 4's maintenance-mode contract (`normal -> maintenance-requested -> maintenance-active-verified -> mutation-permitted`), external verification from outside the host must prove public task submission (`POST /api/tasks`) is unavailable before stopping old writers.
 - **Stale routing, caching, and partial failure**: M1 must account for DNS/edge/tunnel cache lag and ensure any failed verification or partial transition leaves external ingress safely in maintenance rather than serving inconsistent old/new responses.
 - **Public privacy**: Private tunnel IDs, tokens, origin addresses, and internal ingress routing details must never appear in public repository artifacts.
+- **Operator CLI maintenance gate protocol (`candidate_preprod_migration_cli.py migrate`)**:
+  - JSON objects on `stderr` containing `"awaiting"` indicate a maintenance evidence request (including `"not_before"` when the lock exists).
+  - JSON objects on `stderr` containing `"error"` indicate terminal failure.
+  - Maintenance evidence names must be supplied through `stdin` (one name per line).
+  - Each maintenance observation must be freshly recorded via `record-maintenance` **after** the corresponding prompt so `observed_at` is at or after `"not_before"` (`lock["updated_at"]`).
 
 ---
 
