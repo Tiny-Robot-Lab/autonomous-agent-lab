@@ -9,12 +9,14 @@ migration, and no automatic recovery chaining.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import secrets
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
-from pathlib import PurePosixPath
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from scripts import candidate_preprod_migration_admin as admin
@@ -393,6 +395,84 @@ def _cmd_record_maintenance(args: argparse.Namespace, clock: Callable[[], dateti
     return {"evidence_name": name, "kind": "maintenance"}
 
 
+def external_restoration_collector_sha256() -> str:
+    """Approved implementation digest for ``evidence.collectors.external-restoration``."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def record_external_restoration_evidence(
+    store: authority.MigrationStore,
+    *,
+    migration_id: str,
+    observed_at: str,
+    maintenance_state: str,
+    external_health_ok: bool,
+    task_submission_ok: bool,
+    routing_verified: bool,
+    clock: Callable[[], datetime],
+    max_age_seconds: int = maintenance.MAX_MAINTENANCE_AGE_SECONDS,
+) -> str:
+    """Validate and write one ``external-restoration`` envelope via ``store``."""
+    authority._name(migration_id, "migration id")
+    if type(max_age_seconds) is not int or not (1 <= max_age_seconds <= maintenance.MAX_MAINTENANCE_AGE_SECONDS):
+        raise MigrationGuardError("external restoration max age must be 1..300 seconds")
+    observed = guards._time(observed_at, "external-restoration observed_at")
+    now = authority._read_clock(clock)
+    if observed > now:
+        raise MigrationGuardError("external restoration evidence is from the future")
+    if now - observed > timedelta(seconds=max_age_seconds):
+        raise MigrationGuardError("external restoration evidence is stale")
+    payload = {
+        "maintenance_state": maintenance_state,
+        "external_health_ok": external_health_ok,
+        "task_submission_ok": task_submission_ok,
+        "routing_verified": routing_verified,
+    }
+    guards.validate_external_restoration(payload)
+    name = f"external-restoration-{secrets.token_hex(8)}"
+    store.write(
+        "evidence",
+        f"{name}.json",
+        {
+            "schema_version": authority.SCHEMA_VERSION,
+            "kind": "external-restoration",
+            "migration_id": migration_id,
+            "collector_sha256": external_restoration_collector_sha256(),
+            "observed_at": observed_at,
+            "payload": payload,
+        },
+    )
+    return name
+
+
+def _cmd_record_external_restoration(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, Any]:
+    store = controller.controller_store(args.authority_dir)
+    name = record_external_restoration_evidence(
+        store,
+        migration_id=args.migration_id,
+        observed_at=args.observed_at,
+        maintenance_state=args.maintenance_state,
+        external_health_ok=args.external_health_ok == "true",
+        task_submission_ok=args.task_submission_ok == "true",
+        routing_verified=args.routing_verified == "true",
+        clock=clock,
+        max_age_seconds=args.max_age_seconds,
+    )
+    return {"evidence_name": name, "kind": "external-restoration"}
+
+
+def _cmd_restore_ingress(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, Any]:
+    store = controller.controller_store(args.authority_dir)
+    auth_ref = _load_auth_ref(args.ingress_auth_file, what="ingress restoration authorization")
+    record = authority.verify_external_restoration(
+        store,
+        clock=clock,
+        authorization=auth_ref,
+        external_restoration=args.external_restoration_name,
+    )
+    return _sanitized_lock_status(record)
+
+
 def _cmd_status(args: argparse.Namespace, _clock: Callable[[], datetime]) -> dict[str, Any]:
     store = controller.controller_store(args.authority_dir)
     return _sanitized_lock_status(authority.read_migration_lock(store))
@@ -535,6 +615,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_recover.add_argument("--action-auth-file", required=True)
     p_recover.add_argument("--expected-revision", type=int, required=True)
 
+    p_ext = sub.add_parser("record-external-restoration")
+    p_ext.add_argument("--authority-dir", required=True)
+    p_ext.add_argument("--migration-id", required=True)
+    p_ext.add_argument("--observed-at", required=True)
+    p_ext.add_argument("--maintenance-state", required=True)
+    p_ext.add_argument("--external-health-ok", required=True, choices=("true", "false"))
+    p_ext.add_argument("--task-submission-ok", required=True, choices=("true", "false"))
+    p_ext.add_argument("--routing-verified", required=True, choices=("true", "false"))
+    p_ext.add_argument("--max-age-seconds", type=int, default=maintenance.MAX_MAINTENANCE_AGE_SECONDS)
+
+    p_ingress = sub.add_parser("restore-ingress")
+    p_ingress.add_argument("--authority-dir", required=True)
+    p_ingress.add_argument("--ingress-auth-file", required=True)
+    p_ingress.add_argument("--external-restoration-name", required=True)
+
     return parser
 
 
@@ -568,6 +663,10 @@ def main(
             result = _cmd_recover_reconcile(args, clock, build_recovery=build_recovery)
         elif args.command == "recover-action":
             result = _cmd_recover_action(args, clock, build_recovery=build_recovery)
+        elif args.command == "record-external-restoration":
+            result = _cmd_record_external_restoration(args, clock)
+        elif args.command == "restore-ingress":
+            result = _cmd_restore_ingress(args, clock)
         else:
             raise MigrationGuardError("unknown command")
     except MigrationGuardError as exc:

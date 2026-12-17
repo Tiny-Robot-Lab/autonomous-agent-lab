@@ -139,6 +139,17 @@ Later reviewed M1 tooling must implement a dedicated pre-production migration lo
   - JSON objects on `stderr` containing `"error"` indicate terminal failure.
   - Maintenance evidence names must be supplied through `stdin` (one name per line).
   - Each maintenance observation must be freshly recorded via `record-maintenance` **after** the corresponding prompt so `observed_at` is at or after `"not_before"` (`lock["updated_at"]`).
+- **Operator CLI M2C ingress restoration protocol (`record-external-restoration` and `restore-ingress`)**:
+  - The CLI does **not** independently probe Cloudflare or the public application.
+  - `record-external-restoration` records a human-accepted observation claim: the operator must first perform and review the required Mac-side external checks (maintenance disabled, external `/health`, public task submission, and origin routing) and record `true` boolean flags only after those checks pass.
+  - `restore-ingress` validates the `INGRESS_RESTORATION` authorization, evidence integrity, freshness, and lock state (`TARGET_APPLICATION_WRITE_ASSUMED -> EXTERNAL_RESTORATION_VERIFIED`); it does **not** itself disable Cloudflare maintenance rules or prove that the external probes actually occurred (preserving the separation between external observation, human acceptance, evidence recording, and authoritative state advancement).
+  - **Collector SHA pinning**: `external-restoration` collector identity is pinned to the SHA-256 of `scripts/candidate_preprod_migration_cli.py`; changing the CLI source changes its collector SHA binding and may require policy reissue (never silently reuse an incompatible collector policy).
+- **M2C-A external-restoration operator truth (accepted)**:
+  - The CLI does not independently probe Cloudflare or the public application. `record-external-restoration` records a human-accepted observation claim, not an independently verified probe result.
+  - The operator must first perform and review the required Mac-side external checks (public health, task submission, routing) and record boolean success values only after those checks pass.
+  - `restore-ingress` validates authorization binding, evidence integrity, freshness, single use, and lock state. It does not itself disable Cloudflare maintenance rules, and its success does not establish that the external probes actually occurred — that assurance comes only from the operator having performed them.
+  - Four distinct phases, each with its own responsible party: external observation (Mac-side checks) -> human acceptance (operator judgment) -> evidence recording (`record-external-restoration`, no lock mutation) -> authoritative state advancement (`restore-ingress`, revision-bound `INGRESS_RESTORATION` authorization plus pinned-collector evidence).
+  - Collector SHA pinning: `evidence.collectors["external-restoration"]` pins the SHA-256 of the CLI source file that recorded the evidence. Changing the CLI source changes its collector digest, so an edited CLI will not match a previously issued policy — reissue the policy rather than silently reusing an incompatible collector binding.
 
 ---
 

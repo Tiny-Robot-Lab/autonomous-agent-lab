@@ -92,7 +92,8 @@ CORE_EVIDENCE_KINDS = frozenset(
 APPLICATION_EVIDENCE_KINDS = frozenset(
     {"target-redis-health", "target-orchestrator-ready", "target-application-validation"}
 )
-EVIDENCE_KINDS = CORE_EVIDENCE_KINDS | APPLICATION_EVIDENCE_KINDS
+INGRESS_EVIDENCE_KINDS = frozenset({"external-restoration"})
+EVIDENCE_KINDS = CORE_EVIDENCE_KINDS | APPLICATION_EVIDENCE_KINDS | INGRESS_EVIDENCE_KINDS
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,63}\Z")
 
@@ -118,6 +119,7 @@ class MigrationState(Enum):
     REDIS_COPY_COMPLETE = "REDIS_COPY_COMPLETE"
     TARGET_REDIS_WRITE_ASSUMED = "TARGET_REDIS_WRITE_ASSUMED"
     TARGET_APPLICATION_WRITE_ASSUMED = "TARGET_APPLICATION_WRITE_ASSUMED"
+    EXTERNAL_RESTORATION_VERIFIED = "EXTERNAL_RESTORATION_VERIFIED"
     INTERRUPTED_HUMAN_REVIEW_REQUIRED = "INTERRUPTED_HUMAN_REVIEW_REQUIRED"
 
 
@@ -348,6 +350,7 @@ REVISION_BOUND_ACTIONS = frozenset(
         MutationAction.RESTART_RESTORATION.value,
         MutationAction.TARGET_SHUTDOWN.value,
         MutationAction.TARGET_VOLUME_REMOVAL.value,
+        MutationAction.INGRESS_RESTORATION.value,
         MutationAction.ROLLBACK.value,
     }
 )
@@ -1376,3 +1379,59 @@ def _load_bound(
     _fail(parse_policy(auth["policy"]).sha256 == record["policy_sha256"], "authorization approves a different policy")
     _fail(auth["lock_revision"] == record["revision"], "authorization is for another lock revision")
     return auth, digest
+
+
+def verify_external_restoration(
+    store: MigrationStore,
+    *,
+    clock: Callable[[], datetime],
+    authorization: AuthorizationReference,
+    external_restoration: str,
+) -> dict[str, Any]:
+    """Advance ``TARGET_APPLICATION_WRITE_ASSUMED`` to ``EXTERNAL_RESTORATION_VERIFIED`` (M2C).
+
+    Requires a fresh, revision-bound ``INGRESS_RESTORATION`` authorization and
+    independently collected ``external-restoration`` evidence. Any validation
+    failure refuses without consuming the authorization or advancing the lock.
+    """
+    guard_fd = store.acquire_updater()
+    try:
+        record = read_migration_lock(store)
+        _fail(record is not None, "no migration lock exists")
+        _fail(
+            record["state"] == MigrationState.TARGET_APPLICATION_WRITE_ASSUMED.value
+            and record["interrupted_from"] is None,
+            "external restoration requires TARGET_APPLICATION_WRITE_ASSUMED",
+        )
+        now = _read_clock(clock)
+        auth, auth_digest = _load_bound(
+            store, authorization, MutationAction.INGRESS_RESTORATION, record, now
+        )
+        policy = parse_policy(record["policy"])
+        _fail(
+            INGRESS_EVIDENCE_KINDS <= policy.collectors.keys(),
+            "policy does not bind external restoration collector",
+        )
+        not_before = guards._time(record["updated_at"], "lock updated_at")
+        payload, ev_digest = _load_evidence(
+            store,
+            external_restoration,
+            "external-restoration",
+            migration_id=record["migration_id"],
+            policy=policy,
+            not_before=not_before,
+            now=now,
+        )
+        _fail(ev_digest not in record["evidence_digests"], "external-restoration evidence was already used")
+        guards.validate_external_restoration(payload)
+        _consume(store, auth, auth_digest, now)
+        return _advance(
+            store,
+            record,
+            now,
+            state=MigrationState.EXTERNAL_RESTORATION_VERIFIED.value,
+            authorization_ids=[*record["authorization_ids"], auth["authorization_id"]],
+            evidence_digests=[*record["evidence_digests"], ev_digest],
+        )
+    finally:
+        os.close(guard_fd)
