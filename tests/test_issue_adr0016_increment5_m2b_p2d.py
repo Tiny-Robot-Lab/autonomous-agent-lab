@@ -710,7 +710,6 @@ def test_migrate_prerecorded_maintenance_predating_transition_fails_closed(
 
 def test_migrate_on_demand_maintenance_gates_succeed_and_eof_fails_closed(
     cli_harness: Harness,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -773,7 +772,7 @@ def test_migrate_on_demand_maintenance_gates_succeed_and_eof_fails_closed(
     assert cli_harness.on_disk()["state"] == "INTERRUPTED_HUMAN_REVIEW_REQUIRED"
 
     # Fresh harness: on-demand gate input succeeds across all transitions to target-apps.
-    ok_root = tmp_path / "ok"
+    ok_root = cli_harness.path.parent / "ok"
     ok_root.mkdir()
     ok_harness = Harness(ok_root)
 
@@ -921,13 +920,13 @@ def test_migrate_malformed_stdin_maintenance_name_fails_closed(
 
 
 def test_migrate_without_maintenance_names_uses_on_demand_default(
-    tmp_path: Path,
+    root: Path,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(controller, "TRUSTED_UID", os.getuid())
     monkeypatch.setattr(controller, "TRUSTED_GID", os.getgid())
-    ok_root = tmp_path / "zero-names"
+    ok_root = root / "zero-names"
     ok_root.mkdir()
     ok_harness = Harness(ok_root)
     monkeypatch.setattr(controller, "ACCEPTED_ANCESTOR_UIDS", ok_harness.store.accepted_ancestor_uids)
