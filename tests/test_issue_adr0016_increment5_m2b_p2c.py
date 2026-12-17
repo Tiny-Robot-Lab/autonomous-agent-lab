@@ -560,3 +560,173 @@ def test_class_e_refuses_shutdown_removal_and_rollback_with_zero_mutations(p2c_h
     assert mutated == []
     assert p2c_harness.on_disk()["state"] == "INTERRUPTED_HUMAN_REVIEW_REQUIRED"
     assert p2c_harness.on_disk()["interrupted_from"] == "TARGET_REDIS_WRITE_ASSUMED"
+
+
+def test_class_d_remove_target_allows_subsequent_restore_and_restart_old_stack(p2c_harness: Harness) -> None:
+    created = _interrupted_class_d(p2c_harness)
+    assert p2c_harness.on_disk()["target_removed_at"] is None
+    inv_digest = guards.validate_topology(_inventory(), guards.TopologyPolicy(snapshot_name="dump.rdb", expected_node_count=6)).digest
+
+    # 1. Remove target in Session 1 -> sets target_removed_at.
+    rec1 = auth.RecoverySession.reopen(
+        p2c_harness.store,
+        clock=p2c_harness.clock,
+        authorization=p2c_harness.grant(
+            auth.MutationAction.RECOVERY_SESSION,
+            ident=f"auth-{next(p2c_harness.names)}",
+            lock_revision=p2c_harness.on_disk()["revision"],
+        ),
+    )
+    t_cons = [{"id": p2c_harness.on_disk()["target"]["container_id"], "service": "redis", "status": "created", **STOPPED}]
+    f1 = rec1.reconcile(
+        observation=p2c_harness.evidence(
+            "recovery-observation", _obs(target_vol=_target_volume(created), target_containers=t_cons)
+        ),
+        source_inventory=p2c_harness.evidence("source-inventory", _inventory()),
+    )
+    assert f1.rollback_class == "D" and f1.eligible_for_review
+    rec1.authorize_target_removal(
+        authorization=p2c_harness.grant(
+            auth.MutationAction.TARGET_VOLUME_REMOVAL,
+            ident=f"auth-{next(p2c_harness.names)}",
+            lock_revision=p2c_harness.on_disk()["revision"],
+        ),
+        observation=p2c_harness.evidence(
+            "recovery-observation", _obs(target_vol=_target_volume(created), target_containers=t_cons)
+        ),
+        source_inventory=p2c_harness.evidence("source-inventory", _inventory()),
+    )
+    rec1.record_target_removal(observation=p2c_harness.evidence("recovery-observation", _obs()))
+    rec1.close()
+    assert p2c_harness.on_disk()["target_removed_at"] is not None
+
+    # 2. Subsequent restore-restarts succeeds with target absent.
+    rec2 = auth.RecoverySession.reopen(
+        p2c_harness.store,
+        clock=p2c_harness.clock,
+        authorization=p2c_harness.grant(
+            auth.MutationAction.RECOVERY_SESSION,
+            ident=f"auth-{next(p2c_harness.names)}",
+            lock_revision=p2c_harness.on_disk()["revision"],
+        ),
+    )
+    f2 = rec2.reconcile(
+        observation=p2c_harness.evidence("recovery-observation", _obs()),
+        source_inventory=p2c_harness.evidence("source-inventory", _inventory()),
+    )
+    assert f2.rollback_class == "D" and f2.eligible_for_review and f2.refusals == ()
+    rec2.authorize_restart_restoration(
+        authorization=p2c_harness.grant(
+            auth.MutationAction.RESTART_RESTORATION,
+            ident=f"auth-{next(p2c_harness.names)}",
+            lock_revision=p2c_harness.on_disk()["revision"],
+        ),
+        observation=p2c_harness.evidence("recovery-observation", _obs()),
+    )
+    rec2.record_restoration(
+        observation=p2c_harness.evidence("recovery-observation", _obs(old_policy="unless-stopped"))
+    )
+    rec2.close()
+
+    # 3. Subsequent restart-old-stack succeeds with target absent.
+    rec3 = auth.RecoverySession.reopen(
+        p2c_harness.store,
+        clock=p2c_harness.clock,
+        authorization=p2c_harness.grant(
+            auth.MutationAction.RECOVERY_SESSION,
+            ident=f"auth-{next(p2c_harness.names)}",
+            lock_revision=p2c_harness.on_disk()["revision"],
+        ),
+    )
+    f3 = rec3.reconcile(
+        observation=p2c_harness.evidence("recovery-observation", _obs(old_policy="unless-stopped")),
+        source_inventory=p2c_harness.evidence("source-inventory", _inventory()),
+    )
+    assert f3.rollback_class == "D" and f3.eligible_for_review
+    rec3.authorize_old_stack_restart(
+        authorization=p2c_harness.grant(
+            auth.MutationAction.ROLLBACK,
+            ident=f"auth-{next(p2c_harness.names)}",
+            lock_revision=p2c_harness.on_disk()["revision"],
+        ),
+        observation=p2c_harness.evidence("recovery-observation", _obs(old_policy="unless-stopped")),
+        source_inventory=p2c_harness.evidence("source-inventory", _inventory()),
+    )
+    rec3.record_old_stack_restart(
+        observation=p2c_harness.evidence(
+            "recovery-observation", _obs(old_running=True, old_policy="unless-stopped")
+        )
+    )
+    rec3.close()
+
+    # 4. Replay / duplicate remove-target and stale revision refuse.
+    with pytest.raises(guards.MigrationGuardError, match="already removed"):
+        guards.validate_target_removable(p2c_harness.on_disk(), _obs(), f3, inv_digest)
+    with pytest.raises(guards.MigrationGuardError, match="another lock revision"):
+        auth.RecoverySession.reopen(
+            p2c_harness.store,
+            clock=p2c_harness.clock,
+            authorization=p2c_harness.grant(
+                auth.MutationAction.RECOVERY_SESSION,
+                ident=f"auth-{next(p2c_harness.names)}",
+                lock_revision=1,
+            ),
+        )
+
+
+def test_unexpected_target_disappearance_and_class_f_g_still_refuse(p2c_harness: Harness) -> None:
+    _interrupted_class_d(p2c_harness)
+    # Without target_removed_at, missing target refuses fail-closed.
+    rec = auth.RecoverySession.reopen(
+        p2c_harness.store,
+        clock=p2c_harness.clock,
+        authorization=p2c_harness.grant(
+            auth.MutationAction.RECOVERY_SESSION,
+            ident=f"auth-{next(p2c_harness.names)}",
+            lock_revision=p2c_harness.on_disk()["revision"],
+        ),
+    )
+    with pytest.raises(guards.MigrationGuardError, match="recorded target volume is missing"):
+        rec.reconcile(
+            observation=p2c_harness.evidence("recovery-observation", _obs()),
+            source_inventory=p2c_harness.evidence("source-inventory", _inventory()),
+        )
+
+    # Class F and Class G remain refused even if target_removed_at is set.
+    inv_digest = guards.validate_topology(_inventory(), guards.TopologyPolicy(snapshot_name="dump.rdb", expected_node_count=6)).digest
+    lock_f = {
+        **p2c_harness.on_disk(),
+        "interrupted_from": "TARGET_APPLICATION_WRITE_ASSUMED",
+        "target_removed_at": p2c_harness.stamp(10),
+    }
+    f_finding = guards.judge_recovery(lock_f, _obs(), inv_digest)
+    assert f_finding.rollback_class == "F" and not f_finding.eligible_for_review
+
+    lock_g = {**p2c_harness.on_disk(), "target_removed_at": p2c_harness.stamp(10)}
+    g_obs = _obs(boot=p2c_harness.stamp(1))
+    g_finding = guards.judge_recovery(lock_g, g_obs, inv_digest)
+    assert g_finding.rollback_class == "G" and not g_finding.eligible_for_review
+
+
+def test_read_migration_lock_target_removed_at_validation_and_historical_compat(p2c_harness: Harness) -> None:
+    _interrupted_class_d(p2c_harness)
+    base_lock = p2c_harness.on_disk()
+    assert base_lock["target_removed_at"] is None
+    assert auth.read_migration_lock(p2c_harness.store) is not None
+
+    # Historical lock without target_removed_at remains accepted.
+    historical = dict(base_lock)
+    historical.pop("target_removed_at")
+    p2c_harness.store._replace_lock(historical)
+    assert auth.read_migration_lock(p2c_harness.store) == historical
+
+    # Valid RFC3339 UTC timestamp is accepted.
+    valid = {**base_lock, "target_removed_at": p2c_harness.stamp(5)}
+    p2c_harness.store._replace_lock(valid)
+    assert auth.read_migration_lock(p2c_harness.store) == valid
+
+    # Malformed timestamps or non-string types fail closed.
+    for bad in ("not-a-timestamp", "", True, 123, "2026-12-17T05:08:21"):
+        p2c_harness.store._replace_lock({**base_lock, "target_removed_at": bad})
+        with pytest.raises(guards.MigrationGuardError, match="target_removed_at"):
+            auth.read_migration_lock(p2c_harness.store)
