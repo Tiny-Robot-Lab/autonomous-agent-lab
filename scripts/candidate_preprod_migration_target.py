@@ -182,22 +182,40 @@ class ComposeTargetRuntime:
             raise MigrationGuardError("target application creation was already attempted")
         self._apps_created = True
         self._verify_bundle(request)
-        existing = self._docker.containers(f"label=com.docker.compose.project={EXPECTED_COMPOSE_PROJECT}")
+        project_filter = f"label=com.docker.compose.project={EXPECTED_COMPOSE_PROJECT}"
+        existing = self._docker.containers(project_filter)
         unexpected = [
             c for c in existing if (c["labels"] or {}).get("com.docker.compose.service") != "redis"
         ]
         if unexpected:
             raise MigrationGuardError("target application containers already exist")
+        redis_before = [
+            c for c in existing if (c["labels"] or {}).get("com.docker.compose.service") == "redis"
+        ]
+        if len(redis_before) != 1 or redis_before[0]["id"] != request.redis_container_id:
+            raise MigrationGuardError("target redis container identity does not match")
         self._docker.text(
             "compose", "--project-name", EXPECTED_COMPOSE_PROJECT,
             "--project-directory", self._bundle_dir,
             "--file", f"{self._bundle_dir}/{RELEASE_COMPOSE_FILE_NAME}",
             "--env-file", self._env_file,
-            "create", "--pull", "never", "--no-build", "--no-recreate", "--no-deps",
+            "create", "--pull", "never", "--no-build", "--no-recreate",
             *guards.WRITER_SERVICES,
             timeout=_COMPOSE_TIMEOUT,
         )  # fmt: skip
         self._verify_env(request.compose_sha256, request.env_sha256, request.accepted_defaults)
+        after = self._docker.containers(project_filter)
+        redis_after = [
+            c for c in after if (c["labels"] or {}).get("com.docker.compose.service") == "redis"
+        ]
+        if len(redis_after) != 1 or redis_after[0]["id"] != request.redis_container_id:
+            raise MigrationGuardError("target redis container changed during application creation")
+        allowed_services = {"redis", *guards.WRITER_SERVICES}
+        extra = [
+            c for c in after if (c["labels"] or {}).get("com.docker.compose.service") not in allowed_services
+        ]
+        if extra:
+            raise MigrationGuardError("unexpected non-writer container created in target project")
         services = guards.validate_target_app_containers(
             target_project_containers(self._docker),
             secret_root=self._secret_root,
