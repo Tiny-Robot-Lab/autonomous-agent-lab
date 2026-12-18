@@ -942,6 +942,27 @@ class DurableMigrationSession:
             self._abandon(failure)
             raise
 
+    def _source_inventory_for_digest(
+        self, record: Mapping[str, Any], topology: guards.TopologyPolicy
+    ) -> Mapping[str, Any]:
+        expected_digest = record["source_digest"]
+        recorded_envelopes = set(record["evidence_digests"])
+        with self._store.directory("evidence") as fd:
+            names = sorted(name for name in os.listdir(fd) if name.endswith(".json"))
+        for name in names:
+            doc, envelope_digest = self._store.read("evidence", name, max_bytes=MAX_EVIDENCE_BYTES)
+            if (
+                envelope_digest not in recorded_envelopes
+                or not isinstance(doc, Mapping)
+                or doc.get("kind") != "source-inventory"
+                or doc.get("migration_id") != record["migration_id"]
+            ):
+                continue
+            payload = doc.get("payload")
+            if guards.validate_topology(payload, topology).digest == expected_digest:
+                return payload
+        raise MigrationGuardError("source persistence baseline evidence is missing")
+
     def assume_application_write(
         self, *, maintenance: str, writers_stopped: str, redis_health: str, target_inventory: str
     ) -> None:
@@ -955,8 +976,12 @@ class DurableMigrationSession:
                 take(redis_health, "target-redis-health"),
                 container_id=record["target"]["container_id"],
             )
-            fresh = guards.validate_topology(take(target_inventory, "target-inventory"), policy.guard.topology)
-            _fail(fresh.digest == record["source_digest"], "target persistence does not match source baseline")
+            source_inv = self._source_inventory_for_digest(record, policy.guard.topology)
+            guards.validate_post_start_persistence(
+                source_inv,
+                take(target_inventory, "target-inventory"),
+                policy.guard.topology,
+            )
             return {"state": MigrationState.TARGET_APPLICATION_WRITE_ASSUMED.value}
 
         self._step(MigrationState.TARGET_REDIS_WRITE_ASSUMED, action)

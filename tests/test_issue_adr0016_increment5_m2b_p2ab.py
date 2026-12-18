@@ -191,6 +191,140 @@ def test_assume_application_write_requires_independent_target_inventory_continui
     assert lock["interrupted_from"] == "TARGET_REDIS_WRITE_ASSUMED"
 
 
+def test_assume_application_write_accepts_post_start_rdb_rewrite_with_unchanged_aof(
+    p2_harness: Harness,
+) -> None:
+    session = _advance_to_target_redis(p2_harness)
+    rewritten = _inventory()
+    for node in rewritten["nodes"]:
+        if node["path"] == "dump.rdb":
+            node["sha256"] = hashlib.sha256(b"rewritten-rdb").hexdigest()
+            node["size"] = len(b"rewritten-rdb")
+            node["mtime_ns"] = 2
+        elif node["path"] == ".":
+            node["mtime_ns"] = 2
+
+    session.assume_application_write(
+        maintenance=p2_harness.evidence("maintenance", MAINTENANCE),
+        writers_stopped=p2_harness.evidence("writers-stopped", dict.fromkeys(guards.WRITER_SERVICES, STOPPED)),
+        redis_health=p2_harness.evidence("target-redis-health", _redis_health()),
+        target_inventory=p2_harness.evidence("target-inventory", rewritten),
+    )
+    assert session.state == auth.MigrationState.TARGET_APPLICATION_WRITE_ASSUMED
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        "aof_modified",
+        "unexplained_root_mtime",
+        "rdb_backward_mtime",
+    ],
+)
+def test_assume_application_write_refuses_unexpected_persistence_changes(
+    p2_harness: Harness, mutator: str
+) -> None:
+    session = _advance_to_target_redis(p2_harness)
+    bad = _inventory()
+    for node in bad["nodes"]:
+        if mutator == "aof_modified" and node["path"] == "appendonlydir/a.1.base.rdb":
+            node["sha256"] = hashlib.sha256(b"tampered").hexdigest()
+            node["size"] = len(b"tampered")
+        elif mutator == "unexplained_root_mtime" and node["path"] == ".":
+            node["mtime_ns"] = 99
+        elif mutator == "rdb_backward_mtime" and node["path"] == "dump.rdb":
+            node["sha256"] = hashlib.sha256(b"rewritten-rdb").hexdigest()
+            node["mtime_ns"] = 0
+
+    with pytest.raises(guards.MigrationGuardError, match="persistence does not match"):
+        session.assume_application_write(
+            maintenance=p2_harness.evidence("maintenance", MAINTENANCE),
+            writers_stopped=p2_harness.evidence("writers-stopped", dict.fromkeys(guards.WRITER_SERVICES, STOPPED)),
+            redis_health=p2_harness.evidence("target-redis-health", _redis_health()),
+            target_inventory=p2_harness.evidence("target-inventory", bad),
+        )
+    lock = p2_harness.on_disk()
+    assert lock["state"] == "INTERRUPTED_HUMAN_REVIEW_REQUIRED"
+    assert lock["interrupted_from"] == "TARGET_REDIS_WRITE_ASSUMED"
+
+
+def test_assume_application_write_refuses_missing_source_baseline_evidence(
+    p2_harness: Harness,
+) -> None:
+    session = _advance_to_target_redis(p2_harness)
+    for p in (p2_harness.path / "evidence").glob("*.json"):
+        if json.loads(p.read_text()).get("kind") == "source-inventory":
+            p.unlink()
+
+    with pytest.raises(guards.MigrationGuardError, match="source persistence baseline evidence is missing"):
+        session.assume_application_write(
+            maintenance=p2_harness.evidence("maintenance", MAINTENANCE),
+            writers_stopped=p2_harness.evidence("writers-stopped", dict.fromkeys(guards.WRITER_SERVICES, STOPPED)),
+            redis_health=p2_harness.evidence("target-redis-health", _redis_health()),
+            target_inventory=p2_harness.evidence("target-inventory", _inventory()),
+        )
+    assert p2_harness.on_disk()["interrupted_from"] == "TARGET_REDIS_WRITE_ASSUMED"
+
+
+def test_pre_start_assume_target_write_still_rejects_rdb_rewrite(p2_harness: Harness) -> None:
+    session, created = p2_harness.copy_started()
+    session.record_copy_verified(
+        verdict=p2_harness.evidence("verifier-verdict", _verdict(created)),
+        source_inventory=p2_harness.evidence("source-inventory", _inventory()),
+        detached=p2_harness.detached(),
+    )
+    rewritten = _inventory()
+    for node in rewritten["nodes"]:
+        if node["path"] == "dump.rdb":
+            node["sha256"] = hashlib.sha256(b"rewritten-rdb").hexdigest()
+            node["size"] = len(b"rewritten-rdb")
+            node["mtime_ns"] = 2
+
+    with pytest.raises(guards.MigrationGuardError, match="target changed after verification"):
+        session.assume_target_write(
+            maintenance=p2_harness.evidence("maintenance", MAINTENANCE),
+            writers_stopped=p2_harness.evidence("writers-stopped", dict.fromkeys(guards.WRITER_SERVICES, STOPPED)),
+            detached=p2_harness.detached(),
+            target_volume=p2_harness.evidence("target-volume", _target_volume(created)),
+            target_inventory=p2_harness.evidence("target-inventory", rewritten),
+            capacity=p2_harness.capacity(),
+        )
+    assert p2_harness.on_disk()["interrupted_from"] == "REDIS_COPY_COMPLETE"
+
+
+def test_validate_post_start_persistence_rejects_incr_aof_modification() -> None:
+    manifest_text = (
+        "file appendonly.aof.1.base.rdb seq 1 type b\n"
+        "file appendonly.aof.1.incr.aof seq 1 type i\n"
+    )
+
+    def _named_inventory() -> dict[str, Any]:
+        inv = _inventory()
+        renames = {
+            "appendonlydir/a.1.base.rdb": "appendonlydir/appendonly.aof.1.base.rdb",
+            "appendonlydir/a.1.incr.aof": "appendonlydir/appendonly.aof.1.incr.aof",
+            "appendonlydir/a.manifest": "appendonlydir/appendonly.aof.manifest",
+        }
+        for node in inv["nodes"]:
+            node["path"] = renames.get(node["path"], node["path"])
+            if node["path"] == "appendonlydir/appendonly.aof.manifest":
+                node["size"] = len(manifest_text)
+                node["sha256"] = hashlib.sha256(manifest_text.encode()).hexdigest()
+        inv["manifest_name"] = "appendonly.aof.manifest"
+        inv["manifest_text"] = manifest_text
+        return inv
+
+    source = _named_inventory()
+    target = _named_inventory()
+    for node in target["nodes"]:
+        if node["path"] == "appendonlydir/appendonly.aof.1.incr.aof":
+            node["sha256"] = hashlib.sha256(b"incr-modified").hexdigest()
+            node["size"] = len(b"incr-modified")
+
+    with pytest.raises(guards.MigrationGuardError, match="persistence does not match"):
+        guards.validate_post_start_persistence(source, target, guards.TopologyPolicy("dump.rdb", 6))
+
+
 def test_target_application_write_assumed_maps_to_recovery_class_f(p2_harness: Harness) -> None:
     session = _advance_to_target_redis(p2_harness)
     session.assume_application_write(
