@@ -540,6 +540,56 @@ def validate_topology(inventory: Any, policy: TopologyPolicy) -> InventorySummar
     )
 
 
+def validate_post_start_persistence(
+    source_inventory: Any, target_inventory: Any, policy: TopologyPolicy
+) -> InventorySummary:
+    """Verify post-start target persistence preserves AOF continuity after Redis startup.
+
+    While ``appendonly yes`` is active and zero application writers have started,
+    Redis may execute a background RDB snapshot that rewrites ``policy.snapshot_name``
+    (and updates ``.`` mtime_ns), whereas every AOF file and manifest must remain
+    byte-identical to the verified source baseline.
+    """
+    source_summary = validate_topology(source_inventory, policy)
+    target_summary = validate_topology(target_inventory, policy)
+    if target_summary.digest == source_summary.digest:
+        return target_summary
+
+    _require(
+        target_inventory["manifest_name"] == source_inventory["manifest_name"]
+        and target_inventory["manifest_text"] == source_inventory["manifest_text"],
+        "target persistence does not match source baseline",
+    )
+    src_nodes = {node["path"]: node for node in source_inventory["nodes"]}
+    tgt_nodes = {node["path"]: node for node in target_inventory["nodes"]}
+
+    def _same_digest_fields(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+        return all(left[key] == right[key] for key in _DIGEST_FIELDS)
+
+    snapshot_rewritten = not _same_digest_fields(src_nodes[policy.snapshot_name], tgt_nodes[policy.snapshot_name])
+    for path, src in src_nodes.items():
+        tgt = tgt_nodes[path]
+        if path == policy.snapshot_name:
+            _require(
+                all(tgt[key] == src[key] for key in ("path", "type", "uid", "gid", "mode", "nlink"))
+                and tgt["size"] > 0
+                and tgt["mtime_ns"] >= src["mtime_ns"],
+                "target persistence does not match source baseline",
+            )
+        elif path == ".":
+            if snapshot_rewritten:
+                _require(
+                    all(tgt[key] == src[key] for key in ("path", "type", "uid", "gid", "mode", "nlink", "size"))
+                    and tgt["mtime_ns"] >= src["mtime_ns"],
+                    "target persistence does not match source baseline",
+                )
+            else:
+                _require(_same_digest_fields(src, tgt), "target persistence does not match source baseline")
+        else:
+            _require(_same_digest_fields(src, tgt), "target persistence does not match source baseline")
+    return target_summary
+
+
 # --- Capacity ----------------------------------------------------------------
 
 
