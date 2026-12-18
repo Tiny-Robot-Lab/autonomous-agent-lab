@@ -862,3 +862,81 @@ def test_a_step_out_of_order_is_refused_and_interrupts(harness: Harness, step: s
         "INTERRUPTED_HUMAN_REVIEW_REQUIRED",
         "MUTATION_STARTED",
     )
+
+
+def test_clean_stop_evidence_above_256kib_is_written_and_read_durably(harness: Harness) -> None:
+    large_log = ("R" * (300 * 1024)) + "\n" + READY + "\n"
+    name = harness.evidence(
+        "clean-stop",
+        {
+            "stop_timeout_seconds": guards.REQUIRED_STOP_TIMEOUT_SECONDS,
+            "log_capture_attached_at": "2026-12-18T04:00:00Z",
+            "stop_requested_at": "2026-12-18T04:00:01Z",
+            "finished_at": "2026-12-18T04:00:02Z",
+            "exit_code": 0,
+            "oom_killed": False,
+            "capture_end_reason": "container_exited",
+            "captured_log": large_log,
+        },
+    )
+    loaded, _ = harness.store.read("evidence", f"{name}.json", max_bytes=auth.MAX_EVIDENCE_BYTES)
+    assert len(loaded["payload"]["captured_log"]) > auth.MAX_RECORD_BYTES
+    assert READY in loaded["payload"]["captured_log"]
+
+
+def test_evidence_exceeding_max_evidence_bytes_fails_closed(harness: Harness) -> None:
+    oversized = {"kind": "clean-stop", "payload": {"captured_log": "X" * auth.MAX_EVIDENCE_BYTES}}
+    with pytest.raises(guards.MigrationGuardError, match="migration record could not be written durably"):
+        harness.store.write("evidence", "oversized.json", oversized)
+    assert not (harness.path / "evidence" / "oversized.json").exists()
+
+
+def test_non_evidence_authority_records_retain_state_file_limit(harness: Harness) -> None:
+    oversized_auth = {"padding": "A" * auth.MAX_RECORD_BYTES}
+    for subdir, filename in (("authorizations", "oversized-auth.json"), (None, "oversized-lock.json")):
+        with pytest.raises(guards.MigrationGuardError, match="migration record could not be written durably"):
+            harness.store.write(subdir, filename, oversized_auth)
+        target = (harness.path / subdir / filename) if subdir else (harness.path / filename)
+        assert not target.exists()
+
+
+def test_existing_evidence_file_write_fails_closed_without_overwrite(harness: Harness) -> None:
+    doc = {"schema_version": 1, "kind": "maintenance", "payload": {"ok": True}}
+    harness.store.write("evidence", "immutable.json", doc)
+    with pytest.raises(guards.MigrationGuardError, match="migration record could not be written durably"):
+        harness.store.write("evidence", "immutable.json", {"schema_version": 1, "kind": "maintenance", "payload": {"ok": False}})
+    loaded, _ = harness.store.read("evidence", "immutable.json", max_bytes=auth.MAX_EVIDENCE_BYTES)
+    assert loaded["payload"] == {"ok": True}
+
+
+def test_evidence_write_unlinks_incomplete_file_even_if_close_also_fails(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_fsync = auth.os.fsync
+    real_close = auth.os.close
+    target_fd: list[int] = []
+    real_open = auth.os.open
+
+    def tracking_open(path, flags, mode=0o777, *, dir_fd=None):
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if path == "double-fault.json":
+            target_fd.append(fd)
+        return fd
+
+    def failing_fsync(fd: int) -> None:
+        if fd in target_fd:
+            raise OSError("simulated fsync failure")
+        real_fsync(fd)
+
+    def failing_close(fd: int) -> None:
+        real_close(fd)
+        if fd in target_fd:
+            raise OSError("simulated close failure")
+
+    monkeypatch.setattr(auth.os, "open", tracking_open)
+    monkeypatch.setattr(auth.os, "fsync", failing_fsync)
+    monkeypatch.setattr(auth.os, "close", failing_close)
+
+    with pytest.raises(guards.MigrationGuardError, match="migration record could not be written durably"):
+        harness.store.write("evidence", "double-fault.json", {"schema_version": 1, "kind": "clean-stop"})
+    assert not (harness.path / "evidence" / "double-fault.json").exists()
