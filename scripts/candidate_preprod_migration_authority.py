@@ -34,6 +34,7 @@ import json
 import os
 import re
 import secrets
+import stat
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -233,9 +234,44 @@ class MigrationStore:
         """Atomic replacement, for lock state transitions only."""
         self._write(None, LOCK_NAME, document, replace=True)
 
+    def _write_evidence(self, dir_fd: int, filename: str, document: dict[str, Any]) -> None:
+        if not filename or "/" in filename or filename in (".", "..") or "\x00" in filename:
+            raise MigrationGuardError("migration record could not be written durably")
+        encoded = (
+            json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
+        if len(encoded) > MAX_EVIDENCE_BYTES:
+            raise MigrationGuardError("migration record could not be written durably")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
+        try:
+            os.fchmod(fd, 0o600)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != self.trusted_uid or st.st_gid != self.trusted_gid:
+                raise MigrationGuardError("migration record could not be written durably")
+            view = memoryview(encoded)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        except Exception:
+            try:
+                os.unlink(filename, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.close(fd)
+        helper._fsync_dir_fd(dir_fd, "migration_record")
+
     def _write(self, subdirectory: str | None, filename: str, document: dict[str, Any], *, replace: bool) -> None:
         with self.directory(subdirectory) as fd:
             try:
+                if subdirectory == "evidence" and not replace:
+                    self._write_evidence(fd, filename, document)
+                    return
                 helper._atomic_write_trusted_json(
                     fd,
                     filename,
