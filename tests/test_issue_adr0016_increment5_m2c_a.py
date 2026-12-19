@@ -632,13 +632,14 @@ def test_m2c_bind_collector_crash_after_consume_and_tampered_audit(
 
 
 def test_m2c_cli_issue_auth_and_bind_ingress_collector_roundtrip(
-    m2c_harness: Harness, tmp_path: Path
+    m2c_harness: Harness,
 ) -> None:
     orig_policy = _reach_target_apps(m2c_harness, include_ingress=False)
     lock_before = m2c_harness.on_disk()
     expected_sha = cli.external_restoration_collector_sha256()
 
-    req_file = tmp_path / "bind-req.json"
+    trusted_dir = m2c_harness.path.parent
+    req_file = trusted_dir / "bind-req.json"
     req_file.write_text(
         json.dumps(
             {
@@ -658,7 +659,7 @@ def test_m2c_cli_issue_auth_and_bind_ingress_collector_roundtrip(
         )
     )
     req_file.chmod(0o600)
-    ingress_req_file = tmp_path / "ingress-req.json"
+    ingress_req_file = trusted_dir / "ingress-req.json"
     ingress_req_file.write_text(
         json.dumps(
             {
@@ -677,7 +678,7 @@ def test_m2c_cli_issue_auth_and_bind_ingress_collector_roundtrip(
         )
     )
     ingress_req_file.chmod(0o600)
-    ref_file = tmp_path / "bind-ref.json"
+    ref_file = trusted_dir / "bind-ref.json"
 
     # Non-bind action rejects --collector-sha256; bind action requires it.
     assert (
