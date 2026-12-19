@@ -39,6 +39,8 @@ def _m2c_policy(*, include_ingress: bool = True) -> dict[str, Any]:
     policy = json.loads(json.dumps(POLICY))
     if include_ingress:
         policy["evidence"]["collectors"]["external-restoration"] = cli.external_restoration_collector_sha256()
+    else:
+        policy["evidence"]["collectors"].pop("external-restoration", None)
     return policy
 
 
@@ -294,7 +296,7 @@ def test_m2c_unbound_collector_and_wrong_state_refuse(
         policy=unbound_policy,
         lock_revision=rev,
     )
-    with pytest.raises(guards.MigrationGuardError, match="collector is not"):
+    with pytest.raises(guards.MigrationGuardError, match="policy does not bind external restoration collector"):
         auth.verify_external_restoration(
             m2c_harness.store, clock=m2c_harness.clock, authorization=auth_ref, external_restoration=ev
         )
@@ -389,3 +391,344 @@ def test_m2c_rejects_reused_external_restoration_digest_in_target_apps_state(
         )
     assert harness.on_disk()["state"] == "TARGET_APPLICATION_WRITE_ASSUMED"
     assert not (harness.path / "consumed" / "auth-ingress-digest-reuse.json").exists()
+
+
+def test_m2c_bind_collector_amends_lock_preserves_m2b_evidence_and_enables_restore_ingress(
+    m2c_harness: Harness,
+) -> None:
+    orig_policy = _reach_target_apps(m2c_harness, include_ingress=False)
+    lock_before = m2c_harness.on_disk()
+    orig_evidence_digests = list(lock_before["evidence_digests"])
+    orig_auth_ids = list(lock_before["authorization_ids"])
+    expected_sha = cli.external_restoration_collector_sha256()
+
+    bind_ref = m2c_harness.grant(
+        auth.MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR,
+        ident="auth-bind-collector-001",
+        policy=orig_policy,
+        lock_revision=lock_before["revision"],
+        collector_sha256=expected_sha,
+    )
+    updated = auth.bind_external_restoration_collector(
+        m2c_harness.store,
+        clock=m2c_harness.clock,
+        authorization=bind_ref,
+        collector_sha256=expected_sha,
+    )
+    assert updated["revision"] == lock_before["revision"] + 1
+    assert updated["state"] == "TARGET_APPLICATION_WRITE_ASSUMED"
+    assert updated["evidence_digests"] == orig_evidence_digests
+    assert updated["authorization_ids"] == [*orig_auth_ids, "auth-bind-collector-001"]
+    assert updated["policy"]["evidence"]["collectors"]["external-restoration"] == expected_sha
+    assert updated["policy_sha256"] != lock_before["policy_sha256"]
+    assert (m2c_harness.path / "consumed" / "auth-bind-collector-001.json").exists()
+
+    # read_migration_lock validates the linked audit record.
+    reloaded = auth.read_migration_lock(m2c_harness.store)
+    assert reloaded is not None and reloaded["policy_amendment"]["collector_sha256"] == expected_sha
+    audit_doc = json.loads((m2c_harness.path / updated["policy_amendment"]["audit_file"]).read_text())
+    assert audit_doc["previous_policy_sha256"] == lock_before["policy_sha256"]
+    assert audit_doc["new_policy_sha256"] == updated["policy_sha256"]
+    assert audit_doc["collector_kind"] == "external-restoration"
+    assert audit_doc["collector_sha256"] == expected_sha
+
+    # Downstream restore-ingress now succeeds with an authorization bound to the amended policy and new revision.
+    m2c_harness.now += timedelta(seconds=2)
+    ev = cli.record_external_restoration_evidence(
+        m2c_harness.store,
+        migration_id=MIGRATION_ID,
+        observed_at=m2c_harness.stamp(),
+        maintenance_state="normal",
+        external_health_ok=True,
+        task_submission_ok=True,
+        routing_verified=True,
+        clock=m2c_harness.clock,
+    )
+    ingress_ref = m2c_harness.grant(
+        auth.MutationAction.INGRESS_RESTORATION,
+        ident="auth-ingress-after-bind",
+        policy=updated["policy"],
+        lock_revision=updated["revision"],
+    )
+    final_lock = auth.verify_external_restoration(
+        m2c_harness.store, clock=m2c_harness.clock, authorization=ingress_ref, external_restoration=ev
+    )
+    assert final_lock["state"] == "EXTERNAL_RESTORATION_VERIFIED"
+    assert final_lock["revision"] == updated["revision"] + 1
+    assert auth.read_migration_lock(m2c_harness.store) == final_lock
+
+
+def test_m2c_bind_collector_rejects_collector_sha256_on_other_actions(m2c_harness: Harness) -> None:
+    with pytest.raises(guards.MigrationGuardError, match="authorization record must contain exactly"):
+        m2c_harness.grant(
+            auth.MutationAction.INGRESS_RESTORATION,
+            ident="auth-bad-field",
+            policy=_m2c_policy(),
+            lock_revision=1,
+            collector_sha256=cli.external_restoration_collector_sha256(),
+        )
+
+
+@pytest.mark.parametrize(
+    ("bad_case", "match"),
+    [
+        ("wrong_collector", "does not match"),
+        ("wrong_migration", "different migration_id"),
+        ("wrong_policy", "different policy"),
+        ("wrong_revision", "another lock revision"),
+        ("wrong_nonce", "nonce does not match"),
+        ("expired", "expired"),
+    ],
+)
+def test_m2c_bind_collector_refuses_invalid_authorization(
+    m2c_harness: Harness, bad_case: str, match: str
+) -> None:
+    orig_policy = _reach_target_apps(m2c_harness, include_ingress=False)
+    lock_before = m2c_harness.on_disk()
+    expected_sha = cli.external_restoration_collector_sha256()
+
+    kwargs: dict[str, Any] = {
+        "ident": f"auth-bad-{bad_case}",
+        "policy": orig_policy,
+        "lock_revision": lock_before["revision"],
+        "collector_sha256": expected_sha,
+    }
+    if bad_case == "wrong_collector":
+        kwargs["collector_sha256"] = "00" * 32
+    elif bad_case == "wrong_migration":
+        kwargs["migration_id"] = "mig-other"
+    elif bad_case == "wrong_policy":
+        altered = json.loads(json.dumps(orig_policy))
+        altered["capacity"]["spare_inodes"] += 1
+        kwargs["policy"] = altered
+    elif bad_case == "wrong_revision":
+        kwargs["lock_revision"] = lock_before["revision"] - 1
+    elif bad_case == "expired":
+        kwargs["expires_at"] = m2c_harness.stamp(1)
+
+    ref = m2c_harness.grant(auth.MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR, **kwargs)
+    if bad_case == "wrong_nonce":
+        ref = auth.AuthorizationReference(ref.authorization_id, "wrong-nonce")
+    elif bad_case == "expired":
+        m2c_harness.now += timedelta(seconds=5)
+
+    with pytest.raises(guards.MigrationGuardError, match=match):
+        auth.bind_external_restoration_collector(
+            m2c_harness.store, clock=m2c_harness.clock, authorization=ref, collector_sha256=expected_sha
+        )
+    assert m2c_harness.on_disk() == lock_before
+    assert not (m2c_harness.path / "consumed" / f"auth-bad-{bad_case}.json").exists()
+
+
+def test_m2c_bind_collector_refuses_reuse_already_bound_wrong_state_and_interrupted(
+    m2c_harness: Harness,
+) -> None:
+    orig_policy = _reach_target_apps(m2c_harness, include_ingress=False)
+    lock_before = m2c_harness.on_disk()
+    expected_sha = cli.external_restoration_collector_sha256()
+
+    ref = m2c_harness.grant(
+        auth.MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR,
+        ident="auth-bind-once",
+        policy=orig_policy,
+        lock_revision=lock_before["revision"],
+        collector_sha256=expected_sha,
+    )
+    updated = auth.bind_external_restoration_collector(
+        m2c_harness.store, clock=m2c_harness.clock, authorization=ref, collector_sha256=expected_sha
+    )
+    # Already bound refuses even with a fresh auth.
+    fresh = m2c_harness.grant(
+        auth.MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR,
+        ident="auth-bind-twice",
+        policy=updated["policy"],
+        lock_revision=updated["revision"],
+        collector_sha256=expected_sha,
+    )
+    with pytest.raises(guards.MigrationGuardError, match="already amended"):
+        auth.bind_external_restoration_collector(
+            m2c_harness.store, clock=m2c_harness.clock, authorization=fresh, collector_sha256=expected_sha
+        )
+    # Interrupted lock refuses.
+    m2c_harness.store._replace_lock(
+        {
+            **lock_before,
+            "state": "INTERRUPTED_HUMAN_REVIEW_REQUIRED",
+            "interrupted_from": "TARGET_APPLICATION_WRITE_ASSUMED",
+        }
+    )
+    with pytest.raises(guards.MigrationGuardError, match="TARGET_APPLICATION_WRITE_ASSUMED"):
+        auth.bind_external_restoration_collector(
+            m2c_harness.store, clock=m2c_harness.clock, authorization=ref, collector_sha256=expected_sha
+        )
+
+
+def test_m2c_bind_collector_crash_after_consume_and_tampered_audit(
+    m2c_harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orig_policy = _reach_target_apps(m2c_harness, include_ingress=False)
+    lock_before = m2c_harness.on_disk()
+    expected_sha = cli.external_restoration_collector_sha256()
+
+    ref = m2c_harness.grant(
+        auth.MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR,
+        ident="auth-bind-crash",
+        policy=orig_policy,
+        lock_revision=lock_before["revision"],
+        collector_sha256=expected_sha,
+    )
+    def _boom(_self: auth.MigrationStore, _doc: dict[str, Any]) -> None:
+        raise OSError("simulated crash before lock commit")
+
+    monkeypatch.setattr(auth.MigrationStore, "_replace_lock", _boom)
+    with pytest.raises(OSError, match="simulated crash"):
+        auth.bind_external_restoration_collector(
+            m2c_harness.store, clock=m2c_harness.clock, authorization=ref, collector_sha256=expected_sha
+        )
+    monkeypatch.undo()
+
+    # Lock remained at old revision, authorization is burned, orphan audit preserved.
+    assert m2c_harness.on_disk() == lock_before
+    assert (m2c_harness.path / "consumed" / "auth-bind-crash.json").exists()
+    _, first_auth_digest = m2c_harness.store.read(
+        "authorizations", "auth-bind-crash.json", max_bytes=auth.MAX_RECORD_BYTES
+    )
+    orphan_audit = m2c_harness.path / f"policy-amendment-rev{lock_before['revision'] + 1}-{first_auth_digest[:16]}.json"
+    assert orphan_audit.exists()
+    with pytest.raises(guards.MigrationGuardError, match="already used"):
+        auth.bind_external_restoration_collector(
+            m2c_harness.store, clock=m2c_harness.clock, authorization=ref, collector_sha256=expected_sha
+        )
+
+    # Without deleting the orphan audit, a fresh authorization creates its own audit and commits.
+    fresh = m2c_harness.grant(
+        auth.MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR,
+        ident="auth-bind-after-crash",
+        policy=orig_policy,
+        lock_revision=lock_before["revision"],
+        collector_sha256=expected_sha,
+    )
+    committed = auth.bind_external_restoration_collector(
+        m2c_harness.store, clock=m2c_harness.clock, authorization=fresh, collector_sha256=expected_sha
+    )
+    _, second_auth_digest = m2c_harness.store.read(
+        "authorizations", "auth-bind-after-crash.json", max_bytes=auth.MAX_RECORD_BYTES
+    )
+    audit_file = m2c_harness.path / committed["policy_amendment"]["audit_file"]
+    assert audit_file.name == f"policy-amendment-rev{committed['revision']}-{second_auth_digest[:16]}.json"
+    assert audit_file.name != orphan_audit.name
+    assert orphan_audit.exists() and audit_file.exists()
+
+    # Tampered or missing committed audit fails read_migration_lock closed.
+    bad_audit = json.loads(audit_file.read_text())
+    bad_audit["collector_sha256"] = "ff" * 32
+    audit_file.chmod(0o600)
+    audit_file.write_text(json.dumps(bad_audit))
+    with pytest.raises(guards.MigrationGuardError, match="audit digest mismatch"):
+        auth.read_migration_lock(m2c_harness.store)
+    audit_file.unlink()
+    with pytest.raises(guards.MigrationGuardError, match="missing, untrusted, or malformed"):
+        auth.read_migration_lock(m2c_harness.store)
+
+
+def test_m2c_cli_issue_auth_and_bind_ingress_collector_roundtrip(
+    m2c_harness: Harness, tmp_path: Path
+) -> None:
+    orig_policy = _reach_target_apps(m2c_harness, include_ingress=False)
+    lock_before = m2c_harness.on_disk()
+    expected_sha = cli.external_restoration_collector_sha256()
+
+    req_file = tmp_path / "bind-req.json"
+    req_file.write_text(
+        json.dumps(
+            {
+                "authorization_id": "auth-cli-bind-001",
+                "action": "bind-external-restoration-collector",
+                "migration_id": MIGRATION_ID,
+                "candidate_id": lock_before["candidate_id"],
+                "manifest_sha256": lock_before["manifest_sha256"],
+                "holder": lock_before["holder"],
+                "issued_at": m2c_harness.stamp(),
+                "expires_at": m2c_harness.stamp(600),
+                "source": lock_before["source"],
+                "policy": orig_policy,
+                "lock_revision": lock_before["revision"],
+                "collector_sha256": expected_sha,
+            }
+        )
+    )
+    req_file.chmod(0o600)
+    ingress_req_file = tmp_path / "ingress-req.json"
+    ingress_req_file.write_text(
+        json.dumps(
+            {
+                "authorization_id": "auth-cli-bad-collector",
+                "action": "ingress-restoration",
+                "migration_id": MIGRATION_ID,
+                "candidate_id": lock_before["candidate_id"],
+                "manifest_sha256": lock_before["manifest_sha256"],
+                "holder": lock_before["holder"],
+                "issued_at": m2c_harness.stamp(),
+                "expires_at": m2c_harness.stamp(600),
+                "source": lock_before["source"],
+                "policy": orig_policy,
+                "lock_revision": lock_before["revision"],
+            }
+        )
+    )
+    ingress_req_file.chmod(0o600)
+    ref_file = tmp_path / "bind-ref.json"
+
+    # Non-bind action rejects --collector-sha256; bind action requires it.
+    assert (
+        cli.main(
+            [
+                "issue-auth",
+                "--authority-dir",
+                str(m2c_harness.path),
+                "--action",
+                "ingress-restoration",
+                "--request-file",
+                str(ingress_req_file),
+                "--reference-out",
+                str(ref_file),
+                "--collector-sha256",
+                expected_sha,
+            ],
+            clock=m2c_harness.clock,
+        )
+        == 1
+    )
+    assert (
+        cli.main(
+            [
+                "issue-auth",
+                "--authority-dir",
+                str(m2c_harness.path),
+                "--action",
+                "bind-external-restoration-collector",
+                "--request-file",
+                str(req_file),
+                "--reference-out",
+                str(ref_file),
+                "--collector-sha256",
+                expected_sha,
+            ],
+            clock=m2c_harness.clock,
+        )
+        == 0
+    )
+    assert (
+        cli.main(
+            [
+                "bind-ingress-collector",
+                "--authority-dir",
+                str(m2c_harness.path),
+                "--auth-file",
+                str(ref_file),
+            ],
+            clock=m2c_harness.clock,
+        )
+        == 0
+    )
+    assert m2c_harness.on_disk()["revision"] == lock_before["revision"] + 1

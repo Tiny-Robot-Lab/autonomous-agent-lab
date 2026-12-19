@@ -108,6 +108,7 @@ class MutationAction(Enum):
     TARGET_SHUTDOWN = "target-shutdown"
     TARGET_VOLUME_REMOVAL = "target-volume-removal"
     INGRESS_RESTORATION = "ingress-restoration"
+    BIND_EXTERNAL_RESTORATION_COLLECTOR = "bind-external-restoration-collector"
     ROLLBACK = "rollback"
     RECOVERY_SESSION = "recovery-session"
 
@@ -387,16 +388,21 @@ REVISION_BOUND_ACTIONS = frozenset(
         MutationAction.TARGET_SHUTDOWN.value,
         MutationAction.TARGET_VOLUME_REMOVAL.value,
         MutationAction.INGRESS_RESTORATION.value,
+        MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR.value,
         MutationAction.ROLLBACK.value,
     }
 )
 
 
 def validate_authorization_record(document: Any) -> Mapping[str, Any]:
-    bound = isinstance(document, Mapping) and str(document.get("action")) in REVISION_BOUND_ACTIONS
-    keys = AUTHORIZATION_KEYS | ({"lock_revision"} if bound else set())
+    action = str(document.get("action")) if isinstance(document, Mapping) else ""
+    bound = action in REVISION_BOUND_ACTIONS
+    bind_collector = action == MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR.value
+    keys = AUTHORIZATION_KEYS | ({"lock_revision"} if bound else set()) | ({"collector_sha256"} if bind_collector else set())
     doc = guards._closed(document, keys, "authorization record")
     _fail(not bound or type(doc["lock_revision"]) is int, "authorization lock revision is invalid")
+    if bind_collector:
+        guards._candidate_field(validate_hex64, doc["collector_sha256"], field="collector sha256")
     _fail(doc["schema_version"] == SCHEMA_VERSION, "authorization schema version is unsupported")
     _name(doc["authorization_id"], "authorization id")
     _fail(doc["action"] in {action.value for action in MutationAction}, "authorization action is unknown")
@@ -517,9 +523,86 @@ _LOCK_KEYS = frozenset(
         "target",
         "target_process_digest",
         "target_removed_at",
+        "policy_amendment",
     }
 )
-_OPTIONAL_LOCK_KEYS = frozenset({"target_removed_at"})
+_OPTIONAL_LOCK_KEYS = frozenset({"target_removed_at", "policy_amendment"})
+
+
+def _validate_policy_amendment(store: MigrationStore, record: Mapping[str, Any]) -> None:
+    raw_meta = record.get("policy_amendment")
+    if raw_meta is None:
+        return
+    meta = guards._closed(
+        raw_meta,
+        {
+            "audit_file",
+            "audit_sha256",
+            "previous_policy_sha256",
+            "new_policy_sha256",
+            "collector_kind",
+            "collector_sha256",
+        },
+        "migration lock policy_amendment",
+    )
+    _fail(isinstance(meta["audit_file"], str) and bool(meta["audit_file"]), "policy amendment audit_file is invalid")
+    guards._candidate_field(validate_hex64, meta["audit_sha256"], field="audit sha256")
+    guards._candidate_field(validate_hex64, meta["previous_policy_sha256"], field="previous policy sha256")
+    guards._candidate_field(validate_hex64, meta["new_policy_sha256"], field="new policy sha256")
+    _fail(meta["collector_kind"] == "external-restoration", "policy amendment collector_kind is invalid")
+    guards._candidate_field(validate_hex64, meta["collector_sha256"], field="collector sha256")
+    audit_doc, audit_sha = store.read(None, meta["audit_file"], max_bytes=MAX_RECORD_BYTES)
+    _fail(audit_sha == meta["audit_sha256"], "policy amendment audit digest mismatch")
+    audit = guards._closed(
+        audit_doc,
+        {
+            "schema_version",
+            "migration_id",
+            "candidate_id",
+            "manifest_sha256",
+            "previous_revision",
+            "new_revision",
+            "previous_policy_sha256",
+            "new_policy_sha256",
+            "collector_kind",
+            "collector_sha256",
+            "authorization_id",
+            "authorization_sha256",
+            "amended_at",
+        },
+        "policy amendment audit",
+    )
+    _fail(audit["schema_version"] == SCHEMA_VERSION, "policy amendment audit schema version is unsupported")
+    _fail(audit["migration_id"] == record["migration_id"], "policy amendment audit migration_id mismatch")
+    _fail(audit["candidate_id"] == record["candidate_id"], "policy amendment audit candidate_id mismatch")
+    _fail(audit["manifest_sha256"] == record["manifest_sha256"], "policy amendment audit manifest_sha256 mismatch")
+    _fail(
+        type(audit["previous_revision"]) is int
+        and type(audit["new_revision"]) is int
+        and audit["new_revision"] == audit["previous_revision"] + 1
+        and audit["new_revision"] <= record["revision"],
+        "policy amendment audit revision mismatch",
+    )
+    _fail(
+        meta["audit_file"] == f"policy-amendment-rev{audit['new_revision']}-{audit['authorization_sha256'][:16]}.json",
+        "policy amendment audit_file name mismatch",
+    )
+    _fail(
+        audit["previous_policy_sha256"] == meta["previous_policy_sha256"]
+        and audit["new_policy_sha256"] == meta["new_policy_sha256"] == record["policy_sha256"]
+        and audit["previous_policy_sha256"] != audit["new_policy_sha256"],
+        "policy amendment audit policy_sha256 mismatch",
+    )
+    _fail(
+        audit["collector_kind"] == meta["collector_kind"] == "external-restoration"
+        and audit["collector_sha256"] == meta["collector_sha256"]
+        and record["policy"]["evidence"]["collectors"].get("external-restoration") == meta["collector_sha256"],
+        "policy amendment audit collector mismatch",
+    )
+    _name(audit["authorization_id"], "authorization id")
+    _fail(audit["authorization_id"] in record["authorization_ids"], "policy amendment authorization is not recorded")
+    guards._candidate_field(validate_hex64, audit["authorization_sha256"], field="authorization sha256")
+    guards._time(audit["amended_at"], "policy amendment amended_at")
 
 
 def read_migration_lock(store: MigrationStore) -> dict[str, Any] | None:
@@ -535,6 +618,7 @@ def read_migration_lock(store: MigrationStore) -> dict[str, Any] | None:
     _fail(parse_policy(record["policy"]).sha256 == record["policy_sha256"], "migration lock policy was altered")
     if record.get("target_removed_at") is not None:
         guards._time(record["target_removed_at"], "migration lock target_removed_at")
+    _validate_policy_amendment(store, record)
     return record
 
 
@@ -1493,6 +1577,84 @@ def verify_external_restoration(
             state=MigrationState.EXTERNAL_RESTORATION_VERIFIED.value,
             authorization_ids=[*record["authorization_ids"], auth["authorization_id"]],
             evidence_digests=[*record["evidence_digests"], ev_digest],
+        )
+    finally:
+        os.close(guard_fd)
+
+
+def bind_external_restoration_collector(
+    store: MigrationStore,
+    *,
+    clock: Callable[[], datetime],
+    authorization: AuthorizationReference,
+    collector_sha256: str,
+) -> dict[str, Any]:
+    """Amend an active M2B lock to bind ``external-restoration`` collector before M2C.
+
+    Requires a fresh, revision-bound ``BIND_EXTERNAL_RESTORATION_COLLECTOR``
+    authorization carrying the exact ``collector_sha256``. Consumes the
+    authorization, writes an immutable audit record, and atomically advances
+    the lock.
+    """
+    guards._candidate_field(validate_hex64, collector_sha256, field="collector sha256")
+    guard_fd = store.acquire_updater()
+    try:
+        record = read_migration_lock(store)
+        _fail(record is not None, "no migration lock exists")
+        _fail(
+            record["state"] == MigrationState.TARGET_APPLICATION_WRITE_ASSUMED.value
+            and record["interrupted_from"] is None,
+            "collector binding requires TARGET_APPLICATION_WRITE_ASSUMED",
+        )
+        _fail(record.get("policy_amendment") is None, "external restoration collector is already amended")
+        current_policy = parse_policy(record["policy"])
+        _fail(
+            "external-restoration" not in current_policy.collectors,
+            "external restoration collector is already bound",
+        )
+        now = _read_clock(clock)
+        auth, auth_digest = _load_bound(
+            store, authorization, MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR, record, now
+        )
+        _fail(auth["collector_sha256"] == collector_sha256, "authorization collector_sha256 does not match")
+        new_policy = json.loads(json.dumps(record["policy"]))
+        new_policy["evidence"]["collectors"]["external-restoration"] = collector_sha256
+        new_policy_sha256 = parse_policy(new_policy).sha256
+        new_revision = record["revision"] + 1
+        audit_filename = f"policy-amendment-rev{new_revision}-{auth_digest[:16]}.json"
+        audit_doc = {
+            "schema_version": SCHEMA_VERSION,
+            "migration_id": record["migration_id"],
+            "candidate_id": record["candidate_id"],
+            "manifest_sha256": record["manifest_sha256"],
+            "previous_revision": record["revision"],
+            "new_revision": new_revision,
+            "previous_policy_sha256": record["policy_sha256"],
+            "new_policy_sha256": new_policy_sha256,
+            "collector_kind": "external-restoration",
+            "collector_sha256": collector_sha256,
+            "authorization_id": auth["authorization_id"],
+            "authorization_sha256": auth_digest,
+            "amended_at": format_timestamp(now),
+        }
+        _consume(store, auth, auth_digest, now)
+        store.write(None, audit_filename, audit_doc)
+        _, audit_sha256 = store.read(None, audit_filename, max_bytes=MAX_RECORD_BYTES)
+        return _advance(
+            store,
+            record,
+            now,
+            policy=new_policy,
+            policy_sha256=new_policy_sha256,
+            authorization_ids=[*record["authorization_ids"], auth["authorization_id"]],
+            policy_amendment={
+                "audit_file": audit_filename,
+                "audit_sha256": audit_sha256,
+                "previous_policy_sha256": record["policy_sha256"],
+                "new_policy_sha256": new_policy_sha256,
+                "collector_kind": "external-restoration",
+                "collector_sha256": collector_sha256,
+            },
         )
     finally:
         os.close(guard_fd)

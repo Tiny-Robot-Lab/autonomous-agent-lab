@@ -351,9 +351,18 @@ def _cmd_issue_auth(args: argparse.Namespace, _clock: Callable[[], datetime]) ->
     }
     if action.value in authority.REVISION_BOUND_ACTIONS:
         required.add("lock_revision")
+    is_bind = action == authority.MutationAction.BIND_EXTERNAL_RESTORATION_COLLECTOR
+    if is_bind and not args.collector_sha256:
+        raise MigrationGuardError("--collector-sha256 is required for bind-external-restoration-collector")
+    if not is_bind and args.collector_sha256 is not None:
+        raise MigrationGuardError("--collector-sha256 is only allowed for bind-external-restoration-collector")
+    if is_bind and "collector_sha256" in req:
+        required.add("collector_sha256")
     doc = guards._closed(req, required, "authorization request")
     if doc["action"] != action.value:
         raise MigrationGuardError("authorization request action does not match --action")
+    if is_bind and "collector_sha256" in doc and doc["collector_sha256"] != args.collector_sha256:
+        raise MigrationGuardError("authorization request collector_sha256 does not match --collector-sha256")
     ref = admin.issue_authorization(
         store,
         authorization_id=doc["authorization_id"],
@@ -367,6 +376,7 @@ def _cmd_issue_auth(args: argparse.Namespace, _clock: Callable[[], datetime]) ->
         source=doc["source"],
         policy=doc["policy"],
         lock_revision=doc.get("lock_revision"),
+        collector_sha256=args.collector_sha256 if is_bind else None,
     )
     _write_trusted_json(
         args.reference_out,
@@ -469,6 +479,18 @@ def _cmd_restore_ingress(args: argparse.Namespace, clock: Callable[[], datetime]
         clock=clock,
         authorization=auth_ref,
         external_restoration=args.external_restoration_name,
+    )
+    return _sanitized_lock_status(record)
+
+
+def _cmd_bind_ingress_collector(args: argparse.Namespace, clock: Callable[[], datetime]) -> dict[str, Any]:
+    store = controller.controller_store(args.authority_dir)
+    auth_ref = _load_auth_ref(args.auth_file, what="collector binding authorization")
+    record = authority.bind_external_restoration_collector(
+        store,
+        clock=clock,
+        authorization=auth_ref,
+        collector_sha256=external_restoration_collector_sha256(),
     )
     return _sanitized_lock_status(record)
 
@@ -579,6 +601,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_issue.add_argument("--action", required=True, choices=[a.value for a in authority.MutationAction])
     p_issue.add_argument("--request-file", required=True)
     p_issue.add_argument("--reference-out", required=True)
+    p_issue.add_argument("--collector-sha256", default=None)
 
     p_maint = sub.add_parser("record-maintenance")
     p_maint.add_argument("--authority-dir", required=True)
@@ -630,6 +653,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingress.add_argument("--ingress-auth-file", required=True)
     p_ingress.add_argument("--external-restoration-name", required=True)
 
+    p_bind = sub.add_parser("bind-ingress-collector")
+    p_bind.add_argument("--authority-dir", required=True)
+    p_bind.add_argument("--auth-file", required=True)
+
     return parser
 
 
@@ -667,6 +694,8 @@ def main(
             result = _cmd_record_external_restoration(args, clock)
         elif args.command == "restore-ingress":
             result = _cmd_restore_ingress(args, clock)
+        elif args.command == "bind-ingress-collector":
+            result = _cmd_bind_ingress_collector(args, clock)
         else:
             raise MigrationGuardError("unknown command")
     except MigrationGuardError as exc:
