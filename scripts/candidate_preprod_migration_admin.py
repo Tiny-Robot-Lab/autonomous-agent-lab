@@ -46,6 +46,7 @@ def issue_authorization(
     source: Mapping[str, Any],
     policy: Mapping[str, Any],
     lock_revision: int | None = None,
+    collector_sha256: str | None = None,
 ) -> authority.AuthorizationReference:
     """Write one authorization record and return its reference with the one-time nonce."""
     _require_trusted_caller(store)
@@ -67,7 +68,9 @@ def issue_authorization(
         "policy": dict(policy),
     }
     if lock_revision is not None:
-        record["lock_revision"] = lock_revision  # required by, and only by, recovery actions
+        record["lock_revision"] = lock_revision  # required by, and only by, revision-bound actions
+    if collector_sha256 is not None:
+        record["collector_sha256"] = collector_sha256  # required by, and only by, collector binding
     authority.validate_authorization_record(record)
     store.write("authorizations", f"{authorization_id}.json", record)
     return authority.AuthorizationReference(authorization_id, nonce)
