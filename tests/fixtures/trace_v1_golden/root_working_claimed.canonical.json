@@ -1,0 +1,1 @@
+{"root_task_id":"root-1","structural_status":"in_progress","tasks":[{"root_task_id":"root-1","task_id":"root-1","turns":[{"assignment_id":"assign-1","bound_agent_id":"research-1","claim_id":"claim-1","execution_kind":"initial","fencing_epoch":1,"task_id":"root-1","turn_id":"turn-1"}]}],"telemetry_status":"not_recorded","version":1}
