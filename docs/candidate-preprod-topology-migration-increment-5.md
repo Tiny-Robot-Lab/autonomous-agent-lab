@@ -124,6 +124,7 @@ Later reviewed M1 tooling must implement a dedicated pre-production migration lo
   9. `REBOOT_VERIFIED`
   10. `COMPLETED`
   11. `INTERRUPTED_HUMAN_REVIEW_REQUIRED`
+- **Implemented states**: `REBOOT_VERIFIED` and `COMPLETED` were proposed here and not implemented. The last successful lock state is `EXTERNAL_RESTORATION_VERIFIED`; M3 closure is recorded outside the lock (section 17).
 
 ---
 
@@ -351,8 +352,10 @@ M0 is ready for command-design review only when all twelve evidence groups (`M0-
 - **M2A**: Final read-only preflight on the pre-production host and explicit human go/no-go gate.
 - **M2B**: Maintenance activation and external denial verification -> stop old writers -> clean stop old Redis -> target volume creation and verified state transfer -> start target stack in order -> local validation; **stop before restoring ingress**.
 - **M2C**: Ingress restoration and Mac-side external verification; **stop before reboot**.
-- **M3**: Separately authorized host reboot verification (`old project` remains stopped, `autonomous-agent-lab` healthy, Redis state continuous, external ingress healthy) -> mark migration lock `COMPLETED` -> human acceptance of migrated topology with old resources retained stopped; **stop before helper installation**.
-- **Later (Increment 5 continuation)**: Helper installation and `sudo-rs` rule/privilege-hardening migration (**H2**), followed by separate **Checkpoint 4B** reconsideration.
+- **M3**: Separately authorized host reboot verification (`old project` remains stopped, `autonomous-agent-lab` healthy, Redis state continuous, external ingress healthy) -> record the reboot evidence and closure outside the migration lock, which remains `EXTERNAL_RESTORATION_VERIFIED` -> human acceptance of migrated topology with old resources retained stopped; **stop before helper installation**.
+- **M3 disposition**: M2D, the operational reboot-survival and historical-retirement checkpoint, was not originally defined as M3. Its accepted evidence supports the applicable M3 closure requirements; [the closure record](review/adr-0016-m3-closure-record.md) states which requirements it covers and which it does not. No `COMPLETED` state is required, and the lock remains `EXTERNAL_RESTORATION_VERIFIED`, revision `17`.
+- **Deferred, not performed at Increment 5 closure**: Helper installation and `sudo-rs` rule/privilege-hardening migration (**H2**), followed by separate **Checkpoint 4B** reconsideration. These were originally planned as an Increment 5 continuation. Increment 5 has since been closed without them; they are not cancelled, no further disposition is recorded, and each still requires separate human authorization.
+- **Later H2 status (2026-12-19)**: administrative hardening was accepted after the closure above; helper installation remains deferred and Checkpoint 4B is not performed. The historical `old project` resources are reported retired. See the [H2 hardening record](review/h2-security-hardening-record.md).
 - **No Increment 6** is created.
 
 ---
