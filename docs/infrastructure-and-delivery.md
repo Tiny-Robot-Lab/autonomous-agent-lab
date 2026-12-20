@@ -45,6 +45,22 @@ The umbrella website [tinyrobotlab.com](https://tinyrobotlab.com) and Tiny Agent
 - **Cloudflare Edge**: Public entry point providing DNS resolution, certificate termination, and ingress routing.
 - **Cloudflare Tunnel**: Authenticated outbound-only tunnel daemon running on `home-core`. Because the connection originates outbound from the host, `home-core` serves no direct public origin traffic.
 
+### Pre-Production Host (`home-core-dev`)
+
+[ADR-0016](adr/0016-build-once-multi-platform-artifact-promotion-and-human-governed-deployment.md)
+defines `home-core-dev` as a separate `linux/arm64` pre-production and integration-validation host,
+reached at `agents-dev.tinyrobotlab.com`. It runs published Candidate Bundles; its `cloudflared`
+tunnel is host infrastructure, not part of the release Compose file. Figure 1 does not depict it.
+
+- **Administrative access**: privileged operations require the maintainer's interactive `sudo`
+  authentication. Unattended agents have no root access. The privileged recovery helper is deferred.
+- **Rebuild and restore risk**: an OCI rebuild, clone or restore may bring back earlier cloud-init
+  privileges and retired SSH keys. Complete the post-rebuild checks in the
+  [H2 hardening record](review/h2-security-hardening-record.md) before trusting the host.
+- **Candidate replacement**: a manual procedure is drafted in the
+  [replacement runbook](review/adr-0016-preprod-candidate-replacement-runbook-draft.md).
+  G0 accepted as a governed procedure. Not authorized for live execution. G1-G7 require separate human authorization.
+
 ## 4. Development, Governance, and Delivery Path
 
 Development and delivery follow an independent engineering lifecycle strictly separated from public request traffic:

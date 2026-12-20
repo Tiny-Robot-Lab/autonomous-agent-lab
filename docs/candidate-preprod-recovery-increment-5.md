@@ -11,6 +11,12 @@ inject fakes or mock low-level process/network boundaries, and no live
 SSH, Docker, HTTP, Cloudflare, or host mutation occurs in repository
 validation.
 
+> **Status note (2026-12-19):** the helper is **not installed**; its installation is deferred. Host
+> hardening has since gone ahead without it: `ubuntu` has no `sudo` and no SSH key, and `tom` needs
+> a password for `sudo`. The account and sudoers statements below record the Checkpoint 4A
+> observation and the design, not the current host. The controller's SSH transport cannot be used
+> in this state. See the [H2 hardening record](review/h2-security-hardening-record.md).
+
 ## Checkpoint 4A Basis for the Amendment
 
 Checkpoint 4A verified on `home-core-dev` (`aarch64`) that the prior
