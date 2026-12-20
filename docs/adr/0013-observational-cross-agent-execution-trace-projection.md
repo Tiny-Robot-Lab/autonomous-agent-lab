@@ -4,6 +4,9 @@ Status: Accepted
 Date accepted: 2026-11-30
 Related issue: https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/issues/36
 Supersedes: N/A
+Partially superseded by: [ADR 0017](0017-execution-story-minimal-governed-operator-projection.md), only for
+Decision 11 and its field source-of-truth table, and only for the new trace contract version (v2). Trace v1 is
+unchanged and this ADR otherwise remains in force.
 
 ## Review status
 
