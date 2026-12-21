@@ -863,8 +863,15 @@ def test_v2_symbols_are_exported_additively_from_the_package() -> None:
     assert len(agent_contracts.__all__) == len(set(agent_contracts.__all__))
 
 
-def test_no_v2_route_is_registered_and_the_v1_route_remains() -> None:
+def test_only_the_literal_v2_routes_are_registered_and_the_v1_route_remains() -> None:
+    # ES-1B kept the contract inert and asserted no v2 route. ES-3 activates
+    # exactly the two literal paths of the ADR-0017 addendum (D2, D4). There is
+    # still no version selector parameter and no other version-shaped path.
     app, _ = _make_app()
     paths = {getattr(route, "path", "") for route in app.routes}
     assert "/api/tasks/{root_task_id}/trace" in paths
-    assert not any("/trace/v" in path for path in paths)
+    assert {p for p in paths if "/trace/" in p} == {"/api/tasks/{root_task_id}/trace/v2"}
+    assert {p for p in paths if "execution-story" in p} == {
+        "/api/tasks/{root_task_id}/execution-story/v1"
+    }
+    assert not any("{version}" in path or "{v}" in path for path in paths)

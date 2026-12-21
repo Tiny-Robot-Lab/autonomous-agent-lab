@@ -17,6 +17,70 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_DELIVERY_MODES = frozenset({"legacy_push", "authenticated_claim"})
 
+TRACE_READER_CAPABILITY = "trace_reader"
+
+
+def merge_trace_reader_principal(
+    principals: dict[str, dict[str, Any]], raw: str
+) -> dict[str, dict[str, Any]]:
+    """Merge the optional single ``trace_reader`` principal into the registry.
+
+    ADR-0017 addendum D3 (Option Y). The entry lives in its own optional
+    setting, outside ``RUNTIME_PRINCIPALS_JSON``, so the four-principal
+    default and the ADR-0016 validators that pin it are untouched. It must be
+    one registry-shaped object that authorizes exactly ``trace_reader``.
+    The merged registry is then validated by the same
+    ``validate_principal_config_registry`` as every other principal, which
+    rejects unexpected fields, a malformed or duplicate digest, a duplicate
+    active ``bound_agent_id`` and an invalid ``active`` value.
+
+    Fails closed with fixed messages that never echo the value. A trace
+    principal without the base registry is refused, so this setting can never
+    create lifecycle configuration by itself.
+    """
+    if not raw.strip():
+        raise ValueError(
+            "Invalid TRACE_READER_PRINCIPAL_JSON configuration: value cannot be empty or whitespace-only"
+        )
+    if not principals:
+        raise ValueError(
+            "Invalid TRACE_READER_PRINCIPAL_JSON configuration: requires RUNTIME_PRINCIPALS_JSON"
+        )
+    try:
+        entry = json.loads(raw.strip())
+    except (json.JSONDecodeError, TypeError, ValueError):
+        raise ValueError("Invalid TRACE_READER_PRINCIPAL_JSON configuration") from None
+    if not isinstance(entry, dict) or not entry:
+        raise ValueError(
+            "Invalid TRACE_READER_PRINCIPAL_JSON configuration: expected one principal object"
+        )
+    principal_id = entry.get("principal_id")
+    if not isinstance(principal_id, str) or not principal_id.strip():
+        raise ValueError(
+            "Invalid TRACE_READER_PRINCIPAL_JSON configuration: principal_id must be a non-empty string"
+        )
+    capabilities = entry.get("authorized_capabilities")
+    if (
+        not isinstance(capabilities, list)
+        or len(capabilities) != 1
+        or not isinstance(capabilities[0], str)
+        or capabilities[0].strip() != TRACE_READER_CAPABILITY
+    ):
+        raise ValueError(
+            "Invalid TRACE_READER_PRINCIPAL_JSON configuration: "
+            f"authorized_capabilities must be exactly ['{TRACE_READER_CAPABILITY}']"
+        )
+    clean_id = principal_id.strip()
+    if any(
+        isinstance(key, str) and key.strip() == clean_id for key in principals
+    ):
+        raise ValueError(
+            "Invalid TRACE_READER_PRINCIPAL_JSON configuration: principal_id duplicates a configured principal"
+        )
+    merged = dict(principals)
+    merged[clean_id] = entry
+    return merged
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -252,6 +316,10 @@ class Settings:
                     principals[item["principal_id"]] = item
             else:
                 raise ValueError("Unsupported RUNTIME_PRINCIPALS_JSON structure")
+
+        raw_trace_reader = os.getenv("TRACE_READER_PRINCIPAL_JSON")
+        if raw_trace_reader is not None:
+            principals = merge_trace_reader_principal(principals, raw_trace_reader)
 
         redis_connection = resolve_redis_connection_from_env()
 

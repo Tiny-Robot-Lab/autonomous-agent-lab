@@ -290,3 +290,102 @@ byte identity; unauthorized access.
 - D5. Should the N-01/N-02 isolated reproduction be authorized, and when? Not required by any gate above.
 - D6. Is a 500 on an actively changing task acceptable for the first release?
 - D7. Threshold schema: project fraction and count (proposed) or fraction only.
+
+---
+
+## Addendum 1: decisions at ES-3
+
+This addendum is append-only. It records the decisions D2, D3, D4, D6 and D7, and the telemetry position, that
+§11 assigned to the ES-3 gate. Nothing above this line is edited, and where an earlier sentence is superseded
+the earlier text stays as the historical record. The ES-0 architecture (C-min, B, D1) is unchanged.
+
+**Status.** The maintainer (Tom Halsan) and the Copilot review accepted this direction in principle and
+authorized bounded ES-3 repository implementation. The text below is the implementation record and is formally
+accepted only when the maintainer accepts it at review. Acceptance of this addendum does not authorize
+credential minting, Redis or host access, candidate publication, deployment or acceptance of any environment.
+
+Baseline for this addendum: `origin/main` `f469c051b989d57ed907ae74ab68da5805fa02fb` (ES-2, PR #327).
+
+### Decisions
+
+- **D2, version selector.** The structural projection is `GET /api/tasks/{root_task_id}/trace/v2`, a literal
+  path. There is no version parameter and no negotiation. Any other version-shaped path (`/trace/v3`,
+  `/trace/V2`, `/execution-story/v2`) is answered by the router with 404 before authentication runs, so it
+  discloses nothing. `GET /api/tasks/{root_task_id}/trace` stays trace-v1 with unchanged bytes and behavior.
+- **D7, threshold schema.** `PARTIAL` projects the canonical GCD-reduced fraction and the derived success count,
+  which is validated as `ceil(children * numerator / denominator)`. `WAIT_ALL` omits both keys. This matches §3
+  and §5 and the ES-1B contract. No change is needed to those sections.
+- **D4, operator delivery.** The server generates the Execution Story. `GET
+  /api/tasks/{root_task_id}/execution-story/v1` returns exactly `ExecutionStory.to_dict()` (ES-1C), built by
+  the pure `build_execution_story` from the one validated trace-v2 projection of that request. It is a separate
+  response from `/trace/v2`, not a wrapper. The path version is `story_version`; the body also carries
+  `template_registry_version` and `trace_version`. No client generates an authoritative narrative. Each request
+  makes one authoritative v2 assembly through the existing assembler and its final reread: no second reader,
+  store, writer or snapshot. No Console integration and no anonymous access. The story's `basis` references name
+  fields of the trace-v2 vocabulary; they are not verifiable against a separately fetched projection, because
+  that fetch is a different read.
+- **Authorization.** Both routes use the existing bearer dependency and require the exact `trace_reader`
+  capability. Missing or invalid credentials give 401, an inactive principal gives 403 at the dependency, and a
+  principal without `trace_reader` gives 403. No execution capability, assignment ownership, recovery or wave
+  operator capability grants access. No assignment proof is read.
+- **D6, error mapping.** On the two new routes, a detected change between the first read and the complete final
+  reread (`AuthoritativeStateChangedError`, a subclass of `CorruptAuthoritativeRecordError`, raised only at
+  the final-reread comparison) is a fixed 409, "Task records changed while being read. Retry." Every other
+  authoritative validation failure, including the v2-only policy and pair checks and a failure of the engine on a
+  validated projection, is one fixed 500, "Task records could not be validated.", which never claims corruption.
+  A torn read during the first pass can only appear as the 500. No `str(exc)` reaches a response, and the server log for these two outcomes records only the outcome and the
+  exception class (not the message, record content, credential or caller-chosen task ID). Trace-v1 is
+  unchanged: its handlers catch the base class, so a final-reread change still returns v1's existing 500 and
+  response bytes. The early root-lineage comparison is not the final reread and stays the base error.
+- **D3, `trace_reader` holder, Option Y.** An optional setting `TRACE_READER_PRINCIPAL_JSON` carries exactly one
+  registry-shaped principal that authorizes exactly `trace_reader`. It is merged into the runtime principal
+  registry and validated by the existing `validate_principal_config_registry` (unique digest, unique active
+  bound agent, explicit `active`, no unexpected fields). A missing base registry, malformed JSON, a capability set
+  other than `["trace_reader"]`, or a principal ID that duplicates a configured principal fails startup with a
+  fixed message that does not echo the value. When the key is absent, behavior is today's four-principal default.
+  The maintainer holds the credential. The principal has no Redis identity, so there is no ACL change and no new
+  Redis authority. A trace principal inside `RUNTIME_PRINCIPALS_JSON` is deliberately not used: the ADR-0016
+  credential generator, recovery controller and privileged helper each pin exactly four principals, and none of
+  them is modified by ES-3. The key is a bare pass-through on the orchestrator in `compose.yaml`. The independent
+  utility `scripts/mint_trace_reader_principal.py` prints one non-secret registry entry, writes the token only to
+  a new 0600 file, takes the pepper from a 0600 file without normalizing it, and has no secret in argv. It has
+  not been run for any real credential. Rotating the pepper (`generate_runtime_credentials.py --rotate`)
+  invalidates the digest, so the trace reader fails closed (401) until a new entry is minted. Revocation is
+  `active: false` (403) or removal (401), followed by an orchestrator restart (principals load at startup).
+  Permanent first-class support for a fifth principal in the governed recovery tooling is a separate ADR-0016
+  follow-up and is not part of ES-3.
+- **Telemetry, T1.** Trace-v2 and the story are structural only. Neither queries `agent.events`, so neither can
+  return the 503 that trace-v1 returns when telemetry storage fails. Their `telemetry_status` is `not_recorded`,
+  which on these paths means telemetry was not queried. It does not show that no events occurred. The ES-1C
+  template `es.telemetry.root.not_recorded` (category `unknown`) now reads: "Operational telemetry is not
+  included in this projection. This does not show that none occurred." The engine knows only what the
+  projection contains, so the wording claims no mechanism. No consumer of the story existed and no release
+  contained it, so `template_registry_version` stays 1. After `/execution-story/v1` is first served outside this
+  repository, any message or template change must bump `template_registry_version`. Attaching telemetry to the
+  story is not decided here and needs its own gate.
+
+### Historical wording this addendum supersedes
+
+| Where | Earlier text | Disposition |
+|---|---|---|
+| §7, "Selector (proposed)" | the path `/trace/v{version}`, accepting `2` only, an unsupported version gets a 4xx, and authentication and capability checks run first | Superseded by D2 for the version selector and the unsupported-version response. Authentication and capability still run first on the literal routes. |
+| §6, third bullet | a reread mismatch is the same 500 as corruption and operator wording must not assert corruption | Resolved for the new routes by D6. Still true of trace-v1. |
+| §11, ES-3 row | "CLI or JSON reader" | Satisfied by the JSON story route under D4. No CLI is required. |
+| Human decisions D2, D3, D4, D6, D7 | open, with proposals marked "(proposed)" | Decided above. D5 remains unrequired and unauthorized. |
+
+### What this addendum does not decide or change
+
+- §3 added fields, §4 and §4a lifecycle and completion meanings, §5 and §5a schema and checks, §7a field
+  governance and §8 provenance categories are unchanged.
+- N-01, N-02, #326, #281 and #282 are untouched, and no expiry materialization trigger is removed. In the
+  hermetic in-memory tests the new routes make only reader calls and never `get_status`; that is not Redis evidence.
+- Writer cutover (§10) is not claimed achieved for any environment. Before a newly generated trace is relied
+  on, the maintainer needs evidence of the running orchestrator revision (candidate manifest, image digest and
+  revision label before and after the task), no second writer running, and a root task created after that
+  observation. Records written before cutover are not covered.
+- The §11 ES-3 exit criterion "one real Redis/ACL exercise" has local, disposable evidence only:
+  `tests/test_issue_321_es3_live_redis_http.py` (opt-in, `live_redis_acl`) ran the real uvicorn entry point
+  against Redis 7.4.12 with the real ACL template and synthetic credentials, and passed three consecutive
+  local runs. It observed no Redis writes, no `agent.events` access and no ACL denials from the new routes,
+  and trace-v1 bytes identical to the ES-2 baseline. It is not an agents-dev or any deployed-environment
+  demonstration, which needs separate authorization. 409 and 503 were not reproduced live.

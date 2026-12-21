@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -65,9 +66,15 @@ from orchestrator.application.queries import (
 )
 from orchestrator.application.trace_assembly import (
     AssembleAuthoritativeTrace,
+    AuthoritativeStateChangedError,
     TraceNotRootError,
 )
+from orchestrator.application.trace_assembly_v2 import AssembleAuthoritativeTraceV2
 from orchestrator.application.trace_query import GetTaskTrace
+from orchestrator.application.trace_query_v2 import (
+    GetExecutionStory,
+    GetTaskTraceV2,
+)
 from orchestrator.application.trace_with_telemetry import (
     AssembleTraceWithTelemetry,
 )
@@ -460,6 +467,98 @@ async def task_trace_endpoint(
             status_code=404, detail=f"Task '{clean_id}' not found"
         )
     return projection.to_dict()
+
+
+logger = logging.getLogger(__name__)
+
+_STATE_CHANGED_DETAIL = "Task records changed while being read. Retry."
+_RECORDS_INVALID_DETAIL = "Task records could not be validated."
+
+
+async def _serve_operator_read(
+    use_case: GetTaskTraceV2 | GetExecutionStory | None,
+    *,
+    not_enabled_detail: str,
+    principal: RuntimePrincipal,
+    root_task_id: str,
+) -> dict[str, Any]:
+    """Shared fixed-string mapping for the trace-v2 and story routes (ADR-0017 D6).
+
+    Authentication already ran in the dependency. A detected final-reread
+    change is a retryable 409. Every other authoritative validation failure,
+    including a failure to serialize the validated result, is one generic 500
+    that never asserts corruption. No ``str(exc)`` reaches a response.
+    """
+    if use_case is None:
+        raise HTTPException(status_code=503, detail=not_enabled_detail)
+    clean_id = str(root_task_id).strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Root task identifier required")
+    try:
+        result = await use_case.execute(principal=principal, root_task_id=clean_id)
+        body = None if result is None else result.to_dict()
+    except CapabilityMismatchError as exc:
+        raise HTTPException(
+            status_code=403, detail="Trace reader capability required"
+        ) from exc
+    except UnauthorizedPrincipalError as exc:
+        raise HTTPException(
+            status_code=401, detail="Invalid runtime credentials"
+        ) from exc
+    except TraceNotRootError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Trace endpoint accepts only a root task identifier",
+        ) from exc
+    except AuthoritativeStateChangedError as exc:
+        # Diagnostics carry the outcome and exception class only: never the
+        # message, record content, the credential, or the caller-chosen task ID.
+        logger.warning(
+            "operator read refused: outcome=state_changed exception=%s",
+            exc.__class__.__name__,
+        )
+        raise HTTPException(status_code=409, detail=_STATE_CHANGED_DETAIL) from exc
+    except (CorruptAuthoritativeRecordError, ValueError, TypeError) as exc:
+        logger.warning(
+            "operator read failed validation: outcome=records_invalid exception=%s",
+            exc.__class__.__name__,
+        )
+        # The seams and ES-2 projection already convert authoritative faults
+        # into CorruptAuthoritativeRecordError. A bare ValueError or TypeError
+        # here can only come from validated output failing to serialize, so
+        # it is never a client input error on these routes.
+        raise HTTPException(
+            status_code=500, detail=_RECORDS_INVALID_DETAIL
+        ) from exc
+    if body is None:
+        raise HTTPException(status_code=404, detail=f"Task '{clean_id}' not found")
+    return body
+
+
+async def task_trace_v2_endpoint(
+    root_task_id: str,
+    request: Request,
+    principal: Annotated[RuntimePrincipal, Depends(get_current_runtime_principal)],
+) -> dict[str, Any]:
+    return await _serve_operator_read(
+        getattr(request.app.state, "get_task_trace_v2", None),
+        not_enabled_detail="Task trace service is not enabled",
+        principal=principal,
+        root_task_id=root_task_id,
+    )
+
+
+async def execution_story_endpoint(
+    root_task_id: str,
+    request: Request,
+    principal: Annotated[RuntimePrincipal, Depends(get_current_runtime_principal)],
+) -> dict[str, Any]:
+    return await _serve_operator_read(
+        getattr(request.app.state, "get_execution_story", None),
+        not_enabled_detail="Execution story service is not enabled",
+        principal=principal,
+        root_task_id=root_task_id,
+    )
 
 
 async def claim_task_endpoint(
@@ -1084,6 +1183,8 @@ def create_app(
     routing_recorder: RoutingRecorder | None = None,
     task_store: AuthoritativeTaskStore | None = None,
     get_task_trace: GetTaskTrace | None = None,
+    get_task_trace_v2: GetTaskTraceV2 | None = None,
+    get_execution_story: GetExecutionStory | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings.from_env()
 
@@ -1204,6 +1305,24 @@ def create_app(
         )
     else:
         resolved_task_trace = None
+    # ES-3 (ADR-0017 addendum): trace-v2 and the Execution Story are structural
+    # only, so they need the authoritative reader and completion boundary but
+    # no telemetry reader. One assembler instance serves both, over the same
+    # backend the v1 trace uses; no second gateway or reader is created.
+    resolved_trace_v2: GetTaskTraceV2 | None = get_task_trace_v2
+    resolved_execution_story: GetExecutionStory | None = get_execution_story
+    if (
+        (resolved_trace_v2 is None or resolved_execution_story is None)
+        and isinstance(resolved_task_store, AuthoritativeTraceReader)
+        and isinstance(resolved_task_store, TurnCompletionStore)
+    ):
+        assembler_v2 = AssembleAuthoritativeTraceV2(
+            AssembleAuthoritativeTrace(resolved_task_store, resolved_task_store)
+        )
+        if resolved_trace_v2 is None:
+            resolved_trace_v2 = GetTaskTraceV2(assembler_v2)
+        if resolved_execution_story is None:
+            resolved_execution_story = GetExecutionStory(assembler_v2)
     claim_task: ClaimTask | None = None
     acknowledge_assignment: AcknowledgeAssignment | None = None
     stage_artifact: StageArtifactUseCase | None = None
@@ -1319,6 +1438,8 @@ def create_app(
     app.state.get_task_children = get_task_children
     app.state.get_task_collaboration = get_task_collaboration
     app.state.get_task_trace = resolved_task_trace
+    app.state.get_task_trace_v2 = resolved_trace_v2
+    app.state.get_execution_story = resolved_execution_story
     app.state.claim_task = claim_task
     app.state.acknowledge_assignment = acknowledge_assignment
     app.state.stage_artifact = stage_artifact
@@ -1362,6 +1483,16 @@ def create_app(
     app.add_api_route(
         "/api/tasks/{root_task_id}/trace",
         task_trace_endpoint,
+        methods=["GET"],
+    )
+    app.add_api_route(
+        "/api/tasks/{root_task_id}/trace/v2",
+        task_trace_v2_endpoint,
+        methods=["GET"],
+    )
+    app.add_api_route(
+        "/api/tasks/{root_task_id}/execution-story/v1",
+        execution_story_endpoint,
         methods=["GET"],
     )
     app.add_api_route("/api/candidates", candidates, methods=["GET"])

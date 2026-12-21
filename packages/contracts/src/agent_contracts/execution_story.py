@@ -290,7 +290,7 @@ _register("es.telemetry.root.partial", "telemetry_root", _O,
 _register("es.telemetry.root.aged_out", "telemetry_root", _U,
           "Operational telemetry for turns that existed is no longer retained (aged out).")
 _register("es.telemetry.root.not_recorded", "telemetry_root", _U,
-          "No operational telemetry is recorded. This does not show that none occurred.")
+          "Operational telemetry is not included in this projection. This does not show that none occurred.")
 _register("es.ordering.not_chronological", "ordering", _U,
           "Statements are grouped by topic and sorted by identifier. Their order is not a "
           "timeline.")

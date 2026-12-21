@@ -54,6 +54,7 @@ services:
       RUNTIME_CREDENTIAL_PEPPER:
       ASSIGNMENT_PROOF_PEPPER:
       RUNTIME_PRINCIPALS_JSON:
+      TRACE_READER_PRINCIPAL_JSON:
     secrets:
       - source: redis_generation
         target: redis_generation
