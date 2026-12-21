@@ -129,6 +129,19 @@ from .errors import (
     NonFallbackInferenceError,
     ProviderFailureSummary,
 )
+from .execution_story import (
+    EXECUTION_STORY_CATEGORIES,
+    EXECUTION_STORY_ORDERING,
+    EXECUTION_STORY_TEMPLATE_REGISTRY_VERSION,
+    EXECUTION_STORY_TEMPLATES,
+    EXECUTION_STORY_VERSION,
+    ExecutionStory,
+    StoryBasisRef,
+    StoryStatement,
+    StoryTemplate,
+    build_execution_story,
+    wave_pair_is_supported,
+)
 from .heartbeat import HeartbeatRunner, parse_heartbeat_interval
 from .inference_health import (
     DEFAULT_HEALTH_PROBE_TIMEOUT_SECONDS,
@@ -429,6 +442,11 @@ __all__ = [
     "DELEGATION_WAVE_CONTRACT_VERSION",
     "DELEGATION_WAVE_PROPOSAL_CONTRACT_VERSION",
     "DELEGATION_WAVE_RESPONSE_CONTRACT_VERSION",
+    "EXECUTION_STORY_CATEGORIES",
+    "EXECUTION_STORY_ORDERING",
+    "EXECUTION_STORY_TEMPLATES",
+    "EXECUTION_STORY_TEMPLATE_REGISTRY_VERSION",
+    "EXECUTION_STORY_VERSION",
     "FORBIDDEN_AUTHORITY_FIELDS",
     "FORBIDDEN_WAVE_AUTHORITY_FIELDS",
     "INFERENCE_HISTORY_NO_RECORD_STATUS",
@@ -565,6 +583,7 @@ __all__ = [
     "DelegationWaveProposalRecord",
     "DelegationWaveProposalRequest",
     "DelegationWaveResponse",
+    "ExecutionStory",
     "FallbackEligibleInferenceError",
     "FallbackTransition",
     "HeartbeatRunner",
@@ -590,6 +609,9 @@ __all__ = [
     "RoutingDecision",
     "RoutingProvenance",
     "StageArtifact",
+    "StoryBasisRef",
+    "StoryStatement",
+    "StoryTemplate",
     "TaskAssignment",
     "TaskContinuation",
     "TaskContinuationV2",
@@ -649,6 +671,7 @@ __all__ = [
     "__version__",
     "build_claim_timed_out_terminal_outcome",
     "build_completion_audit",
+    "build_execution_story",
     "build_terminal_outcome",
     "can_attach_telemetry_to_turn",
     "canonical_json_dumps",
@@ -703,4 +726,5 @@ __all__ = [
     "validate_turn_id_corroboration",
     "validate_turn_telemetry_coverage",
     "validate_turn_telemetry_history_status",
+    "wave_pair_is_supported",
 ]
