@@ -45,6 +45,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from agent_contracts import (
     CONTINUATION_V2_STATE_ACTIVE,
@@ -1614,6 +1615,30 @@ def _assemble_candidate(
     return projection
 
 
+@dataclass(frozen=True)
+class _ValidatedTrace:
+    """Request-local result of one read, validate and reread sequence."""
+
+    candidate: TraceRootProjection
+    root: _TaskSnapshot
+    children: tuple[_TaskSnapshot, ...]
+
+
+@dataclass(frozen=True)
+class TraceV2Evidence:
+    """Already-reread facts handed to the trace-v2 projector.
+
+    Built from the validated, reread snapshots; carrying it adds no read.
+    Holds only the stored lifecycle status per traced task and the root's
+    accepted and resolved wave records (``None`` when there is no wave).
+    """
+
+    candidate: TraceRootProjection
+    lifecycle_status_by_task: Mapping[str, str]
+    accepted_wave: AcceptedDelegationWave | None
+    resolved_wave: ResolvedDelegationWave | None
+
+
 class AssembleAuthoritativeTrace:
     """Assemble the authoritative Increment 2 trace for one root task.
 
@@ -1657,6 +1682,38 @@ class AssembleAuthoritativeTrace:
         if not isinstance(root_task_id, str) or not root_task_id.strip():
             raise ValueError("root_task_id must be a non-empty string")
         clean_root = root_task_id.strip()
+        validated = await self._read_validated(clean_root)
+        return None if validated is None else validated.candidate
+
+    async def execute_v2_evidence(
+        self, root_task_id: str
+    ) -> TraceV2Evidence | None:
+        """Run the same read, validate and reread sequence for trace-v2.
+
+        Performs exactly the reads of :meth:`execute`, in the same order,
+        with the same errors. Returns the validated v1 candidate together
+        with the already-reread facts the v2 projector needs, or ``None``
+        for an unknown task. No extra read is made.
+        """
+        if not isinstance(root_task_id, str) or not root_task_id.strip():
+            raise ValueError("root_task_id must be a non-empty string")
+        validated = await self._read_validated(root_task_id.strip())
+        if validated is None:
+            return None
+        return TraceV2Evidence(
+            candidate=validated.candidate,
+            lifecycle_status_by_task=MappingProxyType(
+                {
+                    validated.root.task_id: validated.root.status,
+                    **{c.task_id: c.status for c in validated.children},
+                }
+            ),
+            accepted_wave=validated.root.accepted_wave,
+            resolved_wave=validated.root.resolved_wave,
+        )
+
+    async def _read_validated(self, clean_root: str) -> _ValidatedTrace | None:
+        """Read, validate and reread one root. Holds no instance state."""
 
         lineage = await self._reader.get_lineage(clean_root)
         if lineage is None:
@@ -1704,4 +1761,6 @@ class AssembleAuthoritativeTrace:
                     f"Authoritative state for child task '{child.task_id}' "
                     "changed during assembly"
                 )
-        return candidate
+        return _ValidatedTrace(
+            candidate=candidate, root=root, children=tuple(children)
+        )
