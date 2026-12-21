@@ -4,6 +4,7 @@
 - **Environment**: `home-core-dev` only (`linux/arm64`), external endpoint `agents-dev.tinyrobotlab.com`
 - **Governing ADR**: [ADR-0016](../adr/0016-build-once-multi-platform-artifact-promotion-and-human-governed-deployment.md)
 - **Shape**: manual, forward-only, human-governed experiment. No new controller, lock state or increment.
+- **Amendment A1** (section 15) narrows section 5 for one exact candidate pair. It is not a general exception. Gate G5R (section 16) is a separate, unapproved gate, and no path to G6 or G7 exists for the A1 candidate without it.
 - **Authority**: this document authorizes nothing. Each gate in section 2 is a separate human decision.
 
 ## Purpose
@@ -19,7 +20,7 @@ STOP and request a separate architecture decision.**
 ## 0. Rules that apply to every step
 
 1. **Forward-only.** No automatic or improvised rollback. On any failure or unexpected output, stop (section 12).
-2. **Never recreate, restart or stop Redis.** Never run `docker compose down`, `docker compose restart`, `--force-recreate`, `--remove-orphans`, or any `up` that omits `--no-deps` and explicit service names.
+2. **Never recreate, restart or stop Redis.** Never run `docker compose down`, `docker compose restart`, `--force-recreate`, `--remove-orphans`, or any `up` that omits `--no-deps` and explicit service names. The only exception is the Redis restart that **one** host reboot causes through its restart policy, and only if that reboot is separately authorized at gate G5R (section 16). The exception covers no command that targets Redis, and it ends with that reboot.
 3. **Keep the currently active bundle directory.** The running Redis container bind-mounts its support scripts and ACL template from it. Moving or deleting it breaks Redis at its next restart or host reboot. It stays until Redis is recreated under separate authorization.
 4. **Do not run migration or recovery tooling**, and do not write to the migration authority directory.
 5. **The historical project's containers, network and Redis volume are retired.** Do not recreate them. The protected migration evidence stays.
@@ -47,6 +48,8 @@ Values shown in angle brackets are private or per-run. Record them in the privat
 | `<LOCK_SHA256>` | Migration lock file hash recorded in section 1 |
 | `<HIST_PROJECT>`, `<HIST_NETWORK>`, `<HIST_VOLUME>` | Retired Compose project, network and volume names, copied exactly from the protected migration evidence |
 | `<NEW_SOURCE_COMMIT>` | Source commit in the new manifest |
+| `<A1S1_SHA256>` | SHA-256 of the reviewed `scripts/candidate_a1_check.py`, recorded when the maintainer accepts the amendment |
+| `<TRACE_HEADER_FILE>` | Private file holding the single header line `Authorization: Bearer <token>` for the minted `trace_reader` credential, created only after minting. Mode `0600`, owned by the operator, on the machine that sends the request, **outside the repository and outside `<EVIDENCE_DIR>`**. Used only as `curl -H @"<TRACE_HEADER_FILE>"`, never in argv, output or evidence. After use it is disposed of securely, or the token is returned to private secret storage |
 | `<NEW_CARRIER_COMMIT>` | Commit on `release-candidates` that added the new bundle |
 | `<MAINTENANCE_PROCEDURE>` | Private maintenance activation and lift procedure (section 8) |
 | `<PROBE_TASK_ID>` | Previously completed task used as the state-continuity probe |
@@ -120,9 +123,19 @@ retired_check() (  # read-only; prints RETIRED or STOP
 
 `manifest_sha256` is computed over the canonical encoding. It is **not** the file hash listed for `candidate-manifest.json` in `SHA256SUMS`.
 
-### New candidate (fill in before G2)
+### New candidate (published at G1; G2 binds these exact values)
 
-`candidate_id`, `manifest_sha256`, source commit, carrier commit, workflow run and `SHA256SUMS` file hash. G2 binds these exact values.
+| Field | Value |
+| :-- | :-- |
+| `candidate_id` | `20261221-99f7bdf11add-r50747126308` |
+| `manifest_sha256` (canonical) | `fe9b30e5b2a31474d1ccf45896428464bcbfa4752b30c55f7670f8f28fe7cdb0` |
+| Source commit | `99f7bdf11addec130b211dc1710aeb81f66a81e0` |
+| Carrier commit | `f2f4d147c193dc97359a8a77a8b8e3615878d30a` |
+| Workflow run | `50747126308` |
+| `SHA256SUMS` file hash | `6d89ee3d2e096038b72e42cf1526e4fdd8c2d2b9d23f22202261d7309e20c13f` |
+| `compose.release.yaml` SHA-256 | `fb538660ed28611d1a1b6d9fee3a6dcb3324ec88ef9c07d2756a2d40d75d564b` |
+
+The operator re-verifies these in section 3. The values above are recorded from G1 evidence and are not themselves a G2 decision.
 
 ### All of these must be true
 
@@ -187,8 +200,9 @@ Each gate is an explicit, recorded decision by Tom. None implies the next.
 | G3 | Staging files and pulling images on the host | G2 |
 | G4 | Activating maintenance | Sections 4, 6 and 7 pre-checks complete |
 | G5 | Replacing the application containers. **Forward-only from here.** | External denial proven, baseline captured |
-| G6 | Lifting maintenance | Section 10 passed |
-| G7 | Accepting or rejecting the deployment | Sections 11 and 13 complete |
+| G5R | One authorized host reboot (ADR-0016 section 16). **Not approved**; see section 16 | A separately approved reboot procedure, section 10 passed |
+| G6 | Lifting maintenance | Section 10 passed, and all three G5R conditions of section 16 met (for the A1 candidate) |
+| G7 | Accepting or rejecting the deployment | Sections 11 and 13 complete, and all three G5R conditions of section 16 met (for the A1 candidate) |
 
 At G5, Tom also states whether the operator may stop the five **new** application containers as containment after a failure. Without that statement, ask first.
 
@@ -272,13 +286,20 @@ Required: four `OK` lines. Record the image IDs. If the index and child IDs diff
 This experiment replaces application images only. Compare old and new bundles on the workstation:
 
 ```bash
-diff <(grep -v '^ *image:' "$OLD_B/compose.release.yaml") <(grep -v '^ *image:' "$B/compose.release.yaml") &&
-  echo "OK: compose differs in image lines only" || echo STOP
+# Amendment A1 (section 15): image lines plus the one reviewed pass-through, checked by A1-S1.
+# The checkout must be clean `main` containing the merged, reviewed checker (section 15).
+eq "$(git status --porcelain | wc -l | tr -d ' ')" "0" "clean checkout"
+eq "$(shasum -a 256 scripts/candidate_a1_check.py | awk '{print $1}')" "<A1S1_SHA256>" "A1-S1 identity"
+.venv/bin/python -I scripts/candidate_a1_check.py "$OLD_B" "$B"
 diff -r "$OLD_B/runtime-support" "$B/runtime-support" && echo "OK: runtime-support" || echo STOP
 q='{redis, secret_contract_version: .rollback.secret_contract_version}'
 eq "$(jq -S "$q" "$B/candidate-manifest.json")" "$(jq -S "$q" "$OLD_B/candidate-manifest.json")" "redis and secret contract"
-git diff --quiet 3e916a199306b710d085a282a31b1c9e28e56095 "<NEW_SOURCE_COMMIT>" -- scripts/container compose.yaml infrastructure/redis &&
+git diff --quiet 3e916a199306b710d085a282a31b1c9e28e56095 "<NEW_SOURCE_COMMIT>" -- scripts/container infrastructure/redis &&
   echo "OK: contracts unchanged" || echo STOP
+eq "$(git diff -U0 --no-color --no-ext-diff 3e916a199306b710d085a282a31b1c9e28e56095 "<NEW_SOURCE_COMMIT>" -- compose.yaml | sed -n '/^@@/,$p' | grep -v '^@@')" \
+   "+      TRACE_READER_PRINCIPAL_JSON:" "compose.yaml: reviewed pass-through only"
+eq "$(git diff --name-only 3e916a199306b710d085a282a31b1c9e28e56095 "<NEW_SOURCE_COMMIT>" -- infrastructure)" \
+   "$(printf 'infrastructure/recovery/helper-identity.template.json\ninfrastructure/recovery/sudoers-tiny-agent-lab-preprod-recovery.template')" "infrastructure: reviewed inert files only"
 git diff 3e916a199306b710d085a282a31b1c9e28e56095 "<NEW_SOURCE_COMMIT>" -- services packages   # for human review
 ```
 
@@ -294,13 +315,27 @@ changed=$(git diff --name-only 3e916a199306b710d085a282a31b1c9e28e56095 "<NEW_SO
 
 This list must not be empty. If a Dockerfile starts copying another path, add it here first.
 
+For the A1 candidate the list must equal exactly these eight paths (any other path is a STOP):
+
+```bash
+eq "$(printf '%s\n' "$changed" | LC_ALL=C sort)" "$(printf '%s\n' \
+  packages/contracts/src/agent_contracts/__init__.py \
+  packages/contracts/src/agent_contracts/execution_story.py \
+  packages/contracts/src/agent_contracts/trace_projection_v2.py \
+  services/orchestrator/src/orchestrator/application/trace_assembly.py \
+  services/orchestrator/src/orchestrator/application/trace_assembly_v2.py \
+  services/orchestrator/src/orchestrator/application/trace_query_v2.py \
+  services/orchestrator/src/orchestrator/config.py \
+  services/orchestrator/src/orchestrator/presentation/api.py | LC_ALL=C sort)" "A1 image inputs"
+```
+
 Required:
 
-- [ ] The only compose differences are application `image:` lines.
+- [ ] The only compose differences are application `image:` lines and, under Amendment A1, the one reviewed pass-through (`candidate_a1_check.py` prints `OK`). The checker pins the exact new candidate id, both compose hashes and the identical Redis block, secret-contract version and ACL-template hash. It does **not** replace the canonical `manifest_sha256` check in section 3, the `SHA256SUMS` hashes, or the registry digest checks in section 4.1. Those remain mandatory.
 - [ ] `runtime-support/` is byte-identical.
 - [ ] The Redis block and secret contract version (currently `1`) are identical.
 - [ ] `scripts/container` is unchanged. It holds the secret entrypoint copied into the images, so a change is a secret and startup contract change.
-- [ ] A written, human-reviewed statement says the new code reads existing Redis state without migration.
+- [ ] A written, human-reviewed statement says the new code reads existing Redis state without migration (draft for G2 in section 15).
 
 Any change to the Compose, Redis, ACL, secret or support contracts means this runbook does not apply. **Stop and request a separate architecture decision.**
 
@@ -471,7 +506,7 @@ redis_facts > "<EVIDENCE_DIR>/redis-before.txt" && echo CAPTURED || echo STOP
 check_runtime
 ```
 
-After replacement, compare:
+After replacement (and before any G5R reboot; the post-reboot comparison is in section 16), compare:
 
 ```bash
 redis_facts > "<EVIDENCE_DIR>/redis-after.txt" &&
@@ -498,6 +533,28 @@ plan=$(dc "<NEW_DIR>" up --dry-run --no-deps --no-build --pull never $APPS 2>&1)
 eq "$(printf '%s\n' "$plan" | grep -oE 'Container [^ ]+' | awk '{print $2}' | LC_ALL=C sort -u | paste -sd' ' -)" \
    "autonomous-agent-lab-analysis-agent-1 autonomous-agent-lab-orchestrator-1 autonomous-agent-lab-research-agent-1 autonomous-agent-lab-research-agent-2-1 autonomous-agent-lab-worker-1" "dry-run scope"
 printf '%s\n' "$plan" | grep -Eqi 'redis|volume|network' && echo "STOP: dry run names redis, a volume or a network" || echo "OK: no redis, volume or network"
+```
+
+Under Amendment A1, also compare the resolved environment key **names** of the old and new bundles (names only, never values). The difference must be empty (the key is unset in `<ENV_FILE>`) or exactly the reviewed key. How an unset bare key appears in `config` has not been observed on this host, so any other result is a stop for review:
+
+```bash
+env_names_check() (  # prints OK or STOP. Names only, never values.
+  set -o pipefail
+  names() { dc "$1" config --format json | jq -r '.services | to_entries[] | .key as $s | (.value.environment // {}) | keys[] | "\($s) \(.)"' | LC_ALL=C sort; }
+  old="<EVIDENCE_DIR>/env-names-old.txt"; new="<EVIDENCE_DIR>/env-names-new.txt"
+  names "<OLD_DIR>" > "$old" || { echo "STOP: old resolved names failed"; return 1; }
+  names "<NEW_DIR>" > "$new" || { echo "STOP: new resolved names failed"; return 1; }
+  [ -s "$old" ] && [ -s "$new" ] || { echo "STOP: empty resolved names"; return 1; }
+  d=$(diff "$old" "$new"); rc=$?
+  case $rc in
+    0) echo "OK: resolved env names identical (key unset in the env file)" ;;
+    1) [ "$(printf '%s\n' "$d" | grep '^[<>]')" = "> orchestrator TRACE_READER_PRINCIPAL_JSON" ] &&
+         echo "OK: resolved env names differ by the reviewed key only" ||
+         { echo "STOP: resolved env names differ beyond the reviewed key"; return 1; } ;;
+    *) echo "STOP: diff failed (exit $rc)"; return 1 ;;
+  esac
+)
+env_names_check
 ```
 
 Required: every line prints `OK` or `CAPTURED`, with no `STOP`. The dry-run output format has not been observed on this host, so a mismatch is a stop for review.
@@ -604,7 +661,7 @@ curl -fsS "http://127.0.0.1:8080/api/tasks/<TASK_ID>/result"
 
 Smoke tasks write state with the new code. Use only non-sensitive prompts.
 
-If the source diff also changes Compose, Redis, entrypoint, persistence or startup behavior, ADR-0016 section 16 requires reboot validation. Such a candidate is outside this experiment.
+If the source diff also changes Compose, Redis, entrypoint, persistence or startup behavior, ADR-0016 section 16 requires reboot validation. For the A1 candidate this is the unapproved gate G5R (section 16): G6 and G7 cannot pass until all three conditions of section 16 are met, and a decision to decline or defer G5R does not meet them. For any other such candidate it remains outside this experiment.
 
 ## 11. External HTTPS and task submission (after G6)
 
@@ -670,7 +727,7 @@ This runbook applies to `home-core-dev` only. It creates no acceptance record, g
 1. Gates G0 to G7 are each recorded, in order.
 2. The deployed application images match the new manifest's index digests and `linux/arm64` children.
 3. At least one application image differs from the previous candidate.
-4. Redis container ID, start time, restart count, image, mounts and volume identity are unchanged.
+4. Redis container ID, image, mounts and volume identity (name, creation time, mountpoint) are unchanged. Redis start time and restart count are unchanged across the replacement (G5). If, and only if, a single host reboot was separately authorized at G5R and performed, start time (and the restart count, which is recorded) may change solely because of that reboot, and that change is recorded rather than compared.
 5. The pre-change probe task result is intact.
 6. External submission was proven denied before the first container stop.
 7. All checks in sections 10 and 11 pass.
@@ -678,4 +735,66 @@ This runbook applies to `home-core-dev` only. It creates no acceptance record, g
 9. No rollback, mutating Redis operation, migration or recovery tooling, or production action occurred.
 10. Evidence is complete and Tom records acceptance.
 
+11. For the A1 candidate, all three G5R conditions of section 16 are met: explicit G5R authorization, successful reboot and restart-survival evidence, and a separate human disposition of the unvalidated recovery obligation. Restart-survival evidence is not presented as recovery validation.
+
 A run that stops safely is a valid experimental result, but it does not meet these criteria.
+
+## 15. Amendment A1: reviewed orchestrator pass-through
+
+- **Status**: architecture direction accepted by Tom for one exact source commit. It authorizes nothing by itself. Each gate stays a separate human decision. No new ADR: this is implementation inside the accepted ADR-0016 and ADR-0017 boundaries (`docs/adr/README.md`).
+- **Binding**: it applies only when all of the following hold, otherwise section 5 stands unmodified and its STOP rule governs:
+  - environment `home-core-dev`;
+  - the running candidate is `20261209-3e916a199306-r48243252383` (source `3e916a199306b710d085a282a31b1c9e28e56095`, `manifest_sha256` `6d0ae1be6166f8f690390b7b9ae4df712aa7cb774d456bda57530caf277ee66b`). X1 established this at directory, revision-label and migration-lock level only (see "Evidence status" below);
+  - the new candidate is exactly `20261221-99f7bdf11add-r50747126308`, source commit `99f7bdf11addec130b211dc1710aeb81f66a81e0`.
+- **Reviewed differences, and only these**:
+  1. `compose.yaml` and the generated `compose.release.yaml` gain one key, `TRACE_READER_PRINCIPAL_JSON`, as a bare pass-through in the orchestrator `environment`, immediately after `RUNTIME_PRINCIPALS_JSON`. In the release Compose it renders as `TRACE_READER_PRINCIPAL_JSON: null`. It implements ADR-0017 Addendum 1 D3. When the key is unset in `<ENV_FILE>`, behavior is the four-principal default; when set, it must be exactly one registry-shaped `trace_reader` principal or startup fails closed.
+  2. `infrastructure/recovery/helper-identity.template.json` and `infrastructure/recovery/sudoers-tiny-agent-lab-preprod-recovery.template` exist in the new source. They are inert, are not Candidate Bundle inputs and are **exclusions only**. They are not authorization to install the recovery helper or any sudo rule (see the [H2 record](h2-security-hardening-record.md)). The sudoers template conflicts with rule 10 and the accepted H2 posture and must not be activated.
+  3. The application image inputs change in exactly the eight paths listed in section 5.
+- **Not changed**: the Redis block, ACL template, secrets mappings, `runtime-support/` bytes, ports, healthchecks, restart policies, volumes and networks; `scripts/container`; the migration authority; rules 0.1 to 0.11 (rule 0.2 gains only the single G5R reboot exception stated there); gates G0 to G7; forward-only deployment; the no-rollback acceptance (`redis_state_rollback_safe: false`).
+- **Checker A1-S1** (`scripts/candidate_a1_check.py`, tests in `tests/test_a1_compose_check.py`): compares the two published bundles read-only, fails closed on any other difference, and prints only paths and identities, never values. It pins the exact old and new candidate ids, source commits and compose hashes, requires each compose to hash to its manifest's `release_compose_sha256`, and requires the identical Redis block, secret-contract version and ACL-template hash in both manifests. It does not compute the canonical `manifest_sha256`, check `SHA256SUMS`, or query the registry, so section 3 (`verify-bundle` and the `SHA256SUMS` hashes) and section 4.1 remain mandatory and independent.
+- **Checker use before G2**: the reviewed checker and this runbook must first be merged to `main` by the maintainer. Section 5 is then run from a clean checkout of that `main`, with the script's SHA-256 recorded as `<A1S1_SHA256>`. Until the merge, the checks cannot be run from `main` and G2 cannot be requested.
+- **Observed on the published pair** (G1 verification): old compose SHA-256 `bd20c1882528afa9688d205229bf062d1e7de31f6069c9e9f84eaa37c2534e9a`, new `fb538660ed28611d1a1b6d9fee3a6dcb3324ec88ef9c07d2756a2d40d75d564b`; the checker printed `OK`, and old-against-old and new-against-old exited non-zero.
+- **Environment changes** (the credential key, provider values, delegation mode): `docker compose restart` and `docker restart` do not re-read the environment and are not used. An environment change is applied by recreating only the affected services under their explicit names, for example `dc "<NEW_DIR>" up -d --no-deps --no-build --pull never orchestrator`, after the human-authorized edit of `<ENV_FILE>`, and only while quiesced. A change to a provider or delegation value needs its own authorization and the recreated services named in it. Section 12 applies to any failure.
+- **Final credential-enabled configuration must be tested after activation.** If `TRACE_READER_PRINCIPAL_JSON` is added after G5, the orchestrator-only recreation is followed by: orchestrator healthy; section 10 image and `check_runtime` checks; the key present by name in the container environment, shown without values (`sudo docker inspect --format '{{json .Config.Env}}' autonomous-agent-lab-orchestrator-1 | jq -r '.[] | split("=")[0]' 2>/dev/null | grep -cx TRACE_READER_PRINCIPAL_JSON` prints `1`); an unauthenticated request to `http://127.0.0.1:8080/api/tasks/a1-g2-nonexistent-root/execution-story/v1` returns `401`; and the same request with the minted bearer (sent from a private header file, `curl -H @"<TRACE_HEADER_FILE>"`, never in argv or output) returns `404`. Any other result is a STOP. A configuration without the key does not stand in for this test, and G5R, if ever authorized, validates only this final configuration.
+- **Draft statement for G2** (section 5 requires a human-reviewed statement): "The source diff from `3e916a1` to `99f7bdf` changes eight image-input files. None is a Redis adapter, Lua script, gateway or persistence module. The changes are the new trace-v2 and Execution Story contract modules, the read-side trace assembly seam, the optional principal setting, and two read-only routes. The new routes make reader calls only, and a local disposable Redis/ACL test observed no Redis writes from them. The new code reads existing Redis state without migration." This is evidence from source review and a local test. It is not a deployed-environment observation.
+- **ADR-0016 section 16**: the Compose change triggers the reboot and recovery gate. It is not waived and not classified as untriggered. See section 16.
+- **Expiry**: A1 ends with the first candidate whose source commit differs from `99f7bdf`.
+
+### Evidence status at G1
+
+| Item | Status |
+| :-- | :-- |
+| Running directory named for the current candidate; `SHA256SUMS` verification passed; revision labels equal the current source commit; lock at `EXTERNAL_RESTORATION_VERIFIED`, revision 17, candidate and manifest identity matching | Reported by Tom (X1), partial |
+| Running image digest equals the manifest's digest for each of the five services (the section 10 image loop pointed at `<OLD_DIR>`) | **Not verified.** Revision labels are weaker than digest parity. Required before G2. |
+| Docker boot facts, Redis AOF file metadata, retained images and Docker space, maintenance, serial console and SSH attestations | Not reported |
+| Published new bundle and registry digests | Verified at G1 by the operator's agent, to be re-run by the operator in sections 3 and 4.1 |
+
+### Remaining prerequisites before G2
+
+- [ ] The reviewed A1-S1 and this runbook merged to `main` by the maintainer, and `<A1S1_SHA256>` recorded.
+- [ ] Section 3 and section 5 checks for `20261221-99f7bdf11add-r50747126308` run from that `main` and recorded by the operator, including `verify-bundle` (canonical `manifest_sha256` `fe9b30e5b2a31474d1ccf45896428464bcbfa4752b30c55f7670f8f28fe7cdb0`) and `candidate_a1_check.py`.
+- [ ] Image-to-manifest digest parity for the five running services verified (the "Not verified" row above).
+- [ ] The other X1 results listed above, including `TASK_DELIVERY_MODE` and `RESEARCH_DELEGATION_MODE`.
+- [ ] Decision on environment **value** changes that would ride the same replacement, applied as described under "Environment changes".
+- [ ] Decision on the `TRACE_READER_PRINCIPAL_JSON` sequencing: absent at G5, then added in a separately authorized, orchestrator-only recreation (recommended), or set at G5.
+- [ ] Acceptance of the section 5 statement above and of no rollback claim.
+- [ ] Separate decision on G5R (section 16). It is not a G2 item, but G6 and G7 depend on it.
+
+## 16. Gate G5R: reboot validation (not approved)
+
+ADR-0016 section 16 requires reboot and recovery validation when Compose changes. Amendment A1 does not waive it. G5R is **not approved**: no reboot procedure is authorized, and nothing in this section authorizes or performs one.
+
+**G6 and G7 cannot pass for the A1 candidate unless all three of these are met, each recorded by Tom:**
+
+1. **Explicit authorization.** G5R is authorized by a recorded decision that approves a specific reboot procedure. A "decided", "declined" or "deferred" G5R is not an authorization.
+2. **Evidence.** The authorized reboot was performed and produced successful restart-survival evidence on the final credential-enabled configuration (section 15).
+3. **Recovery disposition.** The ADR-0016 section 16 recovery obligation, which remains unvalidated, receives a separate recorded human disposition. Restart-survival evidence does not satisfy it and is not recovery validation.
+
+If G5R is not authorized, the A1 candidate does not proceed to G6 or G7.
+
+- **Restart survival is not recovery validation.** Restart survival asks whether the six containers and Redis come back under their restart policies with state intact and ingress still denied. Recovery validation asks whether a failure can be recovered from. The recovery helper is not installed, recovery is manual and human-run over SSH or the serial console, rollback is classified unsafe, and no drill exists. A reboot exercises none of that.
+- **Redis and rule 0.2.** Rule 0.2 holds, with the single exception stated there: the Redis restart caused by one separately authorized host reboot. The authorization must name that restart. No `docker`/`docker compose` command may stop, restart, recreate or remove Redis, and no forced shutdown is part of any procedure.
+- **Redis identity across the reboot.** The comparison is on stable fields: container ID, image, mounts and volume name, creation time and mountpoint. `StartedAt` is expected to change and the restart count is recorded. The section 7 whole-file comparison therefore applies only up to the reboot, and acceptance criterion 4 is read accordingly.
+- **Edge maintenance** must be shown to deny public submission before, during and after the reboot, using the private `<MAINTENANCE_PROCEDURE>`. Its persistence across a host reboot is unevidenced until then.
+- **Evidence to be proposed for approval**: a pre-reboot baseline (boot ID, container table, Redis identity, a probe task saved before the reboot), serial console availability, and the post-reboot comparison above.
+- **Position**: after section 10 and before G6, with maintenance active.
