@@ -111,6 +111,18 @@ class TraceNotRootError(ValueError):
     """Raised when the supplied task exists but is not an authoritative root."""
 
 
+class AuthoritativeStateChangedError(CorruptAuthoritativeRecordError):
+    """Raised only when the complete final reread differs from the first read.
+
+    It subclasses :class:`CorruptAuthoritativeRecordError`, so every existing
+    handler (trace-v1 included) still treats it as the same fail-closed error
+    with unchanged behavior. The v2 and story routes map it to a distinct,
+    retryable response (ADR-0017 addendum, D6). It is raised nowhere else:
+    other authoritative validation failures stay the base error, and the
+    state may have changed for reasons that are not a reread difference.
+    """
+
+
 def _fail(message: str) -> CorruptAuthoritativeRecordError:
     """Build the fail-closed error for structural unavailability."""
     return CorruptAuthoritativeRecordError(message)
@@ -1748,7 +1760,7 @@ class AssembleAuthoritativeTrace:
             self._reader, self._completion_store, clean_root, clean_root
         )
         if reread_root != root:
-            raise _fail(
+            raise AuthoritativeStateChangedError(
                 f"Authoritative state for root task '{clean_root}' changed "
                 "during assembly"
             )
@@ -1757,7 +1769,7 @@ class AssembleAuthoritativeTrace:
                 self._reader, self._completion_store, child.task_id, clean_root
             )
             if reread_child != child:
-                raise _fail(
+                raise AuthoritativeStateChangedError(
                     f"Authoritative state for child task '{child.task_id}' "
                     "changed during assembly"
                 )
