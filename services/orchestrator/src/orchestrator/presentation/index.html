@@ -174,6 +174,12 @@
       align-items: start;
     }
 
+    /* Let columns and cards shrink, so wide content scrolls inside its own box. */
+    .console-grid > *,
+    .console-grid > * > * {
+      min-width: 0;
+    }
+
     .card {
       background: var(--bg-panel);
       border: 1px solid var(--border-subtle);
@@ -1250,6 +1256,7 @@
 
     .timeline-header {
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
       margin-bottom: 4px;
@@ -1260,15 +1267,20 @@
       font-weight: 600;
       color: var(--text-main);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 6px;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .timeline-time {
       font-family: var(--font-mono);
       font-size: 0.6875rem;
       color: var(--text-faint);
-      white-space: nowrap;
+      margin-left: auto;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .timeline-detail {
@@ -1831,15 +1843,23 @@
       return output.join('\n');
     }
 
+    // Zone-aware ISO 8601 only. A timestamp without a zone is never assumed to be UTC.
     function formatTime(isoStr) {
-      if (!isoStr) return '';
-      try {
-        const d = new Date(isoStr);
-        if (isNaN(d.getTime())) return isoStr;
-        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      } catch {
-        return isoStr;
-      }
+      if (!isoStr || !String(isoStr).trim()) return 'unknown';
+      const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|([+-])(\d{2}):?(\d{2}))$/.exec(isoStr);
+      if (!match) return isoStr;
+      const [year, month, day, hour, minute, second, offsetHour, offsetMinute] =
+        [1, 2, 3, 4, 5, 6, 8, 9].map(i => Number(match[i] || 0));
+      if (hour > 23 || minute > 59 || second > 59 || offsetHour > 23 || offsetMinute > 59) return isoStr;
+      const d = new Date(0);
+      d.setUTCFullYear(year, month - 1, day);
+      // Date rolls an impossible day such as 30 February into the next month.
+      if (d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return isoStr;
+      const offset = (match[7] === '-' ? -1 : 1) * (offsetHour * 60 + offsetMinute);
+      d.setUTCHours(hour, minute - offset, second);
+      const utcYear = d.getUTCFullYear();
+      if (utcYear < 0 || utcYear > 9999) return isoStr;
+      return `${d.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
     }
 
     function friendlyAgentName(agentId, agentType) {
