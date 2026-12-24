@@ -258,7 +258,7 @@ No unexplained skips are allowed. The one accepted skip is the opt-in Run 002 re
 
 After deployment, verify on the public console:
 
-1. The header and footer show `v0.6.0`.
+1. The header and footer show `v` followed by the application version in the deployed commit's `packages/contracts/src/agent_contracts/version.py` (currently `v0.6.5` in the repository, which is unreleased).
 2. A general task routes to the General Worker and completes without delegation.
 3. A research task delegates: the Collaboration Lifecycle card appears, shows a wave of three Analysis children, and the parent moves to `Waiting for Children`.
 4. The children complete (possibly one after another on the single Analysis runtime), the wave resolves, the parent shows `Research Resumed (Executing)`, and then `Completed` with a result that includes the child contributions.
