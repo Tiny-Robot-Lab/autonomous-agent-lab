@@ -1,5 +1,7 @@
 # Pre-Production Candidate Replacement Runbook (Draft)
 
+> **Historical status note (2026-12-23).** This runbook records the position at the time it was written and is not a current status report. It authorizes nothing, and no authorization carries over to another candidate. Revise it before any reuse (section 13).
+
 - **Status**: G0 accepted as a governed procedure. Not authorized for live execution. G1-G7 require separate human authorization. The document remains a draft for one first replacement and must be revised before reuse (section 13).
 - **Environment**: `home-core-dev` only (`linux/arm64`), external endpoint `agents-dev.tinyrobotlab.com`
 - **Governing ADR**: [ADR-0016](../adr/0016-build-once-multi-platform-artifact-promotion-and-human-governed-deployment.md)

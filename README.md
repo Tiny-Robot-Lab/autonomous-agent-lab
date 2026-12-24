@@ -35,7 +35,11 @@ The steps below start the full local stack in the intended v0.6.0 demonstration 
    python3.12 -m venv .venv
    .venv/bin/python -m pip install -r requirements-dev.txt
    ```
-2. Copy the template: `cp .env.example .env`.
+2. Copy the template: `cp .env.example .env`. It sets `TINY_AGENT_LAB_REDIS_SECRET_ROOT=./.secrets/redis`, which Compose requires to find the Redis secret files. The path is relative to the directory holding `compose.yaml`.
+
+   **If you already have a `.env`,** do not copy over it, because you would lose your settings and generated credentials. Add the `TINY_AGENT_LAB_REDIS_SECRET_ROOT=./.secrets/redis` line to it by hand. A variable of the same name in your shell takes precedence over `.env`.
+
+   The relative value is for a local checkout only. A release-bundle deployment must set an absolute host path to its own secret directory.
 3. Generate the Redis ACL credentials that Compose mounts as secrets:
    `.venv/bin/python scripts/generate_redis_secrets.py`
    (writes `.secrets/redis/`; check with `--status`).
