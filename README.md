@@ -4,7 +4,8 @@ Tiny Agent Lab is Lab #1 under the [Tiny Robot Lab](https://tinyrobotlab.com) le
 
 It is a non-commercial, open-source educational testbed for exploring how modern AI and autonomous-agent systems actually work by building them from scratch: asynchronous messaging queues, dynamic capability registration, heartbeat liveness policies, evidence-conditioned synthesis, and provider-neutral Clean Architecture boundaries.
 
-- **Current Release:** `v0.6.0 — Multi-Agent Collaboration`
+- **Latest Published Release:** `v0.6.0 — Multi-Agent Collaboration`
+- **Repository Version:** `v0.6.5 — Execution Story Operator Slice` (unreleased)
 - **Live Experimental Lab:** [Tiny Agent Lab](https://agents.tinyrobotlab.com)
 - **Umbrella Website:** [Tiny Robot Lab](https://tinyrobotlab.com)
 
@@ -125,7 +126,7 @@ For full details on our seven validation layers, container packaging tests, isol
 
 ## What comes next
 
-See the [Roadmap](ROADMAP.md). The next priority after v0.6.0 is a non-real-time Execution Story (execution-tree) view. Issue #281 owns runtime work discovery and recovery activation. Planning and Memory remain planned capabilities.
+See the [Roadmap](ROADMAP.md). The repository includes the unreleased v0.6.5 Execution Story operator slice: authenticated `trace/v2` and `execution-story/v1` routes, and an offline reader for saved stories ([draft release notes](docs/releases/v0.6.5.md)). The next planned milestone is v0.7.0 — Planning and Multi-Step Work. The execution-tree view and Issue #281 (runtime work discovery and recovery activation) remain outstanding and are not yet allocated to a milestone. Planning and Memory remain planned capabilities.
 
 ## Scope & Limitations
 

@@ -8,7 +8,7 @@ Tiny Agent Lab follows a capability-oriented development roadmap.
 
 A version milestone is reached when the associated capability works end-to-end, is tested, and can be demonstrated through the platform. Individual implementation details may change as the architecture evolves.
 
-The roadmap is intentionally flexible. Capabilities may move between milestones when experimentation shows that a different sequence produces a stronger architecture. Descriptions of v0.6.0 and later milestones are planning direction, not fixed promises.
+The roadmap is intentionally flexible. Capabilities may move between milestones when experimentation shows that a different sequence produces a stronger architecture. Descriptions of v0.7.0 and later milestones are planning direction, not fixed promises.
 
 ---
 
@@ -203,7 +203,7 @@ Agents can select and invoke tools through standardized capability boundaries ra
 
 # v0.6.0 — Multi-Agent Collaboration
 
-**Status: Implemented in the repository — v0.6.0 release candidate.** Public release is established by the v0.6.0 tag, GitHub Release, production deployment, and production smoke test, not by this document.
+**Status: Released** as [v0.6.0](https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/releases/tag/v0.6.0).
 
 ### Goal
 
@@ -244,13 +244,39 @@ A task can require multiple specialist capabilities and the platform can coordin
 
 ---
 
-# Next Priority After v0.6.0 — Execution Story
+# v0.6.5 — Execution Story Operator Slice
 
-**Status: Next priority (milestone allocation to be reconciled after v0.6.0)**
+**Status: Unreleased.** Implemented in the repository; not yet tagged or published.
 
-The next priority after v0.6.0 is a non-real-time Execution Story: an execution-tree view that explains, after the fact, what a collaborative task actually did, built from the authoritative lifecycle and trace evidence that v0.6.0 already records.
+### Goal
 
-Planning and Memory remain planned capabilities. The exact allocation of Execution Story, Planning, Memory, and hardening work across v0.7.0–v1.0.0 will be reconciled after the v0.6.0 release. The milestone descriptions below are unchanged until then and remain planning direction, not fixed promises.
+Let an authorized operator read, after the fact, what a collaborative task recorded, without inferring what was not recorded.
+
+### Capabilities
+
+- Authenticated `trace/v2` structural projection of a root task
+- Authenticated `execution-story/v1`, a closed-template account built on the server from that projection
+- An offline reader, run from a repository checkout, for a saved story file
+- UTC timestamps and narrow-screen layout improvements in the Prototype Console
+
+### Known Boundaries
+
+- Both routes require a `trace_reader` principal. There is no anonymous or public story access.
+- There is no story viewer in the Prototype Console and no execution tree.
+
+### Version Number
+
+v0.6.5 is a feature release with a patch number. This is a deliberate, one-time exception to the [Versioning Policy](#versioning-policy): it delivers one slice of the Execution Story, and v0.7.0 stays reserved for Planning and Multi-Step Work.
+
+---
+
+# After v0.6.5 — Remaining Execution Story Work
+
+**Status: Not yet allocated to a milestone**
+
+The execution-tree view of what a collaborative task did is not built. Issue #281 (runtime discovery and recovery activation) is also outstanding.
+
+Planning and Memory remain planned capabilities. The allocation of the remaining Execution Story and hardening work across v0.7.0–v1.0.0 has not been decided. The milestone descriptions below remain planning direction, not fixed promises.
 
 ---
 
@@ -432,6 +458,8 @@ Examples:
 - `0.2.2` — Fix Prototype Console formatting
 - `0.2.3` — Improve provider error handling
 
+Exception: `0.6.5` adds a feature (the Execution Story operator slice) under a patch number. It is deliberate and does not change this policy for later releases.
+
 ## Major Release
 
 `1.0.0` represents the point at which the generic autonomous-agent platform is considered stable enough to be installed, understood, extended, and demonstrated without relying on the project's development history.
@@ -440,9 +468,9 @@ Examples:
 
 # Current Position
 
-**Repository version: v0.6.0 — Multi-Agent Collaboration** (public availability is established by the GitHub Release, production deployment, and production smoke test)
+**Repository version: v0.6.5 — Execution Story Operator Slice (unreleased)**
 
-**Previous published release: v0.5.0 — Tool-Using Agents**
+**Latest published release: v0.6.0 — Multi-Agent Collaboration**
 
 Completed:
 
@@ -457,11 +485,12 @@ Foundation
 → Dynamic Orchestration
 → Resilient Multi-Provider Inference
 → Tool-Using Agents
-
-v0.6.0 release candidate:
-
 → Multi-Agent Collaboration
 
-Next priority after v0.6.0:
+Implemented, not yet released:
 
-**Execution Story** — a non-real-time execution-tree view of what a collaborative task did. Issue #281 (runtime discovery and recovery activation) is also post-v0.6.0 work. Planning and Memory remain planned; milestone allocation for v0.7.0–v1.0.0 will be reconciled after v0.6.0. This is planning direction, not a fixed promise.
+→ Execution Story operator slice (v0.6.5)
+
+Planned next:
+
+**v0.7.0 — Planning and Multi-Step Work.** The execution-tree view and Issue #281 remain outstanding and are not yet allocated to a milestone. This is planning direction, not a fixed promise.
