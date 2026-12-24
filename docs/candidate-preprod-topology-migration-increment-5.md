@@ -1,5 +1,7 @@
 # Pre-Production Topology Migration Architecture and M0 Evidence Contract (ADR-0016 Increment 5)
 
+> **Historical status note (2026-12-23).** The "Proposed" status and authorization boundary below describe the time this contract was written. ADR-0016 Increment 5 was later accepted and closed; see the [M3 closure record](review/adr-0016-m3-closure-record.md). This note authorizes nothing and carries no authorization to any candidate.
+
 - **Status**: Proposed Increment 5 topology-migration amendment
 - **Governing ADR**: [ADR-0016](adr/0016-build-once-multi-platform-artifact-promotion-and-human-governed-deployment.md)
 - **Governance note**: This document is not a new ADR and is not Increment 6.
