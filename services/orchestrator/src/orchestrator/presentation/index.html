@@ -450,6 +450,34 @@
       background: var(--bg-panel-elevated);
     }
 
+    /* The submitted prompt that belongs to the active task */
+    .submitted-task {
+      border-left: 2px solid var(--border-subtle);
+      padding-left: 12px;
+      margin-bottom: 16px;
+      min-width: 0;
+      font-size: 0.875rem;
+    }
+
+    .submitted-task p,
+    .submitted-task details > div {
+      margin: 4px 0 0;
+      color: var(--text-main);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .submitted-task summary {
+      cursor: pointer;
+      margin-top: 4px;
+      color: var(--accent-cyan);
+    }
+
+    /* The expanded text replaces the preview rather than repeating it. */
+    .submitted-task:has(details[open]) p {
+      display: none;
+    }
+
     .sr-only {
       position: absolute;
       width: 1px;
@@ -1749,6 +1777,15 @@
             <p class="card-desc">Observes automated routing, in-flight agent state, and synthesized output.</p>
           </div>
 
+          <div class="submitted-task" id="submitted-task" style="display: none;" role="group" aria-labelledby="submitted-task-label">
+            <span class="meta-label" id="submitted-task-label">Submitted prompt</span>
+            <p id="submitted-task-preview"></p>
+            <details id="submitted-task-disclosure">
+              <summary>Full submitted prompt</summary>
+              <div id="submitted-task-full"></div>
+            </details>
+          </div>
+
           <div class="task-meta-bar">
             <div class="meta-top-row">
               <div class="task-id-group">
@@ -1966,6 +2003,10 @@
 
     const activeTaskIdEl = document.getElementById('active-task-id');
     const copyStatusEl = document.getElementById('copy-status');
+    const submittedTaskEl = document.getElementById('submitted-task');
+    const submittedPreviewEl = document.getElementById('submitted-task-preview');
+    const submittedDisclosureEl = document.getElementById('submitted-task-disclosure');
+    const submittedFullEl = document.getElementById('submitted-task-full');
     const routingStatusEl = document.getElementById('task-routing-status');
     const progressBarEl = document.getElementById('task-progress-bar');
     const resultContentEl = document.getElementById('result-content');
@@ -2129,8 +2170,23 @@
       if (button) copyTaskId(button);
     });
 
-    function showActiveTaskId(taskId) {
+    // The ID and the prompt are set together, so one task's prompt is never
+    // shown with another's ID. Held in the page only.
+    function showActiveTask(taskId, prompt) {
       activeTaskIdEl.innerHTML = taskIdHtml(taskId, 'active task', 'active') || 'None';
+      showSubmittedPrompt(prompt);
+    }
+
+    function showSubmittedPrompt(prompt) {
+      const characters = Array.from(prompt);
+      const long = characters.length > 200 || prompt.split('\n').length > 3;
+      submittedPreviewEl.textContent = long
+        ? `${characters.slice(0, 200).join('').replace(/\s+/g, ' ').trim()}…`
+        : prompt;
+      submittedFullEl.textContent = long ? prompt : '';
+      submittedDisclosureEl.open = false;
+      submittedDisclosureEl.style.display = long ? 'block' : 'none';
+      submittedTaskEl.style.display = 'block';
     }
 
     // Copy Result
@@ -2152,6 +2208,7 @@
         const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/routing`);
         if (res.ok) {
           const decision = await res.json();
+          if (taskId !== activeTaskId) return null;
           currentRoutingDecision = decision;
           renderRoutingPipeline(decision, false);
           return decision;
@@ -2890,6 +2947,7 @@
         const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/collaboration`);
         if (res.ok && activeTaskId === taskId) {
           const data = await res.json();
+          if (activeTaskId !== taskId) return;
           if (data && data.has_collaboration) {
             renderCollaborationLifecycle(data);
           } else {
@@ -2931,8 +2989,10 @@
 
       try {
         const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/result`);
+        if (activeTaskId !== taskId) return;
         if (res.status === 200) {
           const data = await res.json();
+          if (activeTaskId !== taskId) return;
           if (data.status === 'completed') {
             lastRawResultOutput = data.output || '';
             resultContentEl.innerHTML = safeFormatResult(data.output);
@@ -2945,6 +3005,7 @@
               const telemRes = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/telemetry`);
               if (telemRes.ok && activeTaskId === taskId) {
                 const envelope = await telemRes.json();
+                if (activeTaskId !== taskId) return;
                 const telem = envelope && typeof envelope === 'object' && !Array.isArray(envelope)
                   ? envelope.inference_telemetry
                   : null;
@@ -2997,6 +3058,7 @@
               const telemRes = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/telemetry`);
               if (telemRes.ok && activeTaskId === taskId) {
                 const envelope = await telemRes.json();
+                if (activeTaskId !== taskId) return;
                 if (envelope && typeof envelope === 'object' && !Array.isArray(envelope)) {
                   currentTelemetryEnvelope = envelope;
                   renderInferenceMeta(envelope.inference_telemetry);
@@ -3004,13 +3066,15 @@
                   currentTelemetryEnvelope = null;
                   clearInferenceMeta();
                 }
-              } else {
+              } else if (activeTaskId === taskId) {
                 currentTelemetryEnvelope = null;
                 clearInferenceMeta();
               }
             } catch {
-              currentTelemetryEnvelope = null;
-              clearInferenceMeta();
+              if (activeTaskId === taskId) {
+                currentTelemetryEnvelope = null;
+                clearInferenceMeta();
+              }
             }
             return;
           } else if (data.status === 'cancelled') {
@@ -3095,10 +3159,12 @@
             const cap = errJson.detail.capability || 'required capability';
             const msg = errJson.detail.message || errDetail;
             const rejTaskId = errJson.detail.task_id || null;
-            if (rejTaskId) {
-              activeTaskId = rejTaskId;
-              showActiveTaskId(rejTaskId);
-            }
+            // The rejected submission replaces the previous task on this card.
+            activeTaskId = rejTaskId;
+            showActiveTask(rejTaskId, promptText);
+            lastRawResultOutput = '';
+            copyResultBtn.disabled = true;
+            progressBarEl.style.display = 'none';
             renderRoutingUnavailable(cap, msg, rejTaskId);
             if (rejTaskId) {
               fetchRoutingDecision(rejTaskId).then(dec => {
@@ -3124,7 +3190,7 @@
 
         // Update UI for active task
         clearInferenceMeta();
-        showActiveTaskId(activeTaskId);
+        showActiveTask(activeTaskId, promptText);
         copyResultBtn.disabled = true;
         resultContentEl.innerHTML = '<span class="result-placeholder">Task accepted. Processing and synthesizing response...</span>';
         progressBarEl.style.display = 'block';
