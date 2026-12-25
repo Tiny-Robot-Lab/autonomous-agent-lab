@@ -246,7 +246,7 @@ A task can require multiple specialist capabilities and the platform can coordin
 
 # v0.6.5 — Execution Story Operator Slice
 
-**Status: Unreleased.** Implemented in the repository; not yet tagged or published.
+**Status: Unreleased.** Implemented and validated in the repository; not tagged, published or deployed to production.
 
 ### Goal
 
@@ -263,6 +263,16 @@ Let an authorized operator read, after the fact, what a collaborative task recor
 
 - Both routes require a `trace_reader` principal. There is no anonymous or public story access.
 - There is no story viewer in the Prototype Console and no execution tree.
+- In the demonstration wave, the three Analysis children can return identical reports: the deterministic analyzer does not use a child's stated intent.
+
+### Validation Status
+
+- **Repository:** test suites, CI and CodeQL, and one delegated task on a fresh local stack (arm64).
+- **Pre-production:** an earlier candidate only; the final release content has not run there.
+- **Not validated:** upgrade from v0.6.0, LLM inference, browser usability, a local amd64 stack and a pre-production soak of the final content.
+- **Publication and production:** neither has happened. Each needs separate approval.
+
+Details are in the [draft release notes](docs/releases/v0.6.5.md).
 
 ### Version Number
 
