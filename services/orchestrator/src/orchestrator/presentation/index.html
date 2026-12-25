@@ -2553,7 +2553,7 @@
         sourcesHtml = `<ol class="collab-sources">${items}</ol>`;
       }
       return `
-        <details class="collab-contrib">
+        <details class="collab-contrib" data-child-id="${esc(contrib.child_task_id)}">
           <summary>Contribution · ${esc(badge.text)}</summary>
           <div class="collab-contrib-body">
             ${bodyHtml}
@@ -2562,6 +2562,42 @@
           </div>
         </details>
       `;
+    }
+
+    // Polling re-renders the lifecycle every 1.5s. Leave the DOM alone when the
+    // markup is unchanged; otherwise carry open contributions and keyboard focus
+    // across the rewrite, matched by child task ID.
+    function updateCollaborationContent(html) {
+      if (collabContentEl.renderedHtml === html) return;
+
+      const contributions = () => Array.from(collabContentEl.querySelectorAll('details[data-child-id]'));
+      // Links can repeat, so a control is identified by its href and position.
+      const controls = (details, href) => Array.from(details.querySelectorAll('summary, a[href]'))
+        .filter(el => el.getAttribute('href') === href);
+
+      const openIds = new Set(
+        contributions().filter(d => d.open).map(d => d.getAttribute('data-child-id'))
+      );
+      const active = document.activeElement;
+      const focused = active && collabContentEl.contains(active)
+        ? active.closest('details[data-child-id]')
+        : null;
+      const focusedId = focused ? focused.getAttribute('data-child-id') : null;
+      const focusedHref = focused ? active.getAttribute('href') : null;
+      const focusedIndex = focused ? controls(focused, focusedHref).indexOf(active) : -1;
+
+      collabContentEl.innerHTML = html;
+      collabContentEl.renderedHtml = html;
+
+      for (const details of contributions()) {
+        const childId = details.getAttribute('data-child-id');
+        if (openIds.has(childId)) details.open = true;
+        if (childId === focusedId) {
+          // If the focused link is gone, stay on the same contribution.
+          const target = controls(details, focusedHref)[focusedIndex] || details.querySelector('summary');
+          target.focus({ preventScroll: true });
+        }
+      }
     }
 
     function renderCollaborationLifecycle(data) {
@@ -2620,7 +2656,7 @@
         ? `<div><span style="color: var(--text-faint); margin-right: 6px;">Required success:</span><span style="color: var(--text-main); font-weight: 500;">${esc(String(data.required_success))}</span></div>`
         : '';
 
-      collabContentEl.innerHTML = `
+      updateCollaborationContent(`
         <div class="collab-header-meta">
           <div>
             <span style="color: var(--text-faint);">Parent Task:</span>
@@ -2646,7 +2682,7 @@
           </div>
           ${requiredSuccessHtml}
         </div>
-      `;
+      `);
 
       collaborationCardEl.style.display = 'block';
     }
@@ -2657,6 +2693,7 @@
       }
       if (collabContentEl) {
         collabContentEl.innerHTML = '';
+        collabContentEl.renderedHtml = '';
       }
     }
 
