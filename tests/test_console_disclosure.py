@@ -63,7 +63,7 @@ const collabContentEl = {
     this.details = parse(value);
     this.writes += 1;
   },
-  querySelectorAll() { return this.details; },
+  querySelectorAll(selector) { return selector === '[data-ref-key]' ? [] : this.details; },
   contains(el) { return this.details.some(d => d.controls.includes(el)); },
 };
 const collaborationCardEl = { style: { display: 'none' } };
@@ -87,6 +87,10 @@ FUNCTIONS = (
     "mapChildStatusBadge",
     "mapWaveResolutionBadge",
     "renderContributionDetail",
+    "shortTaskId",
+    "taskIdHtml",
+    "captureTaskRefs",
+    "restoreTaskRefs",
     "updateCollaborationContent",
     "renderCollaborationLifecycle",
     "hideCollaborationLifecycle",
@@ -105,7 +109,9 @@ def _scenario(tmp_path: Path, steps: str) -> Any:
     )
 
 
-def _data(*child_ids: str, status: str = "completed", parent: str = "working", **output: str) -> str:
+def _data(
+    *child_ids: str, status: str = "completed", parent: str = "working", **output: str
+) -> str:
     return json.dumps(
         {
             "has_collaboration": True,

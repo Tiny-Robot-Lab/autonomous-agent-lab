@@ -355,27 +355,6 @@
       cursor: not-allowed;
     }
 
-    .btn-icon {
-      background: none;
-      border: none;
-      cursor: pointer;
-      padding: 4px;
-      font-size: 0.875rem;
-      color: var(--text-muted);
-      border-radius: 6px;
-      display: inline-flex;
-      align-items: center;
-    }
-
-    .btn-icon:hover {
-      color: var(--text-main);
-      background: var(--bg-panel-elevated);
-    }
-
-    .btn-icon:focus-visible {
-      outline: 2px solid var(--accent-cyan);
-    }
-
     .error-msg {
       margin-top: 10px;
       padding: 9px 12px;
@@ -408,19 +387,76 @@
 
     .task-id-group {
       display: flex;
+      flex-wrap: wrap;
+      min-width: 0;
       align-items: center;
       gap: 8px;
       font-size: 0.8125rem;
     }
 
-    .task-id-badge {
+    /* Shortened task identifiers with full-value disclosure and copy */
+    .task-ref {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px 6px;
+      min-width: 0;
+      max-width: 100%;
+      vertical-align: baseline;
       font-family: var(--font-mono);
-      font-size: 0.75rem;
-      background: var(--bg-panel);
-      padding: 3px 8px;
-      border-radius: 6px;
-      border: 1px solid var(--border-subtle);
+      font-size: 0.6875rem;
+    }
+
+    .task-ref details {
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .task-ref summary {
+      cursor: pointer;
       color: var(--accent-cyan);
+      overflow-wrap: anywhere;
+    }
+
+    .task-ref code {
+      font-family: var(--font-mono);
+      overflow-wrap: anywhere;
+    }
+
+    .task-ref > code,
+    .task-ref details > code {
+      color: var(--accent-cyan);
+      user-select: all;
+    }
+
+    .task-ref details > code {
+      display: block;
+      margin-top: 2px;
+    }
+
+    .task-ref-copy {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-small);
+      cursor: pointer;
+      padding: 1px 6px;
+      min-height: 24px;
+      font: inherit;
+      color: var(--text-muted);
+    }
+
+    .task-ref-copy:hover {
+      color: var(--text-main);
+      background: var(--bg-panel-elevated);
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
     }
 
     .routing-banner {
@@ -1335,6 +1371,7 @@
       padding: 1px 5px;
       margin-top: 4px;
       display: inline-block;
+      max-width: 100%;
     }
 
     .empty-state {
@@ -1447,6 +1484,7 @@
 
     .collab-child-item {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
@@ -1458,6 +1496,8 @@
 
     .collab-child-left {
       display: flex;
+      /* Below this width the status badge wraps under, not beside, the task. */
+      flex: 1 1 220px;
       align-items: center;
       gap: 8px;
       min-width: 0;
@@ -1713,9 +1753,7 @@
             <div class="meta-top-row">
               <div class="task-id-group">
                 <span class="meta-label" style="color: var(--text-faint);">Task ID:</span>
-                <span id="active-task-id" class="task-id-badge">None</span>
-                <button type="button" id="copy-task-id-btn" class="btn-icon" title="Copy Task ID" style="display: none;"
-                  aria-label="Copy Task ID">📋</button>
+                <span id="active-task-id">None</span>
               </div>
               <div id="task-routing-status" class="routing-banner" aria-live="polite">
                 <span>Ready for task submission</span>
@@ -1785,7 +1823,7 @@
 
           <details class="timeline-disclosure" id="timeline-disclosure">
             <summary class="timeline-summary" id="timeline-summary">Loading events...</summary>
-            <div id="events" class="timeline-list">
+            <div id="events" class="timeline-list" tabindex="-1">
               <div class="empty-state">Loading events...</div>
             </div>
           </details>
@@ -1794,6 +1832,7 @@
 
     </div>
   </main>
+  <div id="copy-status" class="sr-only" role="status"></div>
 
   <footer class="app-footer">
     <div class="footer-content">
@@ -1926,7 +1965,7 @@
     const submitError = document.getElementById('submit-error');
 
     const activeTaskIdEl = document.getElementById('active-task-id');
-    const copyTaskIdBtn = document.getElementById('copy-task-id-btn');
+    const copyStatusEl = document.getElementById('copy-status');
     const routingStatusEl = document.getElementById('task-routing-status');
     const progressBarEl = document.getElementById('task-progress-bar');
     const resultContentEl = document.getElementById('result-content');
@@ -1985,18 +2024,114 @@
       promptInput.focus();
     });
 
-    // Copy Task ID
-    copyTaskIdBtn.addEventListener('click', async () => {
-      if (!activeTaskId) return;
+    // --- Task Identifiers (Issue #291) ---
+    // Display only: the full value stays in the DOM and in every request.
+    // A trailing UUID keeps both ends, after any type prefix, because child IDs
+    // share a long prefix that a leading slice cannot tell apart.
+    function shortTaskId(id) {
+      if (id.length <= 20) return id;
+      const uuid = /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.exec(id);
+      return uuid
+        ? `${id.slice(0, uuid.index)}${uuid[0].slice(0, 8)}…${uuid[0].slice(-4)}`
+        : `${id.slice(0, 8)}…${id.slice(-8)}`;
+    }
+
+    // `where` names the surface in accessible labels; `key` identifies this
+    // reference across polling rewrites. A missing ID renders nothing.
+    function taskIdHtml(taskId, where, key) {
+      const id = String(taskId ?? '');
+      if (!id.trim()) return '';
+      const short = shortTaskId(id);
+      const full = `<code class="task-id-full">${esc(id)}</code>`;
+      const value = short === id
+        ? full
+        : `<details><summary aria-label="${esc(`Task ID ${id}, ${where}`)}" title="${esc(id)}">${esc(short)}</summary>${full}</details>`;
+      return `<span class="task-ref" data-ref-key="${esc(key)}">${value}<button type="button" class="task-ref-copy" aria-label="${esc(`Copy task ID ${id}, ${where}`)}">Copy</button></span>`;
+    }
+
+    function selectContents(node) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const selection = document.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    // Without the Clipboard API (plain HTTP, denied permission) the full value
+    // is shown and selected, so it can still be copied by hand.
+    async function copyTaskId(button) {
+      const ref = button.closest('.task-ref');
+      const full = ref.querySelector('.task-id-full');
+      let copied = false;
       try {
-        await navigator.clipboard.writeText(activeTaskId);
-        const originalText = copyTaskIdBtn.textContent;
-        copyTaskIdBtn.textContent = '✓';
-        setTimeout(() => { copyTaskIdBtn.textContent = originalText; }, 1500);
-      } catch (err) {
-        console.error('Failed to copy task ID:', err);
+        await navigator.clipboard.writeText(full.textContent);
+        copied = true;
+      } catch {
+        // A poll may have replaced this reference while the write was pending.
+        if (full.isConnected) {
+          const details = ref.querySelector('details');
+          if (details) details.open = true;
+          selectContents(full);
+          try {
+            copied = document.execCommand('copy');
+          } catch { }
+        }
       }
+      button.textContent = copied ? 'Copied' : 'Not copied';
+      copyStatusEl.textContent = copied
+        ? 'Task ID copied.'
+        : 'Copy failed. Select the full task ID and copy it with your keyboard.';
+      clearTimeout(button.resetTimer);
+      button.resetTimer = setTimeout(() => {
+        button.textContent = 'Copy';
+        copyStatusEl.textContent = '';
+      }, 2000);
+    }
+
+    function captureTaskRefs(container) {
+      const refs = Array.from(container.querySelectorAll('[data-ref-key]'));
+      const keyOf = ref => ref ? ref.getAttribute('data-ref-key') : null;
+      const active = document.activeElement;
+      const focused = active ? refs.find(ref => ref.contains(active)) : null;
+      const selection = document.getSelection ? document.getSelection() : null;
+      const selected = selection && !selection.isCollapsed
+        ? refs.find(ref => ref.contains(selection.anchorNode))
+        : null;
+      return {
+        open: new Set(refs.filter(ref => ref.querySelector('details')?.open).map(keyOf)),
+        focusedKey: keyOf(focused),
+        focusedPart: focused && active.getAttribute('class') === 'task-ref-copy' ? 'button' : 'summary',
+        selectedKey: keyOf(selected),
+      };
+    }
+
+    // Returns false when the focused reference no longer exists.
+    function restoreTaskRefs(container, state) {
+      let focusKept = state.focusedKey === null;
+      for (const ref of Array.from(container.querySelectorAll('[data-ref-key]'))) {
+        const key = ref.getAttribute('data-ref-key');
+        const details = ref.querySelector('details');
+        if (details && state.open.has(key)) details.open = true;
+        if (key === state.selectedKey) selectContents(ref.querySelector('.task-id-full'));
+        if (key === state.focusedKey) {
+          const target = ref.querySelector(state.focusedPart);
+          if (target) {
+            target.focus({ preventScroll: true });
+            focusKept = true;
+          }
+        }
+      }
+      return focusKept;
+    }
+
+    document.addEventListener('click', event => {
+      const button = event.target.closest('.task-ref-copy');
+      if (button) copyTaskId(button);
     });
+
+    function showActiveTaskId(taskId) {
+      activeTaskIdEl.innerHTML = taskIdHtml(taskId, 'active task', 'active') || 'None';
+    }
 
     // Copy Result
     copyResultBtn.addEventListener('click', async () => {
@@ -2633,6 +2768,7 @@
       const focusedId = focused ? focused.getAttribute('data-child-id') : null;
       const focusedHref = focused ? active.getAttribute('href') : null;
       const focusedIndex = focused ? controls(focused, focusedHref).indexOf(active) : -1;
+      const refs = captureTaskRefs(collabContentEl);
 
       collabContentEl.innerHTML = html;
       collabContentEl.renderedHtml = html;
@@ -2646,6 +2782,7 @@
           target.focus({ preventScroll: true });
         }
       }
+      restoreTaskRefs(collabContentEl, refs);
     }
 
     function renderCollaborationLifecycle(data) {
@@ -2661,7 +2798,8 @@
       );
       const resolutionBadge = mapWaveResolutionBadge(data.wave_resolution, data.children);
       const barrierPolicy = esc(data.barrier_policy || 'WAIT_ALL');
-      const parentId = esc(data.parent_task_id || '');
+      const parentId = taskIdHtml(data.parent_task_id, 'parent task', `parent:${data.parent_task_id}`)
+        || 'Not reported';
 
       const contribById = {};
       if (Array.isArray(data.contributions)) {
@@ -2677,7 +2815,8 @@
         childrenHtml = data.children.map(child => {
           const childBadge = mapChildStatusBadge(child.status, child.terminal_status);
           const childIntent = esc(child.intent || 'Unknown intent');
-          const childId = esc(child.task_id || '');
+          const childId = taskIdHtml(child.task_id, 'child task', `child:${child.task_id}`)
+            || '<span class="collab-child-id">ID not reported</span>';
           const contrib = contribById[child.task_id] || null;
           const capHtml = contrib
             ? `<span class="collab-child-cap">capability=${esc(contrib.required_capability || '')}</span>`
@@ -2689,7 +2828,7 @@
                 <span class="collab-tree-connector" aria-hidden="true">|---</span>
                 <div>
                   <span class="collab-child-intent">${childIntent}</span>
-                  <span class="collab-child-id">(${childId})</span>
+                  ${childId}
                   ${capHtml}
                 </div>
               </div>
@@ -2708,7 +2847,7 @@
         <div class="collab-header-meta">
           <div>
             <span style="color: var(--text-faint);">Parent Task:</span>
-            <span style="font-weight: 600; color: var(--text-main);">${parentId}</span>
+            ${parentId}
           </div>
           <div>
             <span class="collab-badge ${parentBadge.cls}">${parentBadge.text}</span>
@@ -2958,8 +3097,7 @@
             const rejTaskId = errJson.detail.task_id || null;
             if (rejTaskId) {
               activeTaskId = rejTaskId;
-              activeTaskIdEl.textContent = rejTaskId;
-              copyTaskIdBtn.style.display = 'inline-flex';
+              showActiveTaskId(rejTaskId);
             }
             renderRoutingUnavailable(cap, msg, rejTaskId);
             if (rejTaskId) {
@@ -2986,8 +3124,7 @@
 
         // Update UI for active task
         clearInferenceMeta();
-        activeTaskIdEl.textContent = activeTaskId;
-        copyTaskIdBtn.style.display = 'inline-flex';
+        showActiveTaskId(activeTaskId);
         copyResultBtn.disabled = true;
         resultContentEl.innerHTML = '<span class="result-placeholder">Task accepted. Processing and synthesizing response...</span>';
         progressBarEl.style.display = 'block';
@@ -3129,11 +3266,12 @@
           `;
         }
 
-        const taskMetaHtml = a.task_id ? `<div class="agent-task-meta">Last reported task: <code>${esc(a.task_id)}</code></div>` : '';
-
         const agentId = String(a.agent_id ?? '').trim() || 'unknown';
         const repeat = seen.get(agentId) || 0;
         seen.set(agentId, repeat + 1);
+
+        const taskRefHtml = taskIdHtml(a.task_id, `last reported by ${friendlyName} ${agentId}`, `agent:${a.task_id}`);
+        const taskMetaHtml = taskRefHtml ? `<div class="agent-task-meta">Last reported task: ${taskRefHtml}</div>` : '';
 
         return {
           key: JSON.stringify([agentId, repeat]),
@@ -3206,7 +3344,9 @@
         }
         if (entry.detailsHtml !== view.detailsHtml) {
           entry.detailsHtml = view.detailsHtml;
+          const refs = captureTaskRefs(entry.body);
           entry.body.innerHTML = view.detailsHtml;
+          if (!restoreTaskRefs(entry.body, refs)) entry.toggle.focus({ preventScroll: true });
         }
         const current = agentsContainer.children[index];
         if (current !== entry.card) agentsContainer.insertBefore(entry.card, current || null);
@@ -3348,13 +3488,25 @@
       if (timelineSummaryEl.textContent !== text) timelineSummaryEl.textContent = text;
     }
 
+    // Polling runs every 2.5s. An unchanged list is left alone; a changed one
+    // keeps task ID focus and open state, matched by event.
+    function updateEventsContent(html) {
+      if (eventsContainer.renderedHtml === html) return;
+      const refs = captureTaskRefs(eventsContainer);
+      eventsContainer.innerHTML = html;
+      eventsContainer.renderedHtml = html;
+      // The focused event left the window: stay at the list, not the page top.
+      if (!restoreTaskRefs(eventsContainer, refs)) eventsContainer.focus({ preventScroll: true });
+    }
+
     function renderEvents(eventsList) {
       if (!eventsList || eventsList.length === 0) {
-        eventsContainer.innerHTML = '<div class="empty-state">No events recorded yet.</div>';
+        updateEventsContent('<div class="empty-state">No events recorded yet.</div>');
         return;
       }
 
-      eventsContainer.innerHTML = eventsList.map(e => {
+      const seen = new Map();
+      updateEventsContent(eventsList.map(e => {
         const toolTelem = parseToolTelemetry(e.tool_execution_telemetry);
         const rawState = (e.state || 'idle').toLowerCase();
         const transition = parseFallbackTransition(e.fallback_transition);
@@ -3380,9 +3532,14 @@
           : (toolTelem && typeof toolTelem.task_id === 'string' && toolTelem.task_id.trim())
             ? toolTelem.task_id.trim()
             : '';
-        const taskTag = effectiveTaskId
-          ? `<span class="timeline-task" title="${esc(effectiveTaskId)}">Task: ${esc(effectiveTaskId.slice(0, 8))}...</span>`
-          : '';
+        let taskTag = '';
+        if (effectiveTaskId) {
+          const identity = JSON.stringify([e.occurred_at, e.agent_id, rawState, e.detail, effectiveTaskId]);
+          const repeat = seen.get(identity) || 0;
+          seen.set(identity, repeat + 1);
+          const where = `${friendlyAgentName(e.agent_id)} ${displayState} event at ${timeFormatted}`;
+          taskTag = `<div class="timeline-task">Task: ${taskIdHtml(effectiveTaskId, where, `${identity}${repeat}`)}</div>`;
+        }
 
         let toolCalloutHtml = '';
         if (toolTelem) {
@@ -3496,7 +3653,7 @@
             ${taskTag}
           </div>
         `;
-      }).join('');
+      }).join(''));
     }
 
     // --- Lifecycle Cleanups ---

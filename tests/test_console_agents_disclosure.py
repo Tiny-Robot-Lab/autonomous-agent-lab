@@ -51,6 +51,7 @@ class Node {
     node.parent = this;
   }
   focus() { document.activeElement = this; }
+  querySelectorAll() { return []; }
 }
 document.createElement = tag => new Node(tag);
 
@@ -71,6 +72,10 @@ const cards = () => agentsContainer.children.map(card => {
 FUNCTIONS = (
     "friendlyAgentName",
     "parseInferenceProviders",
+    "shortTaskId",
+    "taskIdHtml",
+    "captureTaskRefs",
+    "restoreTaskRefs",
     "renderAgents",
     "createAgentCard",
     "updateAgentCards",
@@ -124,7 +129,8 @@ def test_summary_is_compact_and_diagnostics_are_behind_the_disclosure(tmp_path: 
         "Retrieval: tavily",
         "ollama",
         "cloudflare",
-        "Last reported task: <code>task-abc</code>",
+        "Last reported task: <span",
+        '<code class="task-id-full">task-abc</code>',
         "Last reported detail: Ready",
     ):
         assert kept in out["body"]

@@ -148,12 +148,23 @@ def test_activity_timeline_timestamp(tmp_path: Path, timestamp: str | None, show
     event = {"agent_id": "worker-1", "state": "working"}
     events = [event if timestamp is None else {**event, "occurred_at": timestamp}]
     script = (
-        "const eventsContainer = { innerHTML: '' };\n"
+        "const eventsContainer = { innerHTML: '', querySelectorAll: () => [] };\n"
+        "const document = {};\n"
         "const parseToolTelemetry = () => null, parseFallbackTransition = () => null;\n"
         "const friendlyAgentName = id => id;\n"
         + _esc()
         + _function("formatTime")
-        + _function("renderEvents")
+        + "".join(
+            _function(name)
+            for name in (
+                "shortTaskId",
+                "taskIdHtml",
+                "captureTaskRefs",
+                "restoreTaskRefs",
+                "updateEventsContent",
+                "renderEvents",
+            )
+        )
         + f"renderEvents({json.dumps(events)});\n"
         "emit(JSON.stringify(eventsContainer.innerHTML));"
     )
