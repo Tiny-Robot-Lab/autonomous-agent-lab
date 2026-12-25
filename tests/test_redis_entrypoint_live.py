@@ -28,6 +28,7 @@ winning a host-side polling race against Redis readiness.
 from __future__ import annotations
 
 import hashlib
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -207,6 +208,18 @@ def _run_gated_production_entrypoint(
     )
 
 
+def _remove_container(name: str) -> None:
+    """Remove one test-owned container together with its own anonymous volumes.
+
+    The Redis image declares ``/data`` as a volume, so every container started
+    here owns one. ``--volumes`` removes only the anonymous volumes of the
+    named container. Never use a prune command: it acts on the whole host.
+    """
+    _run_docker(
+        ["docker", "rm", "--force", "--volumes", name], check=False, timeout=60
+    )
+
+
 def _exec(name: str, *argv: str, stdin_text: str | None = None) -> CliResult:
     # Forward stdin only when the caller provides it: without -i the
     # Docker CLI drops piped input and an in-container `read` sees EOF
@@ -363,7 +376,7 @@ def _boot_with_barrier_proof(
         _wait_for_readiness(name)
         return name
     except BaseException:
-        _run_docker(["docker", "rm", "-f", name], check=False, timeout=60)
+        _remove_container(name)
         created.pop()
         raise
 
@@ -542,8 +555,7 @@ def test_production_entrypoint_boot_seals_healthy_startup() -> None:
         assert missing.returncode != 0, missing.combined
     finally:
         for container in created:
-            _run_docker(["docker", "rm", "-f", container], check=False, timeout=60)
-        _run_docker(["docker", "volume", "prune", "--force"], check=False, timeout=60)
+            _remove_container(container)
         import shutil
 
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -578,7 +590,7 @@ def test_production_entrypoint_rejects_conflicting_log_options() -> None:
             assert running.stdout.strip() == "false", running.combined
     finally:
         for container in created:
-            _run_docker(["docker", "rm", "-f", container], check=False, timeout=60)
+            _remove_container(container)
         import shutil
 
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -655,3 +667,45 @@ def test_harness_options_match_production_enforcement() -> None:
     assert 'exec setpriv --reuid=redis --regid=redis --clear-groups -- "$@"' in entrypoint
     assert REDIS_REPLAY_LOG_PATH in redis_replay_log_prep()
     assert "root:redis" in redis_replay_log_prep()
+
+
+@pytest.mark.parametrize("scenario", ["healthy_startup", "boot_failure", "conflicting_options"])
+def test_cleanup_removes_only_test_owned_resources(
+    scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every cleanup path removes only the containers this module started.
+
+    Docker is replaced by a recorder, so nothing here can touch the host.
+    """
+    module = sys.modules[__name__]
+    calls: list[list[str]] = []
+
+    def record(argv: list[str], **_: object) -> CliResult:
+        calls.append(list(argv))
+        stdout = {"wait": "1\n", "inspect": "false\n"}.get(argv[1], "")
+        return CliResult(0, stdout, "")
+
+    def fail(*_: object, **__: object) -> None:
+        raise AssertionError("injected failure")
+
+    monkeypatch.setattr(module, "_run_docker", record)
+    if scenario == "conflicting_options":
+        test_production_entrypoint_rejects_conflicting_log_options()
+    else:
+        if scenario == "healthy_startup":
+            # Boot "succeeds", then the first in-container check fails.
+            monkeypatch.setattr(module, "_wait_for_gate_reached", lambda *_: None)
+            monkeypatch.setattr(module, "_read_gate_argv", lambda *_: [])
+            monkeypatch.setattr(module, "_assert_gate_argv_governed", fail)
+        else:
+            monkeypatch.setattr(module, "_wait_for_gate_reached", fail)
+        with pytest.raises(AssertionError, match="injected failure"):
+            test_production_entrypoint_boot_seals_healthy_startup()
+
+    started = [argv[argv.index("--name") + 1] for argv in calls if argv[1] == "run"]
+    assert started
+    removals = [argv for argv in calls if {"rm", "rmi", "prune"} & set(argv[1:3])]
+    assert removals == [
+        ["docker", "rm", "--force", "--volumes", name] for name in started
+    ]
+    assert not any("prune" in argv for argv in calls)
