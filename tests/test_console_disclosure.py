@@ -1,4 +1,4 @@
-"""Collaboration Lifecycle disclosure state across polling re-renders (Issue #291).
+"""Collaboration Lifecycle reading order and disclosure state (Issue #291).
 
 The console functions are cut out of ``index.html`` and run unchanged in a
 JavaScript engine. The DOM is a small stub in which assigning ``innerHTML``
@@ -9,12 +9,13 @@ browser, layout or assistive-technology evidence.
 from __future__ import annotations
 
 import json
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.test_console_timestamps import _esc, _function, _run
+from tests.test_console_timestamps import INDEX, _esc, _function, _run
 
 DOM_STUB = r"""
 const unescapeHtml = s => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>')
@@ -257,3 +258,83 @@ def test_hiding_the_card_resets_state_for_the_next_task(tmp_path: Path) -> None:
         "out.open = openIds();\n",
     )
     assert out == {"hidden": ["none", ""], "shown": ["block", True], "open": []}
+
+
+class _Outline(HTMLParser):
+    """Records each element with an id and the ids of the elements around it."""
+
+    VOID = frozenset({"br", "hr", "img", "input", "link", "meta"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._open: list[tuple[str, str | None]] = []
+        self.ids: list[str] = []
+        self.ancestors: dict[str, list[str]] = {}
+        self.tags: dict[str, str] = {}
+        self.styles: dict[str, str] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        element_id = values.get("id")
+        if element_id:
+            self.ids.append(element_id)
+            self.ancestors[element_id] = [i for _, i in self._open if i]
+            self.tags[element_id] = tag
+            self.styles[element_id] = values.get("style") or ""
+        if tag not in self.VOID:
+            self._open.append((tag, element_id))
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self._open) - 1, -1, -1):
+            if self._open[index][0] == tag:
+                del self._open[index:]
+                return
+
+
+def _outline() -> _Outline:
+    outline = _Outline()
+    outline.feed(INDEX.read_text(encoding="utf-8"))
+    return outline
+
+
+def test_lifecycle_reads_after_the_routing_summary_and_before_the_result() -> None:
+    outline = _outline()
+    order = [
+        "results-heading",
+        "task-routing-status",
+        "task-routing-pipeline",
+        "task-inference-meta",
+        "collaboration-card",
+        "result-content",
+        "copy-result-btn",
+        "agents-heading",
+    ]
+    assert [i for i in outline.ids if i in order] == order
+    # One results section holds all three, and the lifecycle is not inside the
+    # status block or the scrolling result box.
+    enclosing = outline.ancestors["collaboration-card"]
+    assert enclosing == outline.ancestors["result-box"]
+    assert outline.ids.count("collaboration-card") == 1
+
+
+def test_lifecycle_stays_hidden_until_collaboration_exists() -> None:
+    outline = _outline()
+    assert "display: none" in outline.styles["collaboration-card"]
+    assert outline.tags["collab-heading"] == "h3"
+
+
+def test_a_task_without_collaboration_leaves_the_card_hidden(tmp_path: Path) -> None:
+    out = _scenario(
+        tmp_path,
+        "renderCollaborationLifecycle({ has_collaboration: false });\n"
+        "out.state = [collaborationCardEl.style.display, collabContentEl.innerHTML];\n",
+    )
+    assert out == {"state": ["none", ""]}
+
+
+def test_long_child_intents_wrap_instead_of_overflowing_the_card() -> None:
+    html = INDEX.read_text(encoding="utf-8")
+    rule = html.split(".collab-child-intent {")[1].split("}")[0]
+    assert "overflow-wrap: anywhere" in rule
+    assert "nowrap" not in rule
+    assert "min-width: 0" in html.split(".collab-child-left > div {")[1].split("}")[0]

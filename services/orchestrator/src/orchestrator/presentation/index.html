@@ -1379,8 +1379,12 @@
     }
 
     /* Collaboration Lifecycle Card (Issue #250 Increment 2) */
+    /* Nested in the results card, so it sits flat like its neighbouring blocks. */
     .collab-card {
-      margin-bottom: 24px;
+      margin-bottom: 16px;
+      padding: 14px;
+      border-radius: 10px;
+      box-shadow: none;
     }
 
     .collab-header-meta {
@@ -1430,13 +1434,15 @@
       user-select: none;
     }
 
+    .collab-child-left > div {
+      min-width: 0;
+    }
+
     .collab-child-intent {
       font-size: 0.875rem;
       font-weight: 500;
       color: var(--text-main);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      overflow-wrap: anywhere;
     }
 
     .collab-child-id {
@@ -1699,6 +1705,15 @@
             <div id="task-inference-meta" class="inference-meta-bar" style="display: none;" aria-live="polite"></div>
           </div>
 
+          <!-- Collaboration Lifecycle Card (Issue #250 Increment 2) -->
+          <section class="card collab-card" id="collaboration-card" style="display: none;" aria-labelledby="collab-heading" aria-live="polite">
+            <div class="card-header">
+              <h3 id="collab-heading" class="card-title">Collaboration Lifecycle</h3>
+              <p class="card-desc">Authoritative delegation lifecycle and specialist contributions.</p>
+            </div>
+            <div class="collab-content" id="collab-content"></div>
+          </section>
+
           <div class="result-container" id="result-box">
             <div id="result-content" class="result-body">
               <span class="result-placeholder">Submitted task output and research findings will appear here.</span>
@@ -1708,15 +1723,6 @@
           <div class="result-actions">
             <button type="button" id="copy-result-btn" class="btn-secondary" disabled>Copy Result</button>
           </div>
-        </section>
-
-        <!-- Collaboration Lifecycle Card (Issue #250 Increment 2) -->
-        <section class="card collab-card" id="collaboration-card" style="display: none;" aria-labelledby="collab-heading" aria-live="polite">
-          <div class="card-header">
-            <h2 id="collab-heading" class="card-title">Collaboration Lifecycle</h2>
-            <p class="card-desc">Authoritative delegation lifecycle and specialist contributions.</p>
-          </div>
-          <div class="collab-content" id="collab-content"></div>
         </section>
       </div>
 
