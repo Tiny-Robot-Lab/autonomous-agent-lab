@@ -5,7 +5,7 @@ Tiny Agent Lab is Lab #1 under the [Tiny Robot Lab](https://tinyrobotlab.com) le
 It is a non-commercial, open-source educational testbed for exploring how modern AI and autonomous-agent systems actually work by building them from scratch: asynchronous messaging queues, dynamic capability registration, heartbeat liveness policies, evidence-conditioned synthesis, and provider-neutral Clean Architecture boundaries.
 
 - **Latest Published Release:** `v0.6.0 — Multi-Agent Collaboration`
-- **Repository Version:** `v0.6.5 — Execution Story Operator Slice` (unreleased)
+- **Repository Version:** `v0.6.5 — Execution Story Operator Slice` (unreleased: not tagged, published or deployed to production)
 - **Live Experimental Lab:** [Tiny Agent Lab](https://agents.tinyrobotlab.com)
 - **Umbrella Website:** [Tiny Robot Lab](https://tinyrobotlab.com)
 
@@ -26,6 +26,12 @@ Dependency direction is inward: presentation/infrastructure -> application -> do
 - **v0.4.0 — Resilient Multi-Provider Inference**: Provider-neutral inference availability and health observation, integration of Google Gemini as a second real inference provider alongside Cloudflare Workers AI, deterministic provider selection policy, graceful fallback traversal across configured provider priority chains, per-attempt operational inference telemetry, deterministic provider failure and fallback simulation test suites, and Prototype Console visibility into provider execution and fallback transitions without dependency on any single model provider.
 - **v0.5.0 — Tool-Using Agents**: Bounded provider-neutral tool-use coordination (discovery → selection → validation → authorization → execution → continuation, with at most one tool invocation plus one continuation step), runtime tool discovery and registry with tool capability metadata, MCP client integration with a Tavily-access prototype, explicit tool permission and authorization boundaries with security auditing, a tool execution telemetry contract, and Prototype Console display of tool execution entries and inference fallback attempt history.
 - **v0.6.0 — Multi-Agent Collaboration**: Governed Research-to-Analysis delegation with platform-owned lineage and bounded delegation authority, bounded delegation waves with authoritative barrier outcomes, parents that yield while children run and resume as a new fenced turn, authoritative aggregation of child contributions, an authenticated execution-trace API, a Collaboration Lifecycle card in the Prototype Console, and reachability metadata maintained for later runtime discovery (not yet activated).
+
+### Unreleased: v0.6.5 — Execution Story Operator Slice
+
+The repository adds authenticated `trace/v2` and `execution-story/v1` routes for a `trace_reader` principal, an offline reader for saved stories, and UTC timestamps in the Prototype Console. There is no public story access, no story viewer and no execution tree.
+
+It has been validated in the repository, including a fresh local stack on arm64. Upgrading from v0.6.0, LLM inference, browser usability, a local amd64 stack and a pre-production soak of the final content have not been validated. See the [draft release notes](docs/releases/v0.6.5.md).
 
 ## Start
 
@@ -85,6 +91,7 @@ What visitors may see:
 - Runtime work discovery and recovery are not yet active (Issue #281). A lost wake-up hint, a lost claim response, a `restore_claimable` without a new hint, or a restart can leave durable work waiting with nothing picking it up. Authoritative state and fencing stay correct; the work is stranded, not corrupted.
 - Delegation is selected per deployment, not per task.
 - Children of one wave may run sequentially on the single Analysis runtime.
+- The three Analysis children of the demonstration wave can return identical reports: the deterministic analyzer does not use a child's stated intent.
 - Tiny Agent Lab is an experimental learning lab. It is not production-ready software.
 
 ## Prototype Console
