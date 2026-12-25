@@ -151,6 +151,10 @@ When new files are part of an implementation, ensure their whitespace/EOF format
 - Call out uncertainty instead of guessing.
 - If evidence contradicts the requested implementation, report the conflict before proceeding.
 - When reviewing existing work, distinguish defects, risks, design preferences, and optional improvements.
+- Do not add promotional AI-provider signatures, badges, marketing links, or
+  generated-by footers to code, README files, PR descriptions, release notes, or
+  documentation. Preserve accurate, non-promotional AI provenance where required
+  for research, licensing, reproducibility, or disclosure.
 
 ## 11. Tiny Agent Lab Project Intent
 
