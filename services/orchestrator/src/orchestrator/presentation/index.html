@@ -838,13 +838,14 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
       margin-bottom: 6px;
     }
 
     .agent-name-group {
-      display: flex;
-      align-items: center;
-      gap: 8px;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .agent-friendly-name {
@@ -857,6 +858,7 @@
       font-family: var(--font-mono);
       font-size: 0.6875rem;
       color: var(--text-faint);
+      overflow-wrap: anywhere;
     }
 
     .state-pill {
@@ -917,10 +919,10 @@
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
-      margin-bottom: 8px;
     }
 
     .cap-badge {
+      overflow-wrap: anywhere;
       font-size: 0.6875rem;
       font-family: var(--font-mono);
       text-transform: uppercase;
@@ -952,8 +954,6 @@
 
     /* Agent Card Inference Provider Priority (Issue #18 Increment 3) */
     .agent-inference-priority {
-      margin-top: 6px;
-      margin-bottom: 8px;
       padding: 6px 8px;
       background: var(--bg-input);
       border: 1px solid var(--border-subtle);
@@ -1029,7 +1029,31 @@
       font-family: var(--font-mono);
       font-size: 0.6875rem;
       color: var(--text-faint);
-      margin-top: 4px;
+      overflow-wrap: anywhere;
+    }
+
+    .agent-caps-unknown {
+      font-size: 0.75rem;
+      color: var(--text-faint);
+    }
+
+    .agent-disclosure {
+      margin-top: 8px;
+    }
+
+    .agent-disclosure > summary {
+      cursor: pointer;
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--accent-cyan);
+      padding: 4px 0;
+    }
+
+    .agent-disclosure-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 6px;
     }
 
     /* Timeline Panel */
@@ -1933,6 +1957,8 @@
     const MAX_POLL_ATTEMPTS = 60; // 90 seconds (60 * 1500ms)
     let lastRawResultOutput = '';
     let knownAgents = [];
+    const agentCards = new Map();
+    let agentsEmptyShown = false;
     let knownEvents = [];
 
     // Prompt character counter
@@ -3032,13 +3058,20 @@
 
     function renderAgents(agentsList) {
       if (!agentsList || agentsList.length === 0) {
-        agentsContainer.innerHTML = '<div class="empty-state">No agents currently registered.</div>';
+        if (!agentsEmptyShown) {
+          agentsContainer.innerHTML = '<div class="empty-state">No agents currently registered.</div>';
+          agentCards.clear();
+          agentsEmptyShown = true;
+        }
         return;
       }
+      agentsEmptyShown = false;
 
-      agentsContainer.innerHTML = agentsList.map(a => {
+      const seen = new Map();
+      updateAgentCards(agentsList.map(a => {
         const friendlyName = friendlyAgentName(a.agent_id, a.agent_type);
-        const state = (a.state || 'idle').toLowerCase();
+        // A registered agent that has not published a state is unknown, not idle.
+        const state = String(a.state ?? '').trim().toLowerCase() || 'unknown';
         const stateClass = (state === 'working' || state === 'idle' || state === 'error') ? state : 'unknown';
 
         // Capabilities
@@ -3096,28 +3129,93 @@
           `;
         }
 
-        // Task metadata
-        const taskMetaHtml = a.task_id ? `<div class="agent-task-meta">Task: <code>${esc(a.task_id)}</code></div>` : '';
+        const taskMetaHtml = a.task_id ? `<div class="agent-task-meta">Last reported task: <code>${esc(a.task_id)}</code></div>` : '';
 
-        return `
-          <div class="agent-card">
-            <div class="agent-head">
+        const agentId = String(a.agent_id ?? '').trim() || 'unknown';
+        const repeat = seen.get(agentId) || 0;
+        seen.set(agentId, repeat + 1);
+
+        return {
+          key: JSON.stringify([agentId, repeat]),
+          label: `Details for ${friendlyName}, ${agentId}`,
+          compactHtml: `
+            <div class="agent-head" aria-atomic="true">
               <div class="agent-name-group">
                 <span class="agent-friendly-name">${esc(friendlyName)}</span>
-                <span class="agent-id-tag">${esc(a.agent_id)}</span>
               </div>
               <span class="state-pill ${stateClass}">${esc(state)}</span>
             </div>
             <div class="agent-meta-tags">
-              ${capsHtml}
-              ${retrievalHtml}
+              ${capsHtml || '<span class="agent-caps-unknown">No capabilities reported</span>'}
             </div>
+          `,
+          detailsHtml: `
+            <div class="agent-id-tag">Agent ID: ${esc(agentId)}</div>
+            ${retrievalHtml ? `<div>${retrievalHtml}</div>` : ''}
             ${inferencePriorityHtml}
-            <div class="agent-detail-text">${esc(a.detail || 'Waiting for work')}</div>
+            <div class="agent-detail-text">Last reported detail: ${esc(String(a.detail ?? '').trim() || 'Not reported')}</div>
             ${taskMetaHtml}
-          </div>
-        `;
-      }).join('');
+          `,
+        };
+      }));
+    }
+
+    function createAgentCard() {
+      const card = document.createElement('div');
+      card.className = 'agent-card';
+      const compact = document.createElement('div');
+      const details = document.createElement('details');
+      details.className = 'agent-disclosure';
+      const toggle = document.createElement('summary');
+      toggle.textContent = 'Details';
+      const body = document.createElement('div');
+      body.className = 'agent-disclosure-body';
+      details.append(toggle, body);
+      card.append(compact, details);
+      return { card, compact, toggle, body };
+    }
+
+    // Polling runs every 2.5s. Each agent keeps its card and disclosure elements,
+    // so open state and keyboard focus stay put; only changed content is rewritten.
+    function updateAgentCards(views) {
+      const active = document.activeElement;
+      const hadFocus = Boolean(active) && agentsContainer.contains(active);
+
+      const keys = new Set(views.map(v => v.key));
+      for (const [key, entry] of agentCards) {
+        if (!keys.has(key)) agentCards.delete(key);
+      }
+      const kept = new Set(Array.from(agentCards.values(), entry => entry.card));
+      for (const child of Array.from(agentsContainer.children)) {
+        if (!kept.has(child)) child.remove();
+      }
+
+      views.forEach((view, index) => {
+        let entry = agentCards.get(view.key);
+        if (!entry) {
+          entry = createAgentCard();
+          agentCards.set(view.key, entry);
+        }
+        if (entry.label !== view.label) {
+          entry.label = view.label;
+          entry.toggle.setAttribute('aria-label', view.label);
+        }
+        if (entry.compactHtml !== view.compactHtml) {
+          entry.compactHtml = view.compactHtml;
+          entry.compact.innerHTML = view.compactHtml;
+        }
+        if (entry.detailsHtml !== view.detailsHtml) {
+          entry.detailsHtml = view.detailsHtml;
+          entry.body.innerHTML = view.detailsHtml;
+        }
+        const current = agentsContainer.children[index];
+        if (current !== entry.card) agentsContainer.insertBefore(entry.card, current || null);
+      });
+
+      // Moving a card drops focus; removing the focused card does not move it elsewhere.
+      if (hadFocus && document.activeElement !== active && agentsContainer.contains(active)) {
+        active.focus({ preventScroll: true });
+      }
     }
 
     function formatDuration(ms) {
