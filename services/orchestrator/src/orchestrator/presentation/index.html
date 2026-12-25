@@ -1033,6 +1033,18 @@
     }
 
     /* Timeline Panel */
+    .timeline-summary {
+      cursor: pointer;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      color: var(--accent-cyan);
+      padding: 4px 0;
+    }
+
+    .timeline-disclosure[open] > .timeline-summary {
+      margin-bottom: 10px;
+    }
+
     .timeline-list {
       display: flex;
       flex-direction: column;
@@ -1747,9 +1759,12 @@
             <p class="card-desc">Real-time operational event stream emitted over Redis.</p>
           </div>
 
-          <div id="events" class="timeline-list" aria-live="polite">
-            <div class="empty-state">Loading events...</div>
-          </div>
+          <details class="timeline-disclosure" id="timeline-disclosure">
+            <summary class="timeline-summary" id="timeline-summary">Loading events...</summary>
+            <div id="events" class="timeline-list">
+              <div class="empty-state">Loading events...</div>
+            </div>
+          </details>
         </section>
       </div>
 
@@ -1905,6 +1920,7 @@
 
     const agentsContainer = document.getElementById('agents');
     const eventsContainer = document.getElementById('events');
+    const timelineSummaryEl = document.getElementById('timeline-summary');
     const systemDot = document.getElementById('system-status-dot');
     const systemText = document.getElementById('system-status-text');
 
@@ -2986,6 +3002,7 @@
           knownEvents = Array.isArray(eventsData) ? eventsData : [];
 
           renderAgents(knownAgents);
+          renderEventsSummary(knownEvents);
           renderEvents(knownEvents);
 
           // Update routing observation if a task is active
@@ -3220,6 +3237,17 @@
         result.attempt_index = payload.attempt_index;
       }
       return result;
+    }
+
+    // The list is a bounded recent window across all tasks, so the count is
+    // neither a lifetime total nor specific to the current task.
+    function renderEventsSummary(eventsList) {
+      const count = eventsList ? eventsList.length : 0;
+      const text = count === 0
+        ? 'No events recorded yet'
+        : `Latest ${count} ${count === 1 ? 'event' : 'events'}, all tasks`;
+      // Unchanged text is left alone so polling does not touch the focused summary.
+      if (timelineSummaryEl.textContent !== text) timelineSummaryEl.textContent = text;
     }
 
     function renderEvents(eventsList) {
