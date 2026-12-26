@@ -3132,10 +3132,9 @@
 
       submitError.style.display = 'none';
       setFormSubmitting(true);
-      stopResultPolling();
-      clearInferenceMeta();
-      hideCollaborationLifecycle();
 
+      // The previous task stays on the card, and stays polled, until the server
+      // answers with a task or a rejection that replaces it.
       try {
         const response = await fetch('/api/tasks', {
           method: 'POST',
@@ -3160,6 +3159,8 @@
             const msg = errJson.detail.message || errDetail;
             const rejTaskId = errJson.detail.task_id || null;
             // The rejected submission replaces the previous task on this card.
+            stopResultPolling();
+            hideCollaborationLifecycle();
             activeTaskId = rejTaskId;
             showActiveTask(rejTaskId, promptText);
             lastRawResultOutput = '';
@@ -3183,6 +3184,8 @@
         }
 
         const data = await response.json();
+        stopResultPolling();
+        hideCollaborationLifecycle();
         activeTaskId = data.task_id;
         pollAttempts = 0;
         lastRawResultOutput = '';

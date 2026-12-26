@@ -925,9 +925,11 @@ async def test_inference_metadata_reset_behavior_clears_stale_metadata() -> None
     assert "taskInferenceMetaEl.style.display = 'none'" in clear_fn
     assert "taskInferenceMetaEl.innerHTML = ''" in clear_fn
 
-    # Form submission clears metadata
-    submit_block = html.split("taskForm.onsubmit = async (ev) => {")[1].split("const response = await fetch('/api/tasks'")[0]
-    assert "clearInferenceMeta();" in submit_block
+    # An accepted submission clears metadata; a failed one leaves the previous task's
+    submit_fn = html.split("taskForm.onsubmit = async (ev) => {")[1].split("// Start result polling")[0]
+    before_request, after_request = submit_fn.split("const response = await fetch('/api/tasks'")
+    assert "clearInferenceMeta();" not in before_request
+    assert "clearInferenceMeta();" in after_request.split("activeTaskId = data.task_id;")[1]
 
     # Routing unavailable clears metadata
     unavail_block = html.split("function renderRoutingUnavailable(")[1].split("pipelineStepperEl.innerHTML")[0]
