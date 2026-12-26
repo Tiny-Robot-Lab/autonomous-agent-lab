@@ -33,16 +33,16 @@ jobs:
         run: ruff check .
 
       - name: Run test suite
-        run: pytest -q
+        run: pytest -q --durations=25
 
       - name: Run real Redis integration tests
-        run: pytest -q -m redis
+        run: pytest -q -m redis --fail-on-skip -rs --durations=25
 
       - name: Run bounded Redis rotation and AOF integration test
-        run: pytest -q -m live_redis_rotation
+        run: pytest -q -m live_redis_rotation --fail-on-skip -rs --durations=25
 
       - name: Run live Redis ACL enforcement matrix
-        run: pytest -q -m live_redis_acl
+        run: pytest -q -m live_redis_acl --fail-on-skip -rs --durations=25
 
       - name: Validate Docker Compose configuration
         run: docker compose config --quiet
@@ -63,4 +63,4 @@ jobs:
           docker run --rm --user 10001:10001 --entrypoint python test-analysis-agent -c "import agent_contracts; import agent_infrastructure; import analysis_agent.main"
 
       - name: Run Issue #289 restrictive-mode image regression
-        run: pytest -q -m container_runtime
+        run: pytest -q -m container_runtime --fail-on-skip -rs --durations=25

@@ -82,7 +82,7 @@ Layer 1: Static / Hygiene (PR CI: Ruff lint, git diff --check)
   ```
 - **Execution**: Runs in PR CI in a dedicated step, alongside the `live_redis_rotation` and `live_redis_acl` steps (see section 6).
 - **Safety & Isolation**:
-  - Requires Docker. If Docker is not installed or the daemon is unavailable, the tests skip with that stated reason.
+  - Requires Docker. If Docker is not installed or the daemon is unavailable, the tests skip with that stated reason. CI passes `--fail-on-skip` to every Docker-backed step, so a skip there fails the job.
   - The container publishes only a loopback-bound ephemeral host port and is removed after the session; a real `.secrets/redis` directory is never used.
   - Test clients authenticate as production identities or as a fixture-admin identity that exists only inside the disposable container.
 - **What it proves**: Production Lua transitions, ACL-constrained command access, RESP serialization, queue and stream behavior, and reachability metadata writes against the actual Redis engine.

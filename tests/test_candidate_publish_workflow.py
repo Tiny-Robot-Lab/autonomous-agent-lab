@@ -434,6 +434,17 @@ def test_ci_workflow_is_otherwise_unchanged_in_authority() -> None:
     assert ci["permissions"] == {"contents": "read"}
     assert set(ci["on"]) == {"push", "pull_request"}
     assert "packages" not in CI.read_text()
+    # A Docker-backed suite that skips has proved nothing, so CI must refuse it.
+    commands = [step.get("run", "") for step in ci["jobs"]["test"]["steps"]]
+    docker_backed = {
+        marker: command
+        for command in commands
+        for marker in re.findall(r"^pytest .*-m (\w+)", command)
+    }
+    assert set(docker_backed) == {
+        "redis", "live_redis_acl", "live_redis_rotation", "container_runtime"
+    }
+    assert all("--fail-on-skip" in command.split() for command in docker_backed.values())
 
 
 # --- carrier failure propagation (run 47905503745 false-green) -------------------------------
