@@ -210,11 +210,32 @@ All four markers below are deselected by default through `addopts` in `pyproject
 | Marker | What it exercises | Command |
 | :--- | :--- | :--- |
 | `redis` | Production Lua and gateway code against a disposable, ACL-enforced Redis 7.4.12 container started by `scripts/redis_acl_live_harness.py`. Requires Docker; skips with a stated reason when Docker is unavailable. | `.venv/bin/python -m pytest -q -m redis` |
-| `live_redis_acl` | The live ACL allow/deny matrix for every production identity. | `.venv/bin/python -m pytest -q -m live_redis_acl` |
+| `live_redis_acl` | The live ACL allow/deny matrix for every production identity, and other acceptance tests that need the production ACL on a real Redis. | `.venv/bin/python -m pytest -q -m live_redis_acl` |
 | `live_redis_rotation` | Credential rotation and AOF persistence across Redis recreation. | `.venv/bin/python -m pytest -q -m live_redis_rotation` |
 | `live_compose` | Real production images under Docker Compose with a fault-injecting proxy (Issue #276 reliability gaps). | `.venv/bin/python -m pytest -q -m live_compose tests/test_issue_276_live_compose_reliability_gaps.py` |
 
 The `live_compose` suite is evidence-gathering. It reproduces the known liveness boundary that Issue #281 owns: lost hints, lost claim responses, `restore_claimable` without a hint, and restart discovery gaps. Classify each result as a reproduced Issue #281 boundary, an expected limitation, an environment restriction, a new regression, or a production defect. Do not change production code to make it pass.
+
+### Consistent task reads (Issue #326)
+
+`tests/test_issue_326_live_redis_snapshots.py` holds the acceptance tests for the two-phase task reads described in
+`docs/architecture.md`. They use the `live_redis_acl` marker, so a plain `pytest` run never starts them and the CI step for
+that marker does.
+
+```bash
+.venv/bin/python -m pytest -q -m live_redis_acl tests/test_issue_326_live_redis_snapshots.py
+```
+
+- **What they exercise**: consistent answers under concurrent commits, the unmodified ACL, denied access, damaged records,
+  commands and writes, recorded expiry after a restart and a crash, and isolation and cleanup.
+- **Built-in control**: the concurrency tests also run the earlier read path and fail as inconclusive if it never shows a
+  mixed answer.
+- **No silent skip**: they fail when Docker is unavailable.
+- **What they cannot prove**: behavior under sustained load, latency, or a containerized Orchestrator. A run covers only the
+  CPU architecture it ran on.
+
+The other Issue #326 tests use in-process stand-ins. They cover the application and client code, not Redis atomicity, ACL
+enforcement, or persistence.
 
 ### Replay audit and static layout
 
