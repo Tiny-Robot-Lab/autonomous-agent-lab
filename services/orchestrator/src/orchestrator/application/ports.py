@@ -1046,3 +1046,60 @@ class RoutingAdvisor(Protocol):
 
 class ResultReader(Protocol):
     async def get_result(self, task_id: str, now: str = "") -> dict[str, Any] | None: ...
+
+
+class SnapshotNotConvergedError(RuntimeError):
+    """The records kept changing while a consistent snapshot was being taken.
+
+    Not a corruption error: the records may all be valid. The message never
+    contains a task or wave identifier.
+    """
+
+
+class ResultSnapshotReader(Protocol):
+    """Read a task's recorded result answer as of one instant.
+
+    Never evaluates expiry and never writes. Composition must supply this
+    explicitly; it is not detected from an object's methods.
+    """
+
+    async def read_result_snapshot(self, task_id: str) -> dict[str, Any] | None: ...
+
+
+class CollaborationSnapshot(Protocol):
+    """The records behind one collaboration response, all from one instant.
+
+    Reads follow the same absence and corruption rules as the authoritative
+    store. ``get_status`` reports the recorded status and never evaluates
+    expiry. Asking for a record outside the snapshot is a programming error.
+    """
+
+    async def get_status(self, task_id: str) -> str | None: ...
+    async def get_terminal_outcome(self, task_id: str) -> TerminalOutcome | None: ...
+    async def get_canonical_result(self, task_id: str) -> TaskResult | None: ...
+    async def get_lineage(self, task_id: str) -> TaskLineage | None: ...
+    async def get_task_input(self, task_id: str, input_version: int = 1) -> TaskInput | None: ...
+    async def get_required_capability(self, task_id: str) -> RequiredCapabilityRecord | None: ...
+    async def get_latest_continuation_version(self, parent_task_id: str) -> int | None: ...
+    async def get_continuation(
+        self, parent_task_id: str, continuation_version: int = 1
+    ) -> TaskContinuation | TaskContinuationV2 | None: ...
+    async def get_accepted_delegation_wave(
+        self, parent_task_id: str, wave_id: str
+    ) -> AcceptedDelegationWave | None: ...
+    async def get_resolved_delegation_wave(
+        self, parent_task_id: str, wave_id: str
+    ) -> ResolvedDelegationWave | None: ...
+
+
+class CollaborationSnapshotReader(Protocol):
+    """Capture a parent task's collaboration records as of one instant.
+
+    Never evaluates expiry and never writes. Raises
+    :class:`SnapshotNotConvergedError` if the wave keeps changing. Composition
+    must supply this explicitly; it is not detected from an object's methods.
+    """
+
+    async def read_collaboration_snapshot(
+        self, parent_task_id: str
+    ) -> CollaborationSnapshot: ...

@@ -442,6 +442,19 @@ handling, and turn-aware inference telemetry, governed by ADR 0005, ADR 0006, an
     the read atomically materializes the canonical transition (`claim_timed_out` or `recovery_required`).
     This operation is strictly task-scoped (no full-database scans), leaks no proofs or credentials, propagates
     data corruption safely as `CorruptAuthoritativeRecordError`, and is idempotent on repeated reads.
+  - Two-phase task reads (Issue #326): `GET /api/tasks/{task_id}/result` and
+    `GET /api/tasks/{task_id}/collaboration` first evaluate expiry as described above, then build the whole
+    answer from one atomic, read-only snapshot of the recorded state. An answer therefore never mixes records
+    from different moments. The two phases are not atomic together: a deadline that passes between them shows
+    up on the next read.
+    - A collaboration read first finds out which wave to capture. If the wave changes before the snapshot, the
+      read tries again, up to three attempts, and then fails with a generic HTTP 500 rather than returning a
+      mixed answer.
+    - On the collaboration route, a record that the answer needs but that is not valid UTF-8 is reported as
+      corruption (HTTP 500). It was previously reported as a bad request (HTTP 400). Invalid client input is
+      still a 400, and a damaged record that the answer does not need is still ignored.
+    - Finding N-01 of Issue #326 remains open. These routes need no authentication, and a read can still record
+      an expiry that is already due. The snapshot phase itself never writes.
   - Legacy missing-expiry behavior: An acknowledged legacy `ActiveClaim` without `execution_expires_at`
     does not invent a deadline, does not derive expiry from current configuration, and does not expire
     automatically; targeted expiry evaluation returns diagnostic `action="none"`, `status="working"`,

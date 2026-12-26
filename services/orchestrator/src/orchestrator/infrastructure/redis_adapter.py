@@ -1,9 +1,11 @@
 import json
 import logging
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, Collection, Mapping, Sequence
+from contextlib import aclosing
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -70,6 +72,7 @@ from agent_contracts import (
     validate_claimable_task_id,
     validate_reachability_read_limit,
 )
+from redis.client import NEVER_DECODE
 from redis.exceptions import AuthenticationError, NoPermissionError, ResponseError
 
 from orchestrator.application.inference_history import (
@@ -85,6 +88,7 @@ from orchestrator.application.ports import (
     ClaimDeliveryLeaseExpiredError,
     ClaimNotFoundError,
     ClaimTimeoutConflictError,
+    CollaborationSnapshot,
     CompletionConflictError,
     DelegationConflictError,
     FencingEpochRaceError,
@@ -95,6 +99,7 @@ from orchestrator.application.ports import (
     ReachabilityRecordWriteError,
     RecoveryConflictError,
     RecoveryPreconditionFailedError,
+    SnapshotNotConvergedError,
     TaskAlreadyClaimedError,
     TaskNotClaimableError,
     TelemetryStorageError,
@@ -136,6 +141,11 @@ from orchestrator.infrastructure.redis_keys import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Issue #326: bound on discover-then-snapshot attempts for one collaboration read.
+COLLABORATION_SNAPSHOT_ATTEMPTS = 3
+# Marks a discovery record that exists but cannot be read or parsed.
+_UNREADABLE = object()
 
 
 def _parse_redis_stream_id(event_id: str) -> tuple[int, int]:
@@ -9459,11 +9469,12 @@ class RedisGateway:
                 )
             raise RuntimeError(f"Root dispatch failure transition rejected ({code})")
 
-    async def get_status(self, task_id: str, now: str = "") -> str | None:
-        clean_task_id = str(task_id).strip()
-        if not clean_task_id:
-            return None
+    async def _read_recorded_status(self, clean_task_id: str) -> tuple[str | None, bool]:
+        """Read recorded status without evaluating expiry.
 
+        Returns ``(status, is_terminal)``. A terminal outcome takes precedence
+        over the stored lifecycle status.
+        """
         try:
             raw_outcome = await self._client.get(f"task.outcome:{clean_task_id}")
         except (NoPermissionError, AuthenticationError):
@@ -9475,7 +9486,7 @@ class RedisGateway:
         if raw_outcome is not None:
             try:
                 outcome_obj = TerminalOutcome.from_json(raw_outcome)
-                return outcome_obj.terminal_status
+                return outcome_obj.terminal_status, True
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 raise CorruptAuthoritativeRecordError(
                     f"Corrupt terminal outcome at task.outcome:{clean_task_id}: {exc}"
@@ -9491,11 +9502,11 @@ class RedisGateway:
                 f"Corrupt task status record at key '{key}': {exc}"
             ) from exc
         if raw is None:
-            return None
+            return None, False
         try:
             data = json.loads(raw) if isinstance(raw, str) else json.loads(raw.decode("utf-8"))
             if isinstance(data, dict) and isinstance(data.get("status"), str):
-                cur_s = data["status"]
+                return data["status"], False
             else:
                 raise TypeError("Status record must be a JSON object containing a string 'status'")
         except (NoPermissionError, AuthenticationError):
@@ -9504,6 +9515,15 @@ class RedisGateway:
             raise CorruptAuthoritativeRecordError(
                 f"Corrupt task status record at key '{key}': {exc}"
             ) from exc
+
+    async def get_status(self, task_id: str, now: str = "") -> str | None:
+        clean_task_id = str(task_id).strip()
+        if not clean_task_id:
+            return None
+
+        cur_s, is_terminal = await self._read_recorded_status(clean_task_id)
+        if cur_s is None or is_terminal:
+            return cur_s
 
         # Targeted task-specific expiry evaluation for pending/working tasks
         now_iso = (
@@ -14144,26 +14164,15 @@ class RedisGateway:
             raise ValueError(f"Unknown capability: {capability}")
         await self.dispatch(task, queue_name, capability=capability_name)
 
-    async def get_result(self, task_id: str, now: str = "") -> dict[str, Any] | None:
-        """Read task completion state with the canonical outcome as authority.
+    async def _read_recorded_result(
+        self, clean_task_id: str
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Read the recorded result answer without evaluating expiry.
 
-        Governed by Issue #222:
-        - A canonical TerminalOutcome controls completed/failed state, and its
-          task identity is validated against the requested task;
-        - completed outcomes require the canonical TaskResult to exist, be a
-          string key holding valid JSON, satisfy the TaskResult contract, and
-          bind to the requested task with completed status — any violation
-          fails closed instead of fabricating output;
-        - failed outcomes require no canonical TaskResult; an unexpected result
-          key fails closed;
-        - agent.events are observational only and are never a canonical fallback;
-        - legacy task.result records written before the completion boundary
-          remain readable with task-ID binding validation.
+        Returns ``(answer, from_status)``. ``from_status`` is true only when no
+        outcome or result record exists and the stored lifecycle status is the
+        answer, which is the only case where expiry may still apply.
         """
-        clean_task_id = str(task_id).strip()
-        if not clean_task_id:
-            return None
-
         try:
             raw_outcome = await self._client.get(f"task.outcome:{clean_task_id}")
         except (NoPermissionError, AuthenticationError):
@@ -14191,7 +14200,7 @@ class RedisGateway:
                         f"Canonical result missing for completed task '{clean_task_id}'; "
                         "refusing to fabricate output"
                     )
-                return result.to_dict()
+                return result.to_dict(), False
             try:
                 unexpected = await self._client.get(f"task.result:{clean_task_id}")
             except (NoPermissionError, AuthenticationError):
@@ -14208,7 +14217,7 @@ class RedisGateway:
                 "task_id": clean_task_id,
                 "status": outcome.terminal_status,
                 "output": None,
-            }
+            }, False
 
         try:
             raw_result = await self._client.get(f"task.result:{clean_task_id}")
@@ -14234,7 +14243,7 @@ class RedisGateway:
                     f"Legacy result at task.result:{clean_task_id} "
                     "is not bound to the requested task"
                 )
-            return legacy_data
+            return legacy_data, False
 
         try:
             raw_status = await self._client.get(f"task.status:{clean_task_id}")
@@ -14255,89 +14264,114 @@ class RedisGateway:
                 raise CorruptAuthoritativeRecordError(
                     f"Corrupt task status at task.status:{clean_task_id}"
                 )
-            cur_s = status_data.get("status", "pending")
+            return {
+                "task_id": clean_task_id,
+                "status": status_data.get("status", "pending"),
+                "output": None,
+            }, True
 
-            # Targeted task-specific expiry evaluation for pending/working tasks
-            now_iso = (
-                normalize_canonical_utc_timestamp(now)
-                if (now and str(now).strip())
-                else normalize_canonical_utc_timestamp(datetime.now(UTC))
-            )
-            if cur_s == "pending":
+        return None, False
+
+    async def get_result(self, task_id: str, now: str = "") -> dict[str, Any] | None:
+        """Read task completion state with the canonical outcome as authority.
+
+        Governed by Issue #222:
+        - A canonical TerminalOutcome controls completed/failed state, and its
+          task identity is validated against the requested task;
+        - completed outcomes require the canonical TaskResult to exist, be a
+          string key holding valid JSON, satisfy the TaskResult contract, and
+          bind to the requested task with completed status — any violation
+          fails closed instead of fabricating output;
+        - failed outcomes require no canonical TaskResult; an unexpected result
+          key fails closed;
+        - agent.events are observational only and are never a canonical fallback;
+        - legacy task.result records written before the completion boundary
+          remain readable with task-ID binding validation.
+        """
+        clean_task_id = str(task_id).strip()
+        if not clean_task_id:
+            return None
+
+        recorded, from_status = await self._read_recorded_result(clean_task_id)
+        if recorded is None or not from_status:
+            return recorded
+        cur_s = recorded["status"]
+
+        # Targeted task-specific expiry evaluation for pending/working tasks
+        now_iso = (
+            normalize_canonical_utc_timestamp(now)
+            if (now and str(now).strip())
+            else normalize_canonical_utc_timestamp(datetime.now(UTC))
+        )
+        if cur_s == "pending":
+            try:
+                raw_deadline = await self._client.get(f"task.claim_deadline:{clean_task_id}")
+            except (NoPermissionError, AuthenticationError):
+                raise
+            except ResponseError as exc:
+                raise CorruptAuthoritativeRecordError(
+                    f"Corrupt claim deadline record at task.claim_deadline:{clean_task_id}: {exc}"
+                ) from exc
+            if raw_deadline is not None:
+                deadline_str = raw_deadline if isinstance(raw_deadline, str) else raw_deadline.decode("utf-8")
+                if deadline_str and now_iso > deadline_str:
+                    try:
+                        await self.materialize_claim_timeout(clean_task_id, now_iso)
+                        return {
+                            "task_id": clean_task_id,
+                            "status": "claim_timed_out",
+                            "output": None,
+                        }
+                    except (
+                        TaskNotClaimableError,
+                        CompletionConflictError,
+                        ClaimTimeoutConflictError,
+                        WaveAlreadyResolvedError,
+                    ):
+                        pass
+                    except CorruptAuthoritativeRecordError:
+                        raise
+        elif cur_s == "working":
+            try:
+                raw_claim = await self._client.get(f"task.claim:{clean_task_id}")
+            except (NoPermissionError, AuthenticationError):
+                raise
+            except ResponseError as exc:
+                raise CorruptAuthoritativeRecordError(
+                    f"Corrupt claim record at task.claim:{clean_task_id}: {exc}"
+                ) from exc
+            if raw_claim is not None:
                 try:
-                    raw_deadline = await self._client.get(f"task.claim_deadline:{clean_task_id}")
-                except (NoPermissionError, AuthenticationError):
-                    raise
-                except ResponseError as exc:
-                    raise CorruptAuthoritativeRecordError(
-                        f"Corrupt claim deadline record at task.claim_deadline:{clean_task_id}: {exc}"
-                    ) from exc
-                if raw_deadline is not None:
-                    deadline_str = raw_deadline if isinstance(raw_deadline, str) else raw_deadline.decode("utf-8")
-                    if deadline_str and now_iso > deadline_str:
-                        try:
-                            await self.materialize_claim_timeout(clean_task_id, now_iso)
-                            return {
-                                "task_id": clean_task_id,
-                                "status": "claim_timed_out",
-                                "output": None,
-                            }
-                        except (
-                            TaskNotClaimableError,
-                            CompletionConflictError,
-                            ClaimTimeoutConflictError,
-                            WaveAlreadyResolvedError,
-                        ):
-                            pass
-                        except CorruptAuthoritativeRecordError:
-                            raise
-            elif cur_s == "working":
-                try:
-                    raw_claim = await self._client.get(f"task.claim:{clean_task_id}")
-                except (NoPermissionError, AuthenticationError):
-                    raise
-                except ResponseError as exc:
+                    claim_obj = ActiveClaim.from_json(raw_claim)
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
                     raise CorruptAuthoritativeRecordError(
                         f"Corrupt claim record at task.claim:{clean_task_id}: {exc}"
                     ) from exc
-                if raw_claim is not None:
+                if (
+                    claim_obj.state == "acknowledged"
+                    and claim_obj.execution_expires_at
+                    and now_iso > claim_obj.execution_expires_at
+                ):
                     try:
-                        claim_obj = ActiveClaim.from_json(raw_claim)
-                    except (ValueError, TypeError, json.JSONDecodeError) as exc:
-                        raise CorruptAuthoritativeRecordError(
-                            f"Corrupt claim record at task.claim:{clean_task_id}: {exc}"
-                        ) from exc
-                    if (
-                        claim_obj.state == "acknowledged"
-                        and claim_obj.execution_expires_at
-                        and now_iso > claim_obj.execution_expires_at
+                        await self.transition_expired_claim(clean_task_id, now_iso)
+                        return {
+                            "task_id": clean_task_id,
+                            "status": "recovery_required",
+                            "output": None,
+                        }
+                    except (
+                        TaskNotClaimableError,
+                        CompletionConflictError,
+                        WaveAlreadyResolvedError,
+                        # A concurrent authoritative transition (for example
+                        # completion) removed the active claim after it was read.
+                        ClaimNotFoundError,
                     ):
-                        try:
-                            await self.transition_expired_claim(clean_task_id, now_iso)
-                            return {
-                                "task_id": clean_task_id,
-                                "status": "recovery_required",
-                                "output": None,
-                            }
-                        except (
-                            TaskNotClaimableError,
-                            CompletionConflictError,
-                            WaveAlreadyResolvedError,
-                            # A concurrent authoritative transition (for example
-                            # completion) removed the active claim after it was read.
-                            ClaimNotFoundError,
-                        ):
-                            pass
-                        except CorruptAuthoritativeRecordError:
-                            raise
+                        pass
+                    except CorruptAuthoritativeRecordError:
+                        raise
 
-            return {
-                "task_id": clean_task_id,
-                "status": cur_s,
-                "output": None,
-            }
-
-        return None
+        return recorded
 
     async def agents(self) -> list[dict[str, Any]]:
         ids = await self._client.smembers("agent.ids")
@@ -14600,5 +14634,214 @@ class RedisGateway:
                 mapping[key] = str(value)
         await self._client.xadd("agent.events", mapping, maxlen=500, approximate=True)
 
+    async def _capture(self, keys: Sequence[str]) -> "_RedisSnapshotView":
+        """Read ``keys`` in one read-only MULTI/EXEC and wrap them in a view.
+
+        The client decodes a whole ``EXEC`` reply at once, so one value that is
+        not UTF-8 would fail the snapshot even if nothing consults it. The reply
+        is therefore read undecoded and each value is decoded on its own.
+        """
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.parse_response = partial(pipe.parse_response, **{NEVER_DECODE: True})
+            for key in keys:
+                pipe.get(key)
+            values = await pipe.execute(raise_on_error=False)
+        captured = {
+            key: _decode_captured(value) for key, value in zip(keys, values, strict=True)
+        }
+        return _RedisSnapshotView(_CapturedReads(captured))
+
+    async def read_result_snapshot(self, task_id: str) -> dict[str, Any] | None:
+        """Read the recorded result answer from one atomic snapshot (Issue #326).
+
+        Applies the rules of :meth:`get_result` without evaluating expiry.
+        """
+        clean_task_id = str(task_id).strip()
+        if not clean_task_id:
+            return None
+        view = await self._capture(
+            [f"task.{family}:{clean_task_id}" for family in ("outcome", "result", "status")]
+        )
+        recorded, _ = await view._read_recorded_result(clean_task_id)
+        return recorded
+
+    async def read_collaboration_snapshot(
+        self, parent_task_id: str
+    ) -> CollaborationSnapshot:
+        """Capture every collaboration record in one atomic snapshot (Issue #326).
+
+        The key list depends on the wave, so it is discovered first and checked
+        again inside the snapshot. A snapshot whose wave differs from the
+        discovered one is discarded and retried, up to
+        ``COLLABORATION_SNAPSHOT_ATTEMPTS`` times. Expiry is never evaluated.
+        """
+        parent = str(parent_task_id).strip()
+        if not parent:
+            raise ValueError("task_id must not be empty")
+
+        changed: list[str] = []
+        for _ in range(COLLABORATION_SNAPSHOT_ATTEMPTS):
+            discovered = [step async for step in _wave_identity(self, parent)]
+            view = await self._capture(_collaboration_keys(parent, dict(discovered)))
+            difference = await _first_identity_difference(view, parent, discovered)
+            if difference is None:
+                return view
+            changed.append(difference)
+
+        # Record names only: the caller-chosen task ID and wave ID stay out of
+        # the log line and the exception.
+        logger.warning(
+            "collaboration snapshot did not converge: attempts=%d changed=%s",
+            COLLABORATION_SNAPSHOT_ATTEMPTS,
+            ",".join(changed),
+        )
+        raise SnapshotNotConvergedError(
+            f"Collaboration snapshot did not converge in {COLLABORATION_SNAPSHOT_ATTEMPTS} attempts"
+        )
+
     async def aclose(self) -> None:
         await self._client.aclose()
+
+
+class UncapturedSnapshotKeyError(RuntimeError):
+    """A snapshot view was asked for a key it did not capture.
+
+    This is a programming error, not a missing or corrupt record, so it is
+    deliberately unrelated to ``CorruptAuthoritativeRecordError``,
+    ``ResponseError`` and ``ValueError``.
+    """
+
+
+def _decode_captured(value: Any) -> Any:
+    """Decode one captured value, keeping a failure as that key's own error."""
+    if not isinstance(value, bytes):
+        return value
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return exc
+
+
+class _CapturedReads:
+    """The values of one ``EXEC``, readable only by captured key."""
+
+    def __init__(self, values: Mapping[str, Any]) -> None:
+        self._values = values
+
+    async def get(self, key: str) -> Any:
+        if key not in self._values:
+            family = key.partition(":")[0]
+            raise UncapturedSnapshotKeyError(f"Snapshot did not capture a '{family}' record")
+        value = self._values[key]
+        # A per-key error matters only when that key is consulted.
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+class _RedisSnapshotView:
+    """Read-only :class:`CollaborationSnapshot` over captured values.
+
+    Shares the gateway's parsing and validation methods, so both paths follow
+    one set of rules. Only the reads listed here exist: there is no write or
+    script method, no expiry evaluation and no fallback to live Redis.
+    """
+
+    def __init__(self, captured: _CapturedReads) -> None:
+        self._client = captured
+
+    _read_recorded_status = RedisGateway._read_recorded_status
+    _read_recorded_result = RedisGateway._read_recorded_result
+    get_terminal_outcome = RedisGateway.get_terminal_outcome
+    get_canonical_result = RedisGateway.get_canonical_result
+    get_lineage = RedisGateway.get_lineage
+    get_task_input = RedisGateway.get_task_input
+    get_required_capability = RedisGateway.get_required_capability
+    get_latest_continuation_version = RedisGateway.get_latest_continuation_version
+    get_continuation = RedisGateway.get_continuation
+    get_accepted_delegation_wave = RedisGateway.get_accepted_delegation_wave
+    get_resolved_delegation_wave = RedisGateway.get_resolved_delegation_wave
+
+    async def get_status(self, task_id: str) -> str | None:
+        """Return the recorded status. Unlike the gateway, never evaluates expiry."""
+        clean_task_id = str(task_id).strip()
+        if not clean_task_id:
+            return None
+        status, _ = await self._read_recorded_status(clean_task_id)
+        return status
+
+
+async def _wave_identity(
+    reads: RedisGateway | _RedisSnapshotView, parent: str
+) -> AsyncGenerator[tuple[str, Any]]:
+    """Yield, one read at a time, the facts that decide which keys matter.
+
+    Stops at the first absent or unreadable record. An unreadable record is
+    yielded as such and left for the response logic to report. Permission and
+    authentication failures always propagate.
+    """
+    name = "continuation_version"
+    try:
+        version = await reads.get_latest_continuation_version(parent)
+        yield name, version
+        if version is None or version < 2:
+            return
+        name = "wave_id"
+        continuation = await reads.get_continuation(parent, version)
+        wave_id = continuation.wave_id if isinstance(continuation, TaskContinuationV2) else None
+        yield name, wave_id
+        if wave_id is None:
+            return
+        name = "children"
+        wave = await reads.get_accepted_delegation_wave(parent, wave_id)
+        yield name, tuple(wave.required_child_task_ids) if wave is not None else None
+    except (NoPermissionError, AuthenticationError):
+        raise
+    except (CorruptAuthoritativeRecordError, ResponseError, UnicodeDecodeError):
+        yield name, _UNREADABLE
+
+
+async def _first_identity_difference(
+    view: _RedisSnapshotView, parent: str, discovered: list[tuple[str, Any]]
+) -> str | None:
+    """Name the first fact that differs inside the snapshot, or ``None``.
+
+    Each fact is compared before the next is read, so a changed wave is found
+    without asking the view for a key it did not capture.
+    """
+    expected = iter(discovered)
+    async with aclosing(_wave_identity(view, parent)) as steps:
+        async for step in steps:
+            if step != next(expected, None):
+                return step[0]
+    return None
+
+
+def _collaboration_keys(parent: str, identity: Mapping[str, Any]) -> list[str]:
+    """List every record the collaboration response can consult."""
+    keys = [
+        f"task.status:{parent}",
+        f"task.outcome:{parent}",
+        f"task.lineage:{parent}",
+        f"task.continuation_latest:{parent}",
+        f"task.input:{parent}:1",
+    ]
+    version = identity["continuation_version"]
+    if version is None or version is _UNREADABLE or version < 2:
+        return keys
+    keys.append(f"task.continuation:{parent}:{version}")
+    wave_id = identity["wave_id"]
+    if wave_id is None or wave_id is _UNREADABLE:
+        return keys
+    keys.append(f"task.delegation_wave:{parent}:{wave_id}")
+    keys.append(f"task.delegation_wave_resolution:{parent}:{wave_id}")
+    children = identity["children"]
+    if children is None or children is _UNREADABLE:
+        return keys
+    for child in children:
+        keys.extend(
+            f"task.{family}:{child}"
+            for family in ("status", "outcome", "result", "lineage", "required_capability")
+        )
+        keys.append(f"task.input:{child}:1")
+    return keys

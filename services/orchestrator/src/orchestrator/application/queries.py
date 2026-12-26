@@ -20,7 +20,10 @@ from orchestrator.domain.task import CorruptAuthoritativeRecordError
 
 from .ports import (
     AuthoritativeTaskStore,
+    CollaborationSnapshot,
+    CollaborationSnapshotReader,
     ResultReader,
+    ResultSnapshotReader,
     StateReader,
     TurnCompletionStore,
 )
@@ -44,11 +47,25 @@ class GetRecentEvents:
 
 
 class GetTaskResult:
-    def __init__(self, reader: ResultReader) -> None:
+    """Query a task's result.
+
+    ``reader`` evaluates expiry, and may record it, across several separate
+    reads. With ``snapshots`` the answer then comes from one consistent read
+    instead (Issue #326). The two steps are not atomic together: a deadline
+    that passes between them shows up on the next query.
+    """
+
+    def __init__(
+        self, reader: ResultReader, snapshots: ResultSnapshotReader | None = None
+    ) -> None:
         self._reader = reader
+        self._snapshots = snapshots
 
     async def execute(self, task_id: str, now: str = "") -> dict[str, Any] | None:
-        return await self._reader.get_result(task_id, now=now)
+        evaluated = await self._reader.get_result(task_id, now=now)
+        if self._snapshots is None:
+            return evaluated
+        return await self._snapshots.read_result_snapshot(task_id)
 
 
 class GetRoutingDecision:
@@ -204,12 +221,20 @@ QueryAgentsByCapability = FindCandidatesByCapability
 
 
 class GetTaskCollaboration:
-    """Query authoritative collaboration lifecycle state for a parent task."""
+    """Query authoritative collaboration lifecycle state for a parent task.
+
+    Without ``snapshots`` the stores are read one record at a time, and those
+    reads evaluate expiry as they go. With it, expiry is evaluated first and the
+    answer then comes from one consistent read instead (Issue #326). The two
+    steps are not atomic together: a deadline that passes between them shows up
+    on the next query.
+    """
 
     def __init__(
         self,
         task_store: AuthoritativeTaskStore,
         completion_store: TurnCompletionStore | None = None,
+        snapshots: CollaborationSnapshotReader | None = None,
     ) -> None:
         self._task_store = task_store
         self._completion_store = (
@@ -217,22 +242,84 @@ class GetTaskCollaboration:
             if completion_store is not None
             else (task_store if isinstance(task_store, TurnCompletionStore) else None)
         )
+        self._snapshots = snapshots
 
     async def execute(self, parent_task_id: str) -> dict[str, Any] | None:
         if not parent_task_id or not str(parent_task_id).strip():
             raise ValueError("task_id must not be empty")
         clean_id = str(parent_task_id).strip()
 
+        try:
+            if self._snapshots is None:
+                return await self._respond(clean_id, self._task_store, self._completion_store)
+            await self._evaluate_expiry(clean_id)
+            snapshot = await self._snapshots.read_collaboration_snapshot(clean_id)
+            return await self._respond(clean_id, snapshot, snapshot)
+        except UnicodeDecodeError as exc:
+            # A ValueError, which callers would take for a bad request. Only a
+            # stored record can cause it: the task ID is already text.
+            raise CorruptAuthoritativeRecordError(
+                "A record consulted for the collaboration response is not valid UTF-8"
+            ) from exc
+
+    async def _evaluate_expiry(self, clean_id: str) -> None:
+        """Evaluate expiry for the parent, then for each child of its wave.
+
+        Reading a status is what evaluates, and may record, that task's expiry.
+        This follows the read order of :meth:`_respond` and stops where that
+        would stop, so a damaged task triggers no further expiry. Reporting the
+        damage is left to the snapshot.
+        """
+        if await self._task_store.get_status(clean_id) is None:
+            return
+        version = await self._task_store.get_latest_continuation_version(clean_id)
+        if version is None or version < 2:
+            return
+        continuation = await self._task_store.get_continuation(
+            clean_id, continuation_version=version
+        )
+        if not isinstance(continuation, TaskContinuationV2):
+            return
+        wave_id = continuation.wave_id
+        accepted = await self._task_store.get_accepted_delegation_wave(clean_id, wave_id)
+        if accepted is None:
+            return
+        resolved = await self._task_store.get_resolved_delegation_wave(clean_id, wave_id)
+        if resolved is not None and not (
+            accepted.required_child_task_ids
+            == continuation.required_child_task_ids
+            == resolved.required_child_task_ids
+        ):
+            return
+        reads_results = (
+            resolved is not None and resolved.resolution != WaveResolution.CANCELLED.value
+        )
+        for child_id in accepted.required_child_task_ids:
+            if await self._task_store.get_status(child_id) is None:
+                return
+            if self._completion_store is not None:
+                # Read only because a corrupt record stops the response here.
+                await self._completion_store.get_terminal_outcome(child_id)
+                if reads_results:
+                    await self._completion_store.get_canonical_result(child_id)
+
+    async def _respond(
+        self,
+        clean_id: str,
+        task_store: AuthoritativeTaskStore | CollaborationSnapshot,
+        completion_store: TurnCompletionStore | CollaborationSnapshot | None,
+    ) -> dict[str, Any] | None:
+        """Build the response from the given stores alone."""
         # 1. Authoritative parent status and existence
-        parent_status = await self._task_store.get_status(clean_id)
+        parent_status = await task_store.get_status(clean_id)
         if parent_status is None:
             # Check if parent task exists via lineage or input
-            lineage = await self._task_store.get_lineage(clean_id)
+            lineage = await task_store.get_lineage(clean_id)
             if lineage is not None:
                 raise CorruptAuthoritativeRecordError(
                     f"Parent task '{clean_id}' exists in lineage but status record is missing"
                 )
-            parent_input = await self._task_store.get_task_input(clean_id, 1)
+            parent_input = await task_store.get_task_input(clean_id, 1)
             if parent_input is not None:
                 raise CorruptAuthoritativeRecordError(
                     f"Parent task '{clean_id}' exists in task input but status record is missing"
@@ -240,7 +327,7 @@ class GetTaskCollaboration:
             return None
 
         # 2. Check continuation version and record
-        latest_ver = await self._task_store.get_latest_continuation_version(clean_id)
+        latest_ver = await task_store.get_latest_continuation_version(clean_id)
         if latest_ver is None or latest_ver < 2:
             return {
                 "parent_task_id": clean_id,
@@ -256,7 +343,7 @@ class GetTaskCollaboration:
                 "required_success": None,
             }
 
-        continuation = await self._task_store.get_continuation(
+        continuation = await task_store.get_continuation(
             clean_id, continuation_version=latest_ver
         )
         if continuation is None:
@@ -270,7 +357,7 @@ class GetTaskCollaboration:
             )
 
         wave_id = continuation.wave_id
-        accepted_wave = await self._task_store.get_accepted_delegation_wave(
+        accepted_wave = await task_store.get_accepted_delegation_wave(
             clean_id, wave_id
         )
         if accepted_wave is None:
@@ -278,7 +365,7 @@ class GetTaskCollaboration:
                 f"Accepted delegation wave '{wave_id}' missing for collaborative task '{clean_id}'"
             )
 
-        resolved_wave = await self._task_store.get_resolved_delegation_wave(
+        resolved_wave = await task_store.get_resolved_delegation_wave(
             clean_id, wave_id
         )
         wave_resolution = (
@@ -313,8 +400,8 @@ class GetTaskCollaboration:
         # non-cancelled waves so the projection can prove result
         # presence/absence without re-reading.
         snapshots = await build_child_state_snapshot(
-            task_store=self._task_store,
-            completion_store=self._completion_store,
+            task_store=task_store,
+            completion_store=completion_store,
             required_ids=tuple(accepted_wave.required_child_task_ids),
             include_results=resolved_wave is not None
             and resolved_wave.resolution != WaveResolution.CANCELLED.value,
@@ -324,7 +411,7 @@ class GetTaskCollaboration:
         for snapshot in snapshots:
             child_id = snapshot.child_task_id
 
-            child_input = await self._task_store.get_task_input(
+            child_input = await task_store.get_task_input(
                 child_id, input_version=1
             )
             if child_input is None:
@@ -360,8 +447,8 @@ class GetTaskCollaboration:
                 pass
             else:
                 contributions, required_success = await project_contributions(
-                    task_store=self._task_store,
-                    completion_store=self._completion_store,
+                    task_store=task_store,
+                    completion_store=completion_store,
                     parent_task_id=clean_id,
                     resolved_wave=resolved_wave,
                     snapshots=snapshots,
