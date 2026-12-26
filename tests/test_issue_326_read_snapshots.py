@@ -48,6 +48,9 @@ class FakePipeline:
     async def __aexit__(self, *_: object) -> None:
         return None
 
+    async def parse_response(self, *_: object, **__: object) -> None:
+        raise AssertionError("this double replies from execute")
+
     def get(self, key: str) -> None:
         self._keys.append(key)
 

@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator, Collection, Mapping, Sequence
 from contextlib import aclosing
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -71,6 +72,7 @@ from agent_contracts import (
     validate_claimable_task_id,
     validate_reachability_read_limit,
 )
+from redis.client import NEVER_DECODE
 from redis.exceptions import AuthenticationError, NoPermissionError, ResponseError
 
 from orchestrator.application.inference_history import (
@@ -14633,12 +14635,21 @@ class RedisGateway:
         await self._client.xadd("agent.events", mapping, maxlen=500, approximate=True)
 
     async def _capture(self, keys: Sequence[str]) -> "_RedisSnapshotView":
-        """Read ``keys`` in one read-only MULTI/EXEC and wrap them in a view."""
+        """Read ``keys`` in one read-only MULTI/EXEC and wrap them in a view.
+
+        The client decodes a whole ``EXEC`` reply at once, so one value that is
+        not UTF-8 would fail the snapshot even if nothing consults it. The reply
+        is therefore read undecoded and each value is decoded on its own.
+        """
         async with self._client.pipeline(transaction=True) as pipe:
+            pipe.parse_response = partial(pipe.parse_response, **{NEVER_DECODE: True})
             for key in keys:
                 pipe.get(key)
             values = await pipe.execute(raise_on_error=False)
-        return _RedisSnapshotView(_CapturedReads(dict(zip(keys, values, strict=True))))
+        captured = {
+            key: _decode_captured(value) for key, value in zip(keys, values, strict=True)
+        }
+        return _RedisSnapshotView(_CapturedReads(captured))
 
     async def read_result_snapshot(self, task_id: str) -> dict[str, Any] | None:
         """Read the recorded result answer from one atomic snapshot (Issue #326).
@@ -14699,6 +14710,16 @@ class UncapturedSnapshotKeyError(RuntimeError):
     deliberately unrelated to ``CorruptAuthoritativeRecordError``,
     ``ResponseError`` and ``ValueError``.
     """
+
+
+def _decode_captured(value: Any) -> Any:
+    """Decode one captured value, keeping a failure as that key's own error."""
+    if not isinstance(value, bytes):
+        return value
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return exc
 
 
 class _CapturedReads:

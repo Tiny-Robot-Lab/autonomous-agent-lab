@@ -21,6 +21,7 @@ from orchestrator.domain.task import CorruptAuthoritativeRecordError
 from .ports import (
     AuthoritativeTaskStore,
     ResultReader,
+    ResultSnapshotReader,
     StateReader,
     TurnCompletionStore,
 )
@@ -44,11 +45,25 @@ class GetRecentEvents:
 
 
 class GetTaskResult:
-    def __init__(self, reader: ResultReader) -> None:
+    """Query a task's result.
+
+    ``reader`` evaluates expiry, and may record it, across several separate
+    reads. With ``snapshots`` the answer then comes from one consistent read
+    instead (Issue #326). The two steps are not atomic together: a deadline
+    that passes between them shows up on the next query.
+    """
+
+    def __init__(
+        self, reader: ResultReader, snapshots: ResultSnapshotReader | None = None
+    ) -> None:
         self._reader = reader
+        self._snapshots = snapshots
 
     async def execute(self, task_id: str, now: str = "") -> dict[str, Any] | None:
-        return await self._reader.get_result(task_id, now=now)
+        evaluated = await self._reader.get_result(task_id, now=now)
+        if self._snapshots is None:
+            return evaluated
+        return await self._snapshots.read_result_snapshot(task_id)
 
 
 class GetRoutingDecision:

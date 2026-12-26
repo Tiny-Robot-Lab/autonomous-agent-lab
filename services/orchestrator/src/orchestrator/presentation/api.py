@@ -1273,7 +1273,11 @@ def create_app(
     )
     get_agent_states = GetAgentStates(reader) if reader else None
     get_recent_events = GetRecentEvents(reader) if reader else None
-    get_task_result = GetTaskResult(results)
+    # The snapshot must come from the backend that evaluated expiry, so it is
+    # taken from the resolved result reader and never from another gateway.
+    get_task_result = GetTaskResult(
+        results, snapshots=results if isinstance(results, RedisGateway) else None
+    )
     get_routing_decision = GetRoutingDecision(reader) if reader else None
     get_task_inference_telemetry = (
         GetTaskInferenceTelemetry(reader) if reader else None
