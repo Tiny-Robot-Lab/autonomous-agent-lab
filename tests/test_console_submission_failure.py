@@ -103,6 +103,21 @@ UNREADABLE_200 = (
 )
 FAILURES = [NETWORK_ERROR, SERVER_ERROR, PLAIN_503, NON_JSON_502, UNREADABLE_200]
 FAILURE_IDS = ["network", "http-500", "plain-503", "non-json-502", "unreadable-200"]
+# Successful statuses whose body does not name a task.
+MALFORMED_BODIES = {
+    "missing": {"status": "accepted"},
+    "null-id": {"task_id": None},
+    "empty-id": {"task_id": ""},
+    "blank-id": {"task_id": "  "},
+    "number-id": {"task_id": 42},
+    "object-id": {"task_id": {}},
+    "null-body": None,
+    "array-body": [],
+    "string-body": "ok",
+}
+malformed_success = pytest.mark.parametrize(
+    "body", MALFORMED_BODIES.values(), ids=MALFORMED_BODIES.keys()
+)
 
 
 def _scenario(tmp_path: Path, steps: str) -> Any:
@@ -206,8 +221,96 @@ def test_failed_submission_with_a_poll_in_flight_keeps_one_poll(tmp_path: Path) 
     assert out["collab"] == ["block", "A"]
 
 
+@malformed_success
+@pytest.mark.parametrize("status", [200, 202])
+def test_success_without_a_task_id_keeps_following_the_running_task(
+    tmp_path: Path, status: int, body: Any
+) -> None:
+    out = _scenario(
+        tmp_path,
+        f"""
+        await firePolls();
+        const before = view();
+        post = async () => reply({status}, {json.dumps(body)});
+        await submit('prompt B');
+        await refreshSystem();
+        const after = view(), message = error();
+        polled.length = 0;
+        results.A = 'completed';
+        await firePolls();
+        return {{
+          before, after, message, polled, end: view(),
+          submitting: submitBtn.disabled, prompt: promptInput.value,
+        }};
+        """,
+    )
+    assert out["before"]["timers"] == 1
+    assert out["after"] == out["before"]
+    # The outcome is unknown: the message must not claim nothing was created.
+    assert out["message"][0] == "block"
+    assert "did not return a task ID" in out["message"][1]
+    assert "may have been created" in out["message"][1]
+    assert out["submitting"] is False
+    assert out["prompt"] == "prompt B"
+    assert out["polled"] == ["A"]
+    assert out["end"]["copy"] == "output A"
+    assert out["end"]["timers"] == 0
+
+
+@malformed_success
+def test_success_without_a_task_id_keeps_a_completed_result(tmp_path: Path, body: Any) -> None:
+    out = _scenario(
+        tmp_path,
+        f"""
+        results.A = 'completed';
+        await firePolls();
+        const before = view();
+        post = async () => reply(202, {json.dumps(body)});
+        await submit('prompt B');
+        await refreshSystem();
+        polled.length = 0;
+        await firePolls();
+        return {{ before, after: view(), polled }};
+        """,
+    )
+    assert out["before"]["copy"] == "output A"
+    assert out["before"]["copyDisabled"] is False
+    assert out["after"] == out["before"]
+    assert out["polled"] == []
+
+
+@malformed_success
+def test_success_without_a_task_id_with_a_poll_in_flight_keeps_one_poll(
+    tmp_path: Path, body: Any
+) -> None:
+    out = _scenario(
+        tmp_path,
+        f"""
+        let release;
+        resultGate = new Promise(resolve => {{ release = resolve; }});
+        await firePolls();
+        post = async () => reply(202, {json.dumps(body)});
+        await submit('prompt B');
+        release();
+        await settle();
+        const after = view();
+        polled.length = 0;
+        await firePolls();
+        return {{ after, polled }};
+        """,
+    )
+    assert out["after"]["timers"] == 1
+    assert out["after"]["shown"] == ["A", "prompt A"]
+    assert out["after"]["activeTaskId"] == "A"
+    assert out["after"]["collab"] == ["block", "A"]
+    assert out["polled"] == ["A"]
+
+
+@pytest.mark.parametrize("status", [200, 202])
 @pytest.mark.parametrize("in_flight", [False, True])
-def test_accepted_submission_replaces_the_running_task(tmp_path: Path, in_flight: bool) -> None:
+def test_accepted_submission_replaces_the_running_task(
+    tmp_path: Path, in_flight: bool, status: int
+) -> None:
     out = _scenario(
         tmp_path,
         f"""
@@ -216,7 +319,7 @@ def test_accepted_submission_replaces_the_running_task(tmp_path: Path, in_flight
           resultGate = new Promise(resolve => {{ release = resolve; }});
           await firePolls();
         }}
-        post = async () => reply(200, {{ task_id: 'B' }});
+        post = async () => reply({status}, {{ task_id: 'B' }});
         results.A = 'completed';
         await submit('prompt B');
         release();
