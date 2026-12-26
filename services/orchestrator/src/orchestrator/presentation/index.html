@@ -3184,6 +3184,10 @@
         }
 
         const data = await response.json();
+        // Without an ID the outcome is unknown, so the previous task stays.
+        if (typeof data?.task_id !== 'string' || !data.task_id.trim()) {
+          throw new Error('The server did not return a task ID. The task may have been created; check recent activity before submitting again.');
+        }
         stopResultPolling();
         hideCollaborationLifecycle();
         activeTaskId = data.task_id;
