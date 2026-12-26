@@ -29,6 +29,33 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="allow tests marked external_provider to execute",
     )
+    parser.addoption(
+        "--fail-on-skip",
+        action="store_true",
+        default=False,
+        help="exit non-zero if any selected test or module is skipped",
+    )
+
+
+def _refused_skips(config: pytest.Config) -> int:
+    if not config.getoption("fail_on_skip"):
+        return 0
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is None:
+        raise pytest.UsageError("--fail-on-skip needs the terminal reporter to count skips")
+    return len(reporter.stats.get("skipped", []))
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    if _refused_skips(session.config) and session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(
+    terminalreporter: pytest.TerminalReporter, config: pytest.Config
+) -> None:
+    if refused := _refused_skips(config):
+        terminalreporter.write_line(f"--fail-on-skip: {refused} skipped, so this run fails", red=True)
 
 
 @pytest.hookimpl(tryfirst=True)

@@ -1708,6 +1708,7 @@ async def test_live_aof_restart_replay_covers_lifecycle_and_discovery_metadata()
     )
 
     cluster = LiveRedisAclCluster.start(
+        build_service_images=False,
         appendonly=True,
         persistent_data=True,
         publish_host_port=True,
