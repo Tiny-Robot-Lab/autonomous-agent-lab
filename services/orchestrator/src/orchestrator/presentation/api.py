@@ -1291,6 +1291,10 @@ def create_app(
     get_task_collaboration = GetTaskCollaboration(
         task_store=resolved_task_store,
         completion_store=completion_store_reader,
+        # As above: only ever the store that evaluates expiry.
+        snapshots=(
+            resolved_task_store if isinstance(resolved_task_store, RedisGateway) else None
+        ),
     )
     if get_task_trace is not None:
         resolved_task_trace: GetTaskTrace | None = get_task_trace

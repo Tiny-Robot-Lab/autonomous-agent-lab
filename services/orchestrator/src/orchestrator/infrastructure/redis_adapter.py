@@ -14797,7 +14797,7 @@ async def _wave_identity(
         yield name, tuple(wave.required_child_task_ids) if wave is not None else None
     except (NoPermissionError, AuthenticationError):
         raise
-    except (CorruptAuthoritativeRecordError, ResponseError):
+    except (CorruptAuthoritativeRecordError, ResponseError, UnicodeDecodeError):
         yield name, _UNREADABLE
 
 
