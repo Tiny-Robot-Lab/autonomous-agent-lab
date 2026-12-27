@@ -88,7 +88,7 @@ def _wait_for_log_text(log_file: Path, text: str, timeout: float = 30.0) -> str:
             content = log_file.read_text(encoding="utf-8", errors="replace")
             if text in content:
                 return content
-        time.sleep(0.5)
+        time.sleep(0.05)
     content = log_file.read_text(encoding="utf-8", errors="replace") if log_file.exists() else ""
     raise AssertionError(f"timed out waiting for {text!r} in replay log; log content:\n{content}")
 
