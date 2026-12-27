@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from orchestrator.application.ports import WaveAlreadyResolvedError
 from orchestrator.application.queries import GetTaskCollaboration
 from orchestrator.config import Settings
@@ -213,8 +214,22 @@ async def _gateway(records: Records) -> tuple[RedisGateway, WirePeer, Expiry]:
     return gateway, peer, expiry
 
 
-async def _get(gateway: RedisGateway, path: str = PRODUCTION, task_id: str = P) -> httpx.Response:
-    app = create_app(settings=Settings(redis_url=URL), gateway=gateway)
+async def _get(
+    gateway: RedisGateway,
+    path: str = PRODUCTION,
+    task_id: str = P,
+    app: FastAPI | None = None,
+) -> httpx.Response:
+    if app is None:
+        app = create_app(settings=Settings(redis_url=URL), gateway=gateway)
+    else:
+        # A reused app was composed over an earlier gateway, and its other app.state
+        # entries still point there. This route reads only the query below, wired as
+        # create_app wires it. Anything else it starts to read must be replaced here too.
+        app.state.gateway = gateway
+        app.state.get_task_collaboration = GetTaskCollaboration(
+            task_store=gateway, completion_store=gateway, snapshots=gateway
+        )
     if path == SEPARATE_READS:
         app.state.get_task_collaboration = GetTaskCollaboration(gateway, gateway)
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
@@ -443,6 +458,9 @@ KEYS = [
 async def test_faulty_records_give_the_same_response_and_expiry(state: str, fault: str) -> None:
     source = await STATES[state]()
     different = {}
+    # Building the app dominates this test, so each case builds one and _get swaps the
+    # query for every request. Tests that pass no app still get create_app's own wiring.
+    app = create_app(settings=Settings(redis_url=URL), gateway=(await _gateway(source))[0])
     for key in KEYS:
         observed = []
         for path in (SEPARATE_READS, PRODUCTION):
@@ -450,7 +468,7 @@ async def test_faulty_records_give_the_same_response_and_expiry(state: str, faul
             if FAULTS[fault] is not None:
                 records[key] = FAULTS[fault]
             gateway, peer, expiry = await _gateway(records)
-            response = await _get(gateway, path)
+            response = await _get(gateway, path, app=app)
             body = response.text
             if response.status_code == 200 and expiry.calls:
                 # The old path mixes instants here; the expiry tests cover it.
