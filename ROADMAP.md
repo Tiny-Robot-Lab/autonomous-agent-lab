@@ -268,12 +268,12 @@ Let an authorized operator read, after the fact, what a collaborative task recor
 ### Validation Status
 
 - **Repository:** test suites, CI and CodeQL.
-- **Pre-production:** soak accepted on 2026-12-28.
-- **Production:** deployed and accepted on 2026-12-30.
+- **Pre-production:** soak accepted on 2026-12-28, with the [accepted exceptions](release/acceptances/20261225-5efd92682a47-r51729470555.json).
+- **Production:** deployed on 2026-12-30 and accepted by the maintainer ([#351](https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/issues/351)).
 - **Not validated:** rolling back to v0.6.0, recovery from failures, and browser usability.
 - **Publication:** the GitHub release needs separate approval.
 
-Details are in the [release notes](docs/releases/v0.6.5.md).
+The [release notes](docs/releases/v0.6.5.md) give the complete list of limitations and the details.
 
 ### Version Number
 
