@@ -246,7 +246,7 @@ A task can require multiple specialist capabilities and the platform can coordin
 
 # v0.6.5 — Execution Story Operator Slice
 
-**Status: Unreleased.** Implemented and validated in the repository; not tagged, published or deployed to production.
+**Status: Deployed to production on 2026-12-30.** Tagged `v0.6.5`; GitHub release not yet published.
 
 ### Goal
 
@@ -267,12 +267,13 @@ Let an authorized operator read, after the fact, what a collaborative task recor
 
 ### Validation Status
 
-- **Repository:** test suites, CI and CodeQL, and one delegated task on a fresh local stack (arm64).
-- **Pre-production:** an earlier candidate only; the final release content has not run there.
-- **Not validated:** upgrade from v0.6.0, LLM inference, browser usability, a local amd64 stack and a pre-production soak of the final content.
-- **Publication and production:** neither has happened. Each needs separate approval.
+- **Repository:** test suites, CI and CodeQL.
+- **Pre-production:** soak accepted on 2026-12-28.
+- **Production:** deployed and accepted on 2026-12-30.
+- **Not validated:** rolling back to v0.6.0, recovery from failures, and browser usability.
+- **Publication:** the GitHub release needs separate approval.
 
-Details are in the [draft release notes](docs/releases/v0.6.5.md).
+Details are in the [release notes](docs/releases/v0.6.5.md).
 
 ### Version Number
 
@@ -478,7 +479,7 @@ Exception: `0.6.5` adds a feature (the Execution Story operator slice) under a p
 
 # Current Position
 
-**Repository version: v0.6.5 — Execution Story Operator Slice (unreleased)**
+**Repository version: v0.6.5 — Execution Story Operator Slice (in production)**
 
 **Latest published release: v0.6.0 — Multi-Agent Collaboration**
 
@@ -497,7 +498,7 @@ Foundation
 → Tool-Using Agents
 → Multi-Agent Collaboration
 
-Implemented, not yet released:
+In production, GitHub release pending:
 
 → Execution Story operator slice (v0.6.5)
 
