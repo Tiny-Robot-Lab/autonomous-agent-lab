@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "candidate_id": "20261225-5efd92682a47-r51729470555",
+  "manifest_sha256": "b5926db12afcda6331746f901d6bf4300306e80f1847181c1c8209a0bc75a49f",
+  "carrier_commit": "7ab8f1786e83036a16be2dc4d08322046cfa8a47",
+  "source_commit": "5efd92682a473941b55b2bcc03dbe403d75876af",
+  "validation_evidence": [
+    "bundle-manifest: PASS candidate 20261225-5efd92682a47-r51729470555 manifest b5926db12afcda6331746f901d6bf4300306e80f1847181c1c8209a0bc75a49f; bundle verified; carrier:7ab8f1786e83036a16be2dc4d08322046cfa8a47",
+    "amd64-smoke: PASS candidate 20261225-5efd92682a47-r51729470555 manifest b5926db12afcda6331746f901d6bf4300306e80f1847181c1c8209a0bc75a49f; native AMD64 published-image smoke; run:51729470555",
+    "pre-production: PASS candidate 20261225-5efd92682a47-r51729470555 manifest b5926db12afcda6331746f901d6bf4300306e80f1847181c1c8209a0bc75a49f; home-core-dev ARM64, General and delegated Research tasks; private record sha256:d8c1c13d0edff2deb5a11e6ae8913ccf09476f8314b1cf5ae2fdd098a471d113; Execution Story check 2026-12-30 sha256:11bc5b1dd5f5bba5fbde66e4f4c6a3722a7eed1991d2169613f93e0027133d8f; soak accepted 2026-12-28, issue 348, sampled log review only",
+    "ingress: PASS candidate 20261225-5efd92682a47-r51729470555 manifest b5926db12afcda6331746f901d6bf4300306e80f1847181c1c8209a0bc75a49f; production connector lifecycle separated from the application stack, accepted 2026-12-30; private record sha256:b57d081c4844c1864dfb466250805d798d596e09f886a2399e2ef22a4282e545",
+    "exception: EXCEPTION candidate 20261225-5efd92682a47-r51729470555 manifest b5926db12afcda6331746f901d6bf4300306e80f1847181c1c8209a0bc75a49f; the Redis container was not recreated in pre-production, and reboot and failure recovery were not exercised there; commit:5efd92682a473941b55b2bcc03dbe403d75876af",
+    "exception: UNVALIDATED candidate 20261225-5efd92682a47-r51729470555 manifest b5926db12afcda6331746f901d6bf4300306e80f1847181c1c8209a0bc75a49f; production upgrade path and backup restore not rehearsed before promotion; commit:5efd92682a473941b55b2bcc03dbe403d75876af",
+    "exception: UNVALIDATED candidate 20261225-5efd92682a47-r51729470555 manifest b5926db12afcda6331746f901d6bf4300306e80f1847181c1c8209a0bc75a49f; rollback to v0.6.0 on the same data is not proven; commit:5efd92682a473941b55b2bcc03dbe403d75876af"
+  ],
+  "accepted_by": "Tom Halsan",
+  "accepted_at": "2026-12-30",
+  "status": "accepted"
+}
