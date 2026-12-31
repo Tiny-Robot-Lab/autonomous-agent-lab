@@ -14,7 +14,7 @@ from agent_contracts import (
     __version__,
     sanitize_redis_url,
 )
-from fastapi import Body, Depends, FastAPI, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -113,6 +113,15 @@ from orchestrator.domain.task import (
     ParentTaskNotFoundError,
 )
 from orchestrator.infrastructure.redis_adapter import RedisGateway
+from orchestrator.presentation.public_demo import (
+    COOKIE_NAME,
+    GrantStore,
+    NoStoreMiddleware,
+    grant_task,
+    public_agents,
+    require_task_grant,
+    visible_events,
+)
 
 
 class TaskInput(BaseModel):
@@ -243,6 +252,43 @@ async def candidates(capability: str, request: Request) -> list[dict[str, Any]]:
         return [c.to_dict() for c in candidate_list]
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# Public demonstration variants (ADR 0018). Registered instead of the handlers
+# above only when the mode is on.
+
+
+async def demo_create_task(
+    value: TaskInput, request: Request, response: Response
+) -> dict[str, str]:
+    try:
+        accepted = await create_task(value, request)
+    except HTTPException as exc:
+        # A rejected task is recorded, so its submitter can read why.
+        task_id = exc.detail.get("task_id") if isinstance(exc.detail, dict) else None
+        if task_id:
+            carrier = Response()
+            grant_task(request, carrier, task_id)
+            exc.headers = {**(exc.headers or {}), "set-cookie": carrier.headers["set-cookie"]}
+        raise
+    grant_task(request, response, accepted["task_id"])
+    return accepted
+
+
+async def demo_agents(request: Request) -> list[dict[str, Any]]:
+    return public_agents(await agents(request))
+
+
+async def demo_events(request: Request, limit: int = 25) -> list[dict[str, str]]:
+    return visible_events(
+        await events(request, limit),
+        request.app.state.public_demo_grants,
+        request.cookies.get(COOKIE_NAME),
+    )
+
+
+async def demo_candidates() -> None:
+    raise HTTPException(status_code=404, detail="Not Found")
 
 
 class ClaimTaskInput(BaseModel):
@@ -1478,16 +1524,35 @@ def create_app(
 
     app.add_api_route("/health", health, methods=["GET"])
     app.add_api_route("/", dashboard, methods=["GET"], response_class=HTMLResponse)
-    app.add_api_route("/api/tasks", create_task, methods=["POST"], status_code=202)
-    app.add_api_route("/api/agents", agents, methods=["GET"])
-    app.add_api_route("/api/events", events, methods=["GET"])
-    app.add_api_route("/api/tasks/{task_id}/result", task_result, methods=["GET"])
-    app.add_api_route("/api/tasks/{task_id}/routing", task_routing, methods=["GET"])
-    app.add_api_route("/api/tasks/{task_id}/telemetry", task_telemetry, methods=["GET"])
-    app.add_api_route("/api/tasks/{task_id}/children", task_children, methods=["GET"])
+    demo = resolved_settings.public_demo_mode
+    if demo:
+        app.state.public_demo_grants = GrantStore(
+            resolved_settings.public_demo_grant_lifetime_seconds
+        )
+        app.add_middleware(NoStoreMiddleware)
+    read_guard = [Depends(require_task_grant)] if demo else []
+
     app.add_api_route(
-        "/api/tasks/{task_id}/collaboration", task_collaboration, methods=["GET"]
+        "/api/tasks",
+        demo_create_task if demo else create_task,
+        methods=["POST"],
+        status_code=202,
     )
+    app.add_api_route("/api/agents", demo_agents if demo else agents, methods=["GET"])
+    app.add_api_route("/api/events", demo_events if demo else events, methods=["GET"])
+    for name, handler in (
+        ("result", task_result),
+        ("routing", task_routing),
+        ("telemetry", task_telemetry),
+        ("children", task_children),
+        ("collaboration", task_collaboration),
+    ):
+        app.add_api_route(
+            f"/api/tasks/{{task_id}}/{name}",
+            handler,
+            methods=["GET"],
+            dependencies=read_guard,
+        )
     app.add_api_route(
         "/api/tasks/{root_task_id}/trace",
         task_trace_endpoint,
@@ -1503,7 +1568,9 @@ def create_app(
         execution_story_endpoint,
         methods=["GET"],
     )
-    app.add_api_route("/api/candidates", candidates, methods=["GET"])
+    app.add_api_route(
+        "/api/candidates", demo_candidates if demo else candidates, methods=["GET"]
+    )
     app.add_api_route("/api/tasks/claim", claim_task_endpoint, methods=["POST"])
     app.add_api_route(
         "/api/assignments/{assignment_id}/acknowledge",

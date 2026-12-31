@@ -55,6 +55,8 @@ services:
       ASSIGNMENT_PROOF_PEPPER:
       RUNTIME_PRINCIPALS_JSON:
       TRACE_READER_PRINCIPAL_JSON:
+      PUBLIC_DEMO_MODE:
+      PUBLIC_DEMO_GRANT_LIFETIME_SECONDS:
     secrets:
       - source: redis_generation
         target: redis_generation
