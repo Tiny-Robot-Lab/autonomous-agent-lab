@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
@@ -94,8 +95,19 @@ class Settings:
     assignment_proof_pepper: str = ""
     runtime_principals: dict[str, dict[str, Any]] = field(default_factory=dict)
     redis_connection: RedisConnectionConfig | None = None
+    public_demo_mode: bool = False
+    public_demo_grant_lifetime_seconds: int | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.public_demo_mode, bool):
+            raise TypeError("public_demo_mode must be a bool")
+        if self.public_demo_mode:
+            lifetime = self.public_demo_grant_lifetime_seconds
+            if type(lifetime) is not int or lifetime <= 0:
+                raise ValueError(
+                    "public_demo_grant_lifetime_seconds must be a positive integer "
+                    "when public_demo_mode is on"
+                )
         if self.redis_connection is not None:
             if not isinstance(self.redis_connection, RedisConnectionConfig):
                 raise TypeError("redis_connection must be a RedisConnectionConfig instance")
@@ -221,6 +233,19 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        # Exact values only: a typo must stop startup, never silently leave the
+        # public demonstration off.
+        raw_demo = os.getenv("PUBLIC_DEMO_MODE", "")
+        if raw_demo not in ("", "false", "true"):
+            raise ValueError("Invalid PUBLIC_DEMO_MODE configuration")
+        demo_mode = raw_demo == "true"
+        demo_lifetime = None
+        if demo_mode:
+            raw_lifetime = os.getenv("PUBLIC_DEMO_GRANT_LIFETIME_SECONDS", "")
+            if not re.fullmatch(r"[1-9][0-9]{0,8}", raw_lifetime):
+                raise ValueError("Invalid PUBLIC_DEMO_GRANT_LIFETIME_SECONDS configuration")
+            demo_lifetime = int(raw_lifetime)
+
         raw_mode = os.getenv("TASK_DELIVERY_MODE", "legacy_push").strip()
 
         raw_lease = os.getenv("CLAIM_DELIVERY_LEASE_SECONDS")
@@ -334,4 +359,6 @@ class Settings:
             runtime_credential_pepper=raw_runtime_pepper if raw_runtime_pepper is not None else "",
             assignment_proof_pepper=raw_proof_pepper if raw_proof_pepper is not None else "",
             runtime_principals=principals,
+            public_demo_mode=demo_mode,
+            public_demo_grant_lifetime_seconds=demo_lifetime,
         )
