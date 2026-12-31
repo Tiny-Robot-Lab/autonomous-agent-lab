@@ -246,7 +246,7 @@ A task can require multiple specialist capabilities and the platform can coordin
 
 # v0.6.5 — Execution Story Operator Slice
 
-**Status: Deployed to production on 2026-12-30.** Tagged `v0.6.5`; GitHub release not yet published.
+**Status: Deployed to production on 2026-12-30.** Tagged `v0.6.5`; published as an immutable [GitHub release](https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/releases/tag/v0.6.5).
 
 ### Goal
 
@@ -271,7 +271,7 @@ Let an authorized operator read, after the fact, what a collaborative task recor
 - **Pre-production:** soak accepted on 2026-12-28, with the [accepted exceptions](release/acceptances/20261225-5efd92682a47-r51729470555.json).
 - **Production:** deployed on 2026-12-30 and accepted by the maintainer ([#351](https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/issues/351)).
 - **Not validated:** rolling back to v0.6.0, recovery from failures, and browser usability.
-- **Publication:** the GitHub release needs separate approval.
+- **Publication:** the [GitHub release](https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/releases/tag/v0.6.5) was published on 2026-12-31 (UTC).
 
 The [release notes](docs/releases/v0.6.5.md) give the complete list of limitations and the details.
 
@@ -481,7 +481,7 @@ Exception: `0.6.5` adds a feature (the Execution Story operator slice) under a p
 
 **Repository version: v0.6.5 — Execution Story Operator Slice (in production)**
 
-**Latest published release: v0.6.0 — Multi-Agent Collaboration**
+**Latest published release: v0.6.5 — Execution Story Operator Slice**
 
 Completed:
 
@@ -497,9 +497,6 @@ Foundation
 → Resilient Multi-Provider Inference
 → Tool-Using Agents
 → Multi-Agent Collaboration
-
-In production, GitHub release pending:
-
 → Execution Story operator slice (v0.6.5)
 
 Planned next:

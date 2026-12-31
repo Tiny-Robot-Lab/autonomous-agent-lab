@@ -4,8 +4,8 @@ Tiny Agent Lab is Lab #1 under the [Tiny Robot Lab](https://tinyrobotlab.com) le
 
 It is a non-commercial, open-source educational testbed for exploring how modern AI and autonomous-agent systems actually work by building them from scratch: asynchronous messaging queues, dynamic capability registration, heartbeat liveness policies, evidence-conditioned synthesis, and provider-neutral Clean Architecture boundaries.
 
-- **Latest Published Release:** `v0.6.0 — Multi-Agent Collaboration`
-- **Repository Version:** `v0.6.5 — Execution Story Operator Slice` (deployed to production; GitHub release not yet published)
+- **Latest Published Release:** [`v0.6.5 — Execution Story Operator Slice`](https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/releases/tag/v0.6.5)
+- **Repository Version:** `v0.6.5 — Execution Story Operator Slice` (deployed to production)
 - **Live Experimental Lab:** [Tiny Agent Lab](https://agents.tinyrobotlab.com)
 - **Umbrella Website:** [Tiny Robot Lab](https://tinyrobotlab.com)
 
@@ -27,11 +27,11 @@ Dependency direction is inward: presentation/infrastructure -> application -> do
 - **v0.5.0 — Tool-Using Agents**: Bounded provider-neutral tool-use coordination (discovery → selection → validation → authorization → execution → continuation, with at most one tool invocation plus one continuation step), runtime tool discovery and registry with tool capability metadata, MCP client integration with a Tavily-access prototype, explicit tool permission and authorization boundaries with security auditing, a tool execution telemetry contract, and Prototype Console display of tool execution entries and inference fallback attempt history.
 - **v0.6.0 — Multi-Agent Collaboration**: Governed Research-to-Analysis delegation with platform-owned lineage and bounded delegation authority, bounded delegation waves with authoritative barrier outcomes, parents that yield while children run and resume as a new fenced turn, authoritative aggregation of child contributions, an authenticated execution-trace API, a Collaboration Lifecycle card in the Prototype Console, and reachability metadata maintained for later runtime discovery (not yet activated).
 
-### v0.6.5 — Execution Story Operator Slice (GitHub release pending)
+### v0.6.5 — Execution Story Operator Slice
 
 This version adds authenticated `trace/v2` and `execution-story/v1` routes for a `trace_reader` principal, an offline reader for saved stories, and UTC timestamps in the Prototype Console. There is no public story access, no story viewer and no execution tree.
 
-It was deployed to production on 2026-12-30. Rolling back to v0.6.0 and recovery from failures have not been validated. See the [release notes](docs/releases/v0.6.5.md).
+It was deployed to production and [accepted](https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/issues/351) on 2026-12-30, and is published as an immutable [GitHub release](https://github.com/Tiny-Robot-Lab/autonomous-agent-lab/releases/tag/v0.6.5). Rolling back to v0.6.0 and recovery from failures have not been validated. See the [release notes](docs/releases/v0.6.5.md).
 
 ## Start
 
