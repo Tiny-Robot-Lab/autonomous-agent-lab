@@ -279,3 +279,17 @@ def test_console_script_holds_the_state_the_stub_declares() -> None:
     source = INDEX.read_text(encoding="utf-8")
     assert "const agentCards = new Map();" in source
     assert "let agentsEmptyShown = false;" in source
+
+
+def test_withheld_detail_is_not_described_as_unreported(tmp_path: Path) -> None:
+    """The public demonstration omits ``detail``; the card says it is withheld."""
+    agent = _agent("worker-1")
+    del agent["detail"]
+    out = _scenario(
+        tmp_path,
+        "agentsContainer.dataset = { publicDemo: 'true' };\n"
+        + _render(agent)
+        + "out.body = cards()[0].body.innerHTML;\n",
+    )
+    assert "Last reported detail: Not shown in the public demonstration" in out["body"]
+    assert "Not reported" not in out["body"]

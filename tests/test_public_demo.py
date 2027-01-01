@@ -12,6 +12,7 @@ from fastapi.routing import APIRoute
 from orchestrator.config import Settings
 from orchestrator.presentation import api
 from orchestrator.presentation.api import create_app, get_current_runtime_principal
+from orchestrator.presentation.public_admission import TokenBucket
 from orchestrator.presentation.public_demo import (
     COOKIE_NAME,
     GrantStore,
@@ -30,7 +31,9 @@ from tests.test_authoritative_task_store import (
 pytestmark = pytest.mark.anyio
 
 LIFETIME = 100
-DEMO = {"public_demo_mode": True, "public_demo_grant_lifetime_seconds": LIFETIME}
+# Synthetic admission limits: these tests are about reads, so admission is held open.
+LIMITS = {"public_demo_refill_seconds": 1, "public_demo_burst": 100}
+DEMO = {"public_demo_mode": True, "public_demo_grant_lifetime_seconds": LIFETIME, **LIMITS}
 MODE = "PUBLIC_DEMO_MODE"
 TTL = "PUBLIC_DEMO_GRANT_LIFETIME_SECONDS"
 
@@ -57,9 +60,15 @@ class Unreachable:
         raise AssertionError("storage was reached before authorization")
 
 
+def _open_admission(app) -> None:
+    clock = Clock()
+    app.state.public_demo_bucket = TokenBucket(1, 100, clock=clock)
+    clock.now += 100
+
+
 def _app(**settings: object):
     store = InMemoryAuthoritativeTaskStore()
-    return create_app(
+    app = create_app(
         settings=Settings(**settings),
         task_store=store,
         task_queue=FakeTaskQueue(),
@@ -68,6 +77,9 @@ def _app(**settings: object):
         result_reader=FakeResultReader(),
         enforce_availability=False,
     )
+    if app.state.settings.public_demo_mode:
+        _open_admission(app)
+    return app
 
 
 def _client(app, **kwargs: object) -> httpx.AsyncClient:
@@ -91,6 +103,8 @@ def test_demo_mode_is_off_unless_enabled(monkeypatch, raw) -> None:
 def test_demo_mode_on_reads_the_lifetime(monkeypatch) -> None:
     monkeypatch.setenv(MODE, "true")
     monkeypatch.setenv(TTL, "900")
+    monkeypatch.setenv("PUBLIC_DEMO_REFILL_SECONDS", "7")
+    monkeypatch.setenv("PUBLIC_DEMO_BURST", "3")
     settings = Settings.from_env()
     assert settings.public_demo_mode is True
     assert settings.public_demo_grant_lifetime_seconds == 900
@@ -117,7 +131,7 @@ def test_demo_mode_without_a_valid_lifetime_fails_startup(monkeypatch, raw) -> N
 @pytest.mark.parametrize("lifetime", [None, 0, -5, 1.5, True])
 def test_settings_reject_demo_mode_without_a_positive_lifetime(lifetime) -> None:
     with pytest.raises(ValueError):
-        Settings(public_demo_mode=True, public_demo_grant_lifetime_seconds=lifetime)
+        Settings(public_demo_mode=True, public_demo_grant_lifetime_seconds=lifetime, **LIMITS)
 
 
 # Grant store

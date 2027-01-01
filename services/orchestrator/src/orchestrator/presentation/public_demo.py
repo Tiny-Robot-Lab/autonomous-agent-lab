@@ -141,6 +141,18 @@ def public_agents(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return entries
 
 
+def route_path(scope: Scope) -> str:
+    """The path the router matches: ``root_path`` removed only as whole segments.
+
+    Every middleware that selects requests by path must agree with the router.
+    """
+    path: str = scope["path"]
+    root_path: str = scope.get("root_path", "")
+    if root_path and (path == root_path or path.startswith(f"{root_path}/")):
+        return path[len(root_path) :]
+    return path
+
+
 class NoStoreMiddleware:
     """Mark every ``/api/`` response, including refusals and errors, ``no-store``."""
 
@@ -148,7 +160,7 @@ class NoStoreMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not scope["path"].startswith("/api/"):
+        if scope["type"] != "http" or not route_path(scope).startswith("/api/"):
             await self.app(scope, receive, send)
             return
 
