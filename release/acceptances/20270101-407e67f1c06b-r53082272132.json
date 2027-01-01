@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "candidate_id": "20270101-407e67f1c06b-r53082272132",
+  "manifest_sha256": "4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2",
+  "carrier_commit": "78a45418caa18fd793d16d48889806b4af01f85a",
+  "source_commit": "407e67f1c06b743783905b421edb469d5516c3ba",
+  "validation_evidence": [
+    "bundle-manifest: PASS candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; bundle verified; carrier:78a45418caa18fd793d16d48889806b4af01f85a",
+    "amd64-smoke: PASS candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; native AMD64 published-image smoke; run:53082272132",
+    "pre-production: PASS candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; published ARM64 images on home-core-dev behind Access, stub providers, ADR 0018 mode on with lifetime 3600 refill 60 burst 3: two browser sessions, private task reads and events, allowlisted agent status, no-store, admission limit, edge write block restored; private record sha256:666aa081dff8b08480ea44ec6910097da1c40f7ffab2a54f9608c380b25b9954",
+    "arm64-integration: PASS candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; isolated local integration of the source commit with fake providers, using images built from source and not the published candidate images; private record sha256:e6d247123c07d02bd74afe1a9078609062dbfb80b5b5f2ca3477e5f2fc65e67f",
+    "exception: UNVALIDATED candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; no real provider call was made with the mode on; commit:407e67f1c06b743783905b421edb469d5516c3ba",
+    "exception: UNVALIDATED candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; an anonymous visitor path without Access was not exercised; commit:407e67f1c06b743783905b421edb469d5516c3ba",
+    "exception: UNVALIDATED candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; restart, application shutoff, and request size and type refusals passed only in local integration and were not exercised in pre-production; commit:407e67f1c06b743783905b421edb469d5516c3ba",
+    "exception: UNVALIDATED candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; real-time grant expiry was not exercised in any environment; commit:407e67f1c06b743783905b421edb469d5516c3ba",
+    "exception: UNVALIDATED candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; the production refill, burst and lifetime values have not been run together; commit:407e67f1c06b743783905b421edb469d5516c3ba",
+    "exception: UNVALIDATED candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; application rollback and backup restore were not rehearsed; commit:407e67f1c06b743783905b421edb469d5516c3ba",
+    "exception: UNVALIDATED candidate 20270101-407e67f1c06b-r53082272132 manifest 4e8b5643eb48daa065fedd63ea7a51c68edda19fa73f08908210328a6f90aee2; that the production provider configuration uses the maintainer-confirmed capped accounts has not been verified; commit:407e67f1c06b743783905b421edb469d5516c3ba"
+  ],
+  "accepted_by": "Tom Halsan",
+  "accepted_at": "2026-12-31",
+  "status": "accepted"
+}
