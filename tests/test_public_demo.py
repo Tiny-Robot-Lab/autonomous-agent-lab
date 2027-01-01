@@ -5,8 +5,11 @@ they are reached. Behavior against real Redis is in
 ``test_public_demo_redis.py``.
 """
 
+from pathlib import Path
+
 import httpx
 import pytest
+import yaml
 from fastapi import HTTPException
 from fastapi.routing import APIRoute
 from orchestrator.config import Settings
@@ -339,6 +342,77 @@ async def test_refused_reads_are_identical_uncached_and_never_reach_storage() ->
                 assert response.json() == {"detail": "Task not found"}
                 assert response.headers["cache-control"] == "no-store"
                 assert "set-cookie" not in response.headers
+
+
+READ_USE_CASES = {
+    "result": "get_task_result",
+    "routing": "get_routing_decision",
+    "telemetry": "get_task_inference_telemetry",
+    "children": "get_task_children",
+    "collaboration": "get_task_collaboration",
+}
+
+
+class Recording:
+    """Stands in for a use case, recording the task IDs that got past the guard."""
+
+    def __init__(self) -> None:
+        self.calls: list[object] = []
+
+    async def execute(self, task_id: object, *args: object, **kwargs: object) -> None:
+        self.calls.append(task_id)
+
+
+@pytest.mark.parametrize("name", sorted(READ_USE_CASES))
+async def test_percent_encoded_paths_reach_the_grant_check(name) -> None:
+    app = _app(**DEMO)
+    use_case = Recording()
+    setattr(app.state, READ_USE_CASES[name], use_case)
+    token = app.state.public_demo_grants.admit("mine", None)
+    # One letter of the prefix, of the task ID and of the read name is encoded.
+    path = f"/api/%74asks/%6Dine/%{ord(name[0]):02X}{name[1:]}"
+    async with _client(app) as client:
+        refused = await client.get(path)
+        assert use_case.calls == []
+        allowed = await client.get(path, headers={"cookie": f"{COOKIE_NAME}={token}"})
+    assert refused.status_code == 404
+    assert refused.json() == {"detail": "Task not found"}
+    assert refused.headers["cache-control"] == "no-store"
+    # The same path with the owner's cookie reaches the handler with the decoded ID.
+    assert use_case.calls == ["mine"]
+    assert allowed.json() != {"detail": "Task not found"}
+
+
+@pytest.mark.parametrize("credential", ["cookie", "cookie_as_bearer"])
+@pytest.mark.parametrize(("method", "path"), sorted(RUNTIME))
+async def test_a_visitor_cookie_is_not_a_runtime_credential(method, path, credential) -> None:
+    app = _app(**DEMO)
+    for key, value in list(app.state._state.items()):
+        if hasattr(value, "execute"):
+            setattr(app.state, key, Unreachable())
+    token = app.state.public_demo_grants.admit("mine", None)
+    headers = {"cookie": f"{COOKIE_NAME}={token}"}
+    if credential == "cookie_as_bearer":
+        headers["authorization"] = f"Bearer {token}"
+    url = path.format(
+        task_id="mine", root_task_id="mine", assignment_id="assignment", wave_id="wave"
+    )
+    async with _client(app) as client:
+        response = await client.request(
+            method, url, headers=headers, json={} if method == "POST" else None
+        )
+    assert response.status_code == 401, response.text
+
+
+def test_compose_passes_every_demo_setting_to_the_orchestrator_only() -> None:
+    compose = yaml.safe_load((Path(__file__).parents[1] / "compose.yaml").read_text())
+    names = {MODE, TTL, "PUBLIC_DEMO_REFILL_SECONDS", "PUBLIC_DEMO_BURST"}
+    for service, definition in compose["services"].items():
+        environment = definition.get("environment", {})
+        passed = {key: environment[key] for key in environment if key.startswith("PUBLIC_DEMO_")}
+        # A key with no value is a pure passthrough: Compose supplies no default.
+        expected = dict.fromkeys(names) if service == "orchestrator" else {}
+        assert passed == expected, service
 
 
 async def test_submission_sets_a_hardened_session_cookie() -> None:

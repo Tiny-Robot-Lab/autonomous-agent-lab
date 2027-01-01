@@ -1,24 +1,56 @@
 """ADR 0018 against real Redis, with the production Orchestrator ACL."""
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
-from agent_contracts import AgentCapabilityMetadata, AgentEvent
+from agent_contracts import (
+    AgentCapabilityMetadata,
+    AgentEvent,
+    InferenceExecutionTelemetry,
+)
+from agent_infrastructure import OrchestratorClient
 from orchestrator.config import Settings
+from orchestrator.domain.principal import compute_token_digest
 from orchestrator.presentation.api import create_app
 from orchestrator.presentation.public_admission import TokenBucket
 from orchestrator.presentation.public_demo import COOKIE_NAME, GrantStore
 from worker.infrastructure.redis_bus import RedisBus
 
 from scripts.redis_test_support import make_test_bus, make_test_gateway
+from tests.test_e2e_delegation_orchestration import (
+    PEPPER,
+    PRINCIPALS_CONFIG,
+    PROOF_PEPPER,
+    WORKER_1_TOKEN,
+)
 
 pytestmark = [pytest.mark.anyio, pytest.mark.redis]
 
 READS = ("result", "routing", "telemetry", "children", "collaboration")
 AGENT = "worker-1"
 PUBLIC_AGENT_KEYS = {"agent_id", "agent_type", "capabilities", "providers", "state"}
+RECOVERY_TOKEN = "synthetic-public-demo-recovery-token"
+# The shortest execution claim timeout that Settings accepts.
+CLAIM_TIMEOUT = 60.0
+# Settings overrides for the tests that drive the authenticated claim lifecycle.
+CLAIMS = {
+    "task_delivery_mode": "authenticated_claim",
+    "runtime_credential_pepper": PEPPER,
+    "assignment_proof_pepper": PROOF_PEPPER,
+    "runtime_principals": {
+        **PRINCIPALS_CONFIG,
+        "principal-recovery": {
+            "principal_id": "principal-recovery",
+            "bound_agent_id": "recovery-operator",
+            "authorized_capabilities": ["recovery_operator"],
+            "token_digest": compute_token_digest(RECOVERY_TOKEN, PEPPER),
+            "active": True,
+        },
+    },
+}
 
 
 class Stack:
@@ -29,20 +61,21 @@ class Stack:
         self.gateways = []
         self.bus = make_test_bus(RedisBus, url, "worker-1")
 
-    def app(self, *, demo: bool = True, admit: bool = True):
-        gateway = make_test_gateway(self.url)
-        self.gateways.append(gateway)
+    def app(self, *, demo: bool = True, admit: bool = True, **overrides: object):
         # Synthetic limits. ``admit`` holds admission open for tests about reads.
-        settings = (
-            Settings(
-                public_demo_mode=True,
-                public_demo_grant_lifetime_seconds=3600,
-                public_demo_refill_seconds=999,
-                public_demo_burst=2,
-            )
+        limits = (
+            {
+                "public_demo_mode": True,
+                "public_demo_grant_lifetime_seconds": 3600,
+                "public_demo_refill_seconds": 999,
+                "public_demo_burst": 2,
+            }
             if demo
-            else Settings()
+            else {}
         )
+        settings = Settings(**limits, **overrides)
+        gateway = make_test_gateway(self.url, delivery_mode=settings.task_delivery_mode)
+        self.gateways.append(gateway)
         app = create_app(settings=settings, gateway=gateway)
         if demo and admit:
             now = [0.0]
@@ -239,6 +272,24 @@ async def test_stale_agent_record_shows_only_allowlisted_values(stack) -> None:
         await stack.bus.publish(
             AgentEvent.create(
                 AGENT,
+                "working",
+                "private working detail",
+                task_id,
+                inference_telemetry=InferenceExecutionTelemetry(
+                    provider_name="private-a",
+                    attempt_index=0,
+                    latency_ms=4242.0,
+                    status="succeeded",
+                    input_tokens=4111,
+                    output_tokens=4222,
+                    total_tokens=8333,
+                    model_name="private-model",
+                ),
+            )
+        )
+        await stack.bus.publish(
+            AgentEvent.create(
+                AGENT,
                 "fallback",
                 "private fallback detail",
                 task_id,
@@ -262,6 +313,63 @@ async def test_stale_agent_record_shows_only_allowlisted_values(stack) -> None:
             assert entry["providers"] == {"inference_provider": "stub"}
             assert task_id not in response.text
             assert "private" not in response.text and "failed_provider" not in response.text
+            for marker in ("telemetry", "latency", "tokens", "4242", "4111", "8333"):
+                assert marker not in response.text
+
+
+async def _expired_claim(stack: Stack, app, client: httpx.AsyncClient) -> str:
+    """Submit, claim and acknowledge through the real routes, then let execution expire."""
+    await stack.register_worker()
+    task_id = await _submit(client)
+    runtime = OrchestratorClient(
+        "http://demo.test", WORKER_1_TOKEN, transport=httpx.ASGITransport(app=app)
+    )
+    assignment, proof = await runtime.claim_task(
+        task_id, f"request-{task_id}", "general", "initial"
+    )
+    await runtime.acknowledge_assignment(task_id, assignment["assignment_id"], proof)
+    await asyncio.sleep(CLAIM_TIMEOUT + 1)
+    return task_id
+
+
+def _status_in(state: dict[str, object], task_id: str) -> str:
+    """The recorded status in a snapshot. Reading a snapshot evaluates no expiry."""
+    return json.loads(state[f"task.status:{task_id}"])["status"]
+
+
+async def _stored_status(stack: Stack, task_id: str) -> str:
+    return _status_in(await stack.snapshot(), task_id)
+
+
+async def test_a_refused_read_records_no_expiry(stack) -> None:
+    app = stack.app(**CLAIMS, execution_claim_timeout_seconds=CLAIM_TIMEOUT)
+    async with _client(app) as mine, _client(app) as other, _client(app) as anonymous:
+        task_id = await _expired_claim(stack, app, mine)
+        before = await stack.snapshot()
+        assert _status_in(before, task_id) == "working"
+        for client in (other, anonymous):
+            for name in ("result", "collaboration"):
+                response = await client.get(f"/api/tasks/{task_id}/{name}")
+                assert response.status_code == 404
+        assert await stack.snapshot() == before
+
+        # The expiry was only deferred: an authenticated evaluation records it.
+        evaluated = await anonymous.post(
+            f"/api/tasks/{task_id}/evaluate-expiry",
+            headers={"authorization": f"Bearer {RECOVERY_TOKEN}"},
+        )
+        assert evaluated.status_code == 200, evaluated.text
+        assert await _stored_status(stack, task_id) == "recovery_required"
+
+
+async def test_the_owners_read_does_record_expiry(stack) -> None:
+    """Control for the test above: an allowed read of the same state writes."""
+    app = stack.app(**CLAIMS, execution_claim_timeout_seconds=CLAIM_TIMEOUT)
+    async with _client(app) as mine:
+        task_id = await _expired_claim(stack, app, mine)
+        assert await _stored_status(stack, task_id) == "working"
+        assert (await mine.get(f"/api/tasks/{task_id}/result")).status_code == 200
+        assert await _stored_status(stack, task_id) == "recovery_required"
 
 
 # Admission (Increment 2)
