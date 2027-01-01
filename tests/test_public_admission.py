@@ -245,7 +245,12 @@ async def test_one_byte_over_the_limit_is_refused_without_a_debit(clock) -> None
 
 
 async def _call(
-    app, chunks: list[dict], headers=(), root_path: str = "", path: str | None = None
+    app,
+    chunks: list[dict],
+    headers=(),
+    root_path: str = "",
+    path: str | None = None,
+    content_type: bytes = b"application/json",
 ):
     """Drive the ASGI application directly, counting how much of the body it reads."""
     pending = list(chunks)
@@ -267,7 +272,7 @@ async def _call(
         "raw_path": (path or f"{root_path}/api/tasks").encode(),
         "root_path": root_path,
         "query_string": b"",
-        "headers": [(b"content-type", b"application/json"), *headers],
+        "headers": [(b"content-type", content_type), *headers],
         "client": ("test", 1),
         "server": ("demo.test", 443),
     }
@@ -351,6 +356,74 @@ async def test_refusals_under_a_root_path_are_guarded_and_uncached(
     status, headers = _status_and_headers(sent)
     assert status == 413
     assert headers[b"cache-control"] == b"no-store"
+
+
+@pytest.mark.parametrize(
+    ("root_path", "path"),
+    [("/demo", "/demo/api/tasks"), ("/demo", "/api/tasks"), ("/a", "/api/tasks")],
+    ids=["prefixed", "stripped", "partial-segment"],
+)
+async def test_a_wrong_media_type_under_a_root_path_is_refused(clock, root_path, path) -> None:
+    app = _app()
+    clock.now += REFILL
+    sent, read = await _call(
+        app,
+        [_chunk(b'{"prompt":"hello"}', more=False)],
+        root_path=root_path,
+        path=path,
+        content_type=b"text/plain",
+    )
+    status, headers = _status_and_headers(sent)
+    assert status == 415
+    assert headers[b"cache-control"] == b"no-store"
+    assert read == 0
+    assert app.state.test_store.registrations == {}
+    await _one_admission_left(app)
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body", "status"),
+    [
+        ("text/plain", b'{"prompt":"hello"}', 415),
+        ("application/json", _body_of_size(MAX_BODY_BYTES + 1), 413),
+        ("application/json", b'{"prompt":"hello","extra":1}', 422),
+        ("application/json", b'{"prompt":"hello"}', 429),
+    ],
+    ids=["media-type", "oversize", "extra-field", "empty-bucket"],
+)
+async def test_a_trailing_slash_redirects_to_the_same_admission_controls(
+    clock, content_type, body, status
+) -> None:
+    """``/api/tasks/`` is not a submission route: the router redirects it to the guarded one."""
+    app = _app()
+    async with _client(app) as client:
+        response = await client.post(
+            "/api/tasks/",
+            content=body,
+            headers={"content-type": content_type},
+            follow_redirects=True,
+        )
+    [redirect] = response.history
+    assert redirect.status_code == 307
+    assert redirect.headers["location"] == "https://demo.test/api/tasks"
+    assert redirect.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in redirect.headers
+    _refused(response, status)
+    assert app.state.test_store.registrations == {}
+
+
+async def test_a_redirected_submission_spends_one_token(clock) -> None:
+    app = _app()
+    clock.now += REFILL
+    async with _client(app) as client:
+        response = await client.post(
+            "/api/tasks/", json={"prompt": "hello"}, follow_redirects=True
+        )
+        again = await client.post("/api/tasks", json={"prompt": "hello"})
+    assert [hop.status_code for hop in response.history] == [307]
+    assert response.status_code == 202
+    assert again.status_code == 429
+    assert len(app.state.test_store.registrations) == 1
 
 
 async def test_a_refused_read_under_a_root_path_is_uncached() -> None:
