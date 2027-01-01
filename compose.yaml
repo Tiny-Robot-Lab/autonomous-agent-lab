@@ -57,6 +57,8 @@ services:
       TRACE_READER_PRINCIPAL_JSON:
       PUBLIC_DEMO_MODE:
       PUBLIC_DEMO_GRANT_LIFETIME_SECONDS:
+      PUBLIC_DEMO_REFILL_SECONDS:
+      PUBLIC_DEMO_BURST:
     secrets:
       - source: redis_generation
         target: redis_generation

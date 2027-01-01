@@ -426,3 +426,17 @@ def test_failed_submission_does_not_restart_a_timed_out_poll(tmp_path: Path) -> 
     assert "timed out" in out["before"]["status"]
     assert out["before"]["timers"] == 0
     assert out["after"] == out["before"]
+
+
+def test_an_admission_denial_shows_its_message_and_keeps_the_task(tmp_path: Path) -> None:
+    out = _scenario(
+        tmp_path,
+        """
+        post = async () => reply(429, { detail: { error: 'rate_limited', message: 'Try later.' } });
+        const before = view();
+        await submit('prompt B');
+        return { before, after: view(), message: error() };
+        """,
+    )
+    assert out["after"] == out["before"]
+    assert out["message"] == ["block", "Try later."]

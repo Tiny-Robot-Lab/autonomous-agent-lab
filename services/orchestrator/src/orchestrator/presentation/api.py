@@ -40,6 +40,7 @@ from orchestrator.application.ports import (
     RecoveryConflictError,
     RecoveryPreconditionFailedError,
     ResultReader,
+    RoutingAdvisor,
     RoutingRecorder,
     StateReader,
     TaskAlreadyClaimedError,
@@ -113,6 +114,12 @@ from orchestrator.domain.task import (
     ParentTaskNotFoundError,
 )
 from orchestrator.infrastructure.redis_adapter import RedisGateway
+from orchestrator.presentation.public_admission import (
+    RATE_LIMITED,
+    DemoTaskInput,
+    SubmissionGuard,
+    TokenBucket,
+)
 from orchestrator.presentation.public_demo import (
     COOKIE_NAME,
     GrantStore,
@@ -135,6 +142,24 @@ async def health() -> dict[str, str]:
 
 async def dashboard() -> str:
     return Path(__file__).with_name("index.html").read_text()
+
+
+def _demo_page(page: str) -> str:
+    """Show the privacy notice and mark agent detail as withheld.
+
+    A missing marker stops startup, so the notice cannot be dropped silently.
+    """
+    for hidden, shown in (
+        (
+            '<p id="privacy-notice" class="card-desc" hidden>',
+            '<p id="privacy-notice" class="card-desc">',
+        ),
+        ('<div id="agents" ', '<div id="agents" data-public-demo="true" '),
+    ):
+        if page.count(hidden) != 1:
+            raise RuntimeError("Console page is missing a public demonstration marker")
+        page = page.replace(hidden, shown)
+    return page
 
 
 async def create_task(value: TaskInput, request: Request) -> dict[str, str]:
@@ -259,8 +284,13 @@ async def candidates(capability: str, request: Request) -> list[dict[str, Any]]:
 
 
 async def demo_create_task(
-    value: TaskInput, request: Request, response: Response
+    value: DemoTaskInput, request: Request, response: Response
 ) -> dict[str, str]:
+    # Validation has passed. A debit is never refunded.
+    if not request.app.state.public_demo_bucket.try_take():
+        raise HTTPException(
+            status_code=429, detail={"error": "rate_limited", "message": RATE_LIMITED}
+        )
     try:
         accepted = await create_task(value, request)
     except HTTPException as exc:
@@ -1231,8 +1261,12 @@ def create_app(
     get_task_trace: GetTaskTrace | None = None,
     get_task_trace_v2: GetTaskTraceV2 | None = None,
     get_execution_story: GetExecutionStory | None = None,
+    advisor: RoutingAdvisor | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings.from_env()
+    # ADR 0018: routing calls no model in the demonstration.
+    if resolved_settings.public_demo_mode and advisor is not None:
+        raise ValueError("public_demo_mode does not allow a routing advisor")
 
     # 1. Gateway resolution
     # In default production composition (or when neither task_store, dispatcher, nor task_queue
@@ -1316,6 +1350,7 @@ def create_app(
         events=events_out,
         selection_policy=selection_policy,
         routing_recorder=routing_recorder_client,
+        advisor=advisor,
     )
     get_agent_states = GetAgentStates(reader) if reader else None
     get_recent_events = GetRecentEvents(reader) if reader else None
@@ -1523,12 +1558,25 @@ def create_app(
             )
 
     app.add_api_route("/health", health, methods=["GET"])
-    app.add_api_route("/", dashboard, methods=["GET"], response_class=HTMLResponse)
     demo = resolved_settings.public_demo_mode
+    home = dashboard
+    if demo:
+        demo_page = _demo_page(Path(__file__).with_name("index.html").read_text())
+
+        async def home() -> str:
+            return demo_page
+
+    app.add_api_route("/", home, methods=["GET"], response_class=HTMLResponse)
     if demo:
         app.state.public_demo_grants = GrantStore(
             resolved_settings.public_demo_grant_lifetime_seconds
         )
+        app.state.public_demo_bucket = TokenBucket(
+            resolved_settings.public_demo_refill_seconds,
+            resolved_settings.public_demo_burst,
+        )
+        # The last middleware added is outermost, so guard refusals are ``no-store`` too.
+        app.add_middleware(SubmissionGuard)
         app.add_middleware(NoStoreMiddleware)
     read_guard = [Depends(require_task_grant)] if demo else []
 

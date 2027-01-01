@@ -1735,6 +1735,7 @@
             <h2 id="submission-heading" class="card-title">Submit Task</h2>
             <p class="card-desc">Prompts are automatically routed to the specialized Research Agent or General Worker
               based on capability requirements.</p>
+            <p id="privacy-notice" class="card-desc" hidden>Prompts are sent to third-party providers. Do not enter personal or sensitive data.</p>
           </div>
 
           <form id="task">
@@ -3364,7 +3365,7 @@
             <div class="agent-id-tag">Agent ID: ${esc(agentId)}</div>
             ${retrievalHtml ? `<div>${retrievalHtml}</div>` : ''}
             ${inferencePriorityHtml}
-            <div class="agent-detail-text">Last reported detail: ${esc(String(a.detail ?? '').trim() || 'Not reported')}</div>
+            <div class="agent-detail-text">Last reported detail: ${agentsContainer.dataset?.publicDemo ? 'Not shown in the public demonstration' : esc(String(a.detail ?? '').trim() || 'Not reported')}</div>
             ${taskMetaHtml}
           `,
         };

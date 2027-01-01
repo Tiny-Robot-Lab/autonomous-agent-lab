@@ -83,6 +83,14 @@ def merge_trace_reader_principal(
     return merged
 
 
+def _positive_whole_number(name: str) -> int:
+    """Read a required setting with no default and no normalization."""
+    raw = os.getenv(name, "")
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", raw):
+        raise ValueError(f"Invalid {name} configuration")
+    return int(raw)
+
+
 @dataclass(frozen=True)
 class Settings:
     redis_url: str = "redis://localhost:6379/0"
@@ -97,17 +105,23 @@ class Settings:
     redis_connection: RedisConnectionConfig | None = None
     public_demo_mode: bool = False
     public_demo_grant_lifetime_seconds: int | None = None
+    public_demo_refill_seconds: int | None = None
+    public_demo_burst: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.public_demo_mode, bool):
             raise TypeError("public_demo_mode must be a bool")
         if self.public_demo_mode:
-            lifetime = self.public_demo_grant_lifetime_seconds
-            if type(lifetime) is not int or lifetime <= 0:
-                raise ValueError(
-                    "public_demo_grant_lifetime_seconds must be a positive integer "
-                    "when public_demo_mode is on"
-                )
+            for name in (
+                "public_demo_grant_lifetime_seconds",
+                "public_demo_refill_seconds",
+                "public_demo_burst",
+            ):
+                value = getattr(self, name)
+                if type(value) is not int or value <= 0:
+                    raise ValueError(
+                        f"{name} must be a positive integer when public_demo_mode is on"
+                    )
         if self.redis_connection is not None:
             if not isinstance(self.redis_connection, RedisConnectionConfig):
                 raise TypeError("redis_connection must be a RedisConnectionConfig instance")
@@ -239,12 +253,11 @@ class Settings:
         if raw_demo not in ("", "false", "true"):
             raise ValueError("Invalid PUBLIC_DEMO_MODE configuration")
         demo_mode = raw_demo == "true"
-        demo_lifetime = None
+        demo_lifetime = demo_refill = demo_burst = None
         if demo_mode:
-            raw_lifetime = os.getenv("PUBLIC_DEMO_GRANT_LIFETIME_SECONDS", "")
-            if not re.fullmatch(r"[1-9][0-9]{0,8}", raw_lifetime):
-                raise ValueError("Invalid PUBLIC_DEMO_GRANT_LIFETIME_SECONDS configuration")
-            demo_lifetime = int(raw_lifetime)
+            demo_lifetime = _positive_whole_number("PUBLIC_DEMO_GRANT_LIFETIME_SECONDS")
+            demo_refill = _positive_whole_number("PUBLIC_DEMO_REFILL_SECONDS")
+            demo_burst = _positive_whole_number("PUBLIC_DEMO_BURST")
 
         raw_mode = os.getenv("TASK_DELIVERY_MODE", "legacy_push").strip()
 
@@ -361,4 +374,6 @@ class Settings:
             runtime_principals=principals,
             public_demo_mode=demo_mode,
             public_demo_grant_lifetime_seconds=demo_lifetime,
+            public_demo_refill_seconds=demo_refill,
+            public_demo_burst=demo_burst,
         )

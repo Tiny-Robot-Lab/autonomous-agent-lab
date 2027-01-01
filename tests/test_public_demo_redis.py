@@ -1,10 +1,14 @@
-"""ADR 0018 Increment 1 against real Redis, with the production Orchestrator ACL."""
+"""ADR 0018 against real Redis, with the production Orchestrator ACL."""
+
+import asyncio
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 from agent_contracts import AgentCapabilityMetadata, AgentEvent
 from orchestrator.config import Settings
 from orchestrator.presentation.api import create_app
+from orchestrator.presentation.public_admission import TokenBucket
 from orchestrator.presentation.public_demo import COOKIE_NAME, GrantStore
 from worker.infrastructure.redis_bus import RedisBus
 
@@ -25,15 +29,26 @@ class Stack:
         self.gateways = []
         self.bus = make_test_bus(RedisBus, url, "worker-1")
 
-    def app(self, *, demo: bool = True):
+    def app(self, *, demo: bool = True, admit: bool = True):
         gateway = make_test_gateway(self.url)
         self.gateways.append(gateway)
+        # Synthetic limits. ``admit`` holds admission open for tests about reads.
         settings = (
-            Settings(public_demo_mode=True, public_demo_grant_lifetime_seconds=3600)
+            Settings(
+                public_demo_mode=True,
+                public_demo_grant_lifetime_seconds=3600,
+                public_demo_refill_seconds=999,
+                public_demo_burst=2,
+            )
             if demo
             else Settings()
         )
-        return create_app(settings=settings, gateway=gateway)
+        app = create_app(settings=settings, gateway=gateway)
+        if demo and admit:
+            now = [0.0]
+            app.state.public_demo_bucket = TokenBucket(1, 100, clock=lambda: now[0])
+            now[0] = 100.0
+        return app
 
     async def register_worker(self) -> None:
         await self.bus.register(
@@ -46,6 +61,22 @@ class Stack:
             )
         )
         await self.bus.publish(AgentEvent.create(AGENT, "idle", "Waiting for work"))
+
+    async def age_heartbeat(self, seconds: int) -> None:
+        """Backdate the stored status, as if the agent had stopped reporting."""
+        admin = make_test_gateway(self.url)
+        try:
+            client = admin._client
+            old = (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+            [key] = [k for k in await client.keys("*") if k.endswith(AGENT)
+                     and await client.type(k) == "hash"]
+            record = await client.hgetall(key)
+            await client.hset(
+                key,
+                mapping={f: old for f in ("updated_at", "occurred_at") if f in record},
+            )
+        finally:
+            await admin.aclose()
 
     async def snapshot(self) -> dict[str, object]:
         admin = make_test_gateway(self.url)
@@ -231,3 +262,74 @@ async def test_stale_agent_record_shows_only_allowlisted_values(stack) -> None:
             assert entry["providers"] == {"inference_provider": "stub"}
             assert task_id not in response.text
             assert "private" not in response.text and "failed_provider" not in response.text
+
+
+# Admission (Increment 2)
+
+
+def _fill(app, tokens: int = 1) -> None:
+    """Replace the bucket with one holding exactly ``tokens`` that never refills."""
+    now = [0.0]
+    app.state.public_demo_bucket = TokenBucket(1, tokens, clock=lambda: now[0])
+    now[0] = float(tokens)
+
+
+async def test_a_denial_changes_nothing_in_redis(stack) -> None:
+    await stack.register_worker()
+    app = stack.app(admit=False)
+    async with _client(app) as client:
+        before = await stack.snapshot()
+        response = await client.post("/api/tasks", json={"prompt": "hello there"})
+        assert response.status_code == 429
+        assert response.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in response.headers
+        assert await stack.snapshot() == before
+
+
+async def test_a_restarted_process_admits_nothing_before_the_first_refill(stack) -> None:
+    await stack.register_worker()
+    running = stack.app()
+    async with _client(running) as client:
+        await _submit(client)
+    before = await stack.snapshot()
+    async with _client(stack.app(admit=False)) as client:
+        response = await client.post("/api/tasks", json={"prompt": "hello there"})
+        assert response.status_code == 429
+    assert await stack.snapshot() == before
+
+
+async def test_concurrent_submissions_create_no_more_tasks_than_tokens(stack) -> None:
+    await stack.register_worker()
+    app = stack.app(admit=False)
+    _fill(app, 2)
+    async with _client(app) as client:
+        responses = await asyncio.gather(
+            *(client.post("/api/tasks", json={"prompt": "hello there"}) for _ in range(12))
+        )
+    accepted = [r.json()["task_id"] for r in responses if r.status_code == 202]
+    assert len(accepted) == 2
+    assert [r.status_code for r in responses].count(429) == 10
+    recorded = {
+        key.removeprefix("task.status:")
+        for key in await stack.snapshot()
+        if key.startswith("task.status:")
+    }
+    assert recorded == set(accepted)
+
+
+@pytest.mark.parametrize("condition", ["busy", "stale"])
+async def test_an_ineligible_agent_rejects_and_still_spends_the_token(stack, condition) -> None:
+    await stack.register_worker()
+    if condition == "busy":
+        await stack.bus.publish(AgentEvent.create(AGENT, "working", "busy"))
+    else:
+        await stack.age_heartbeat(31)
+    app = stack.app(admit=False)
+    _fill(app)
+    async with _client(app) as client:
+        rejected = await client.post("/api/tasks", json={"prompt": "hello there"})
+        assert rejected.status_code == 503
+        assert rejected.json()["detail"]["task_id"]
+        await stack.register_worker()
+        again = await client.post("/api/tasks", json={"prompt": "hello there"})
+        assert again.status_code == 429
